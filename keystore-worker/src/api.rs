@@ -6931,7 +6931,8 @@ async fn policy_wallet_pubkey(
 /// answer carries the registration key's statement over the pair
 /// ([`crate::custody::policy_statement`]): the owner signs the ciphertext into
 /// a transaction, and holds it to the plaintext by that statement. A keystore
-/// that cannot make the statement encrypts nothing.
+/// that cannot make the statement encrypts nothing, and neither does one
+/// given a `policy_json` that is not JSON: it has no hash to vote on.
 pub(crate) async fn wallet_encrypt_policy_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -6962,7 +6963,7 @@ pub(crate) async fn wallet_encrypt_policy_handler(
 
     Ok(Json(WalletEncryptPolicyResponse {
         encrypted_base64: base64::encode(&encrypted),
-        statement: signer.state(&wallet_pubkey, &encrypted, req.policy_json.as_bytes()),
+        statement: signer.state(&wallet_pubkey, &encrypted, req.policy_json.as_bytes())?,
     }))
 }
 
@@ -6998,7 +6999,7 @@ pub(crate) async fn wallet_open_policy_handler(
         .decrypt(customer.as_ref(), &seed, &encrypted)
         .map_err(|_| ApiError::BadRequest("encrypted_data did not decrypt as this wallet's policy".to_string()))?;
     let wallet_pubkey = policy_wallet_pubkey(&state, customer.as_ref(), &req.wallet_id).await?;
-    let statement = signer.state(&wallet_pubkey, &encrypted, &decrypted);
+    let statement = signer.state(&wallet_pubkey, &encrypted, &decrypted)?;
     let policy_json = String::from_utf8(decrypted)
         .map_err(|_| ApiError::BadRequest("the policy in encrypted_data is not text".to_string()))?;
 

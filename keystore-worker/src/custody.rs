@@ -333,8 +333,10 @@ pub const POLICY_STATEMENT_TAG: &str = "OUTLAYER_WALLET_POLICY/V1";
 /// What the keystore states about a wallet's policy: that the ciphertext
 /// `blob` is the encryption of exactly the bytes `plaintext`, as the policy of
 /// the wallet whose key the contract stores as `wallet_pubkey`
-/// (`ed25519:<hex>`), said by a keystore of the DAO `dao`. Each of the two is
-/// named by its SHA-256 in hex. One field per line, joined by `\n`, with no
+/// (`ed25519:<hex>`), said by a keystore of the DAO `dao`; and that
+/// `policy_hash` is the hash the approvers of a locked policy vote on for that
+/// plaintext ([`policy_vote_hash`]). The ciphertext and the plaintext are each
+/// named by their SHA-256 in hex. One field per line, joined by `\n`, with no
 /// newline at the end.
 ///
 /// The owner signs a policy's ciphertext into `store_wallet_policy` and reads
@@ -346,13 +348,18 @@ pub const POLICY_STATEMENT_TAG: &str = "OUTLAYER_WALLET_POLICY/V1";
 /// bytes it holds, checks the signature and asks the DAO
 /// (`is_keystore_approved`) whether that key is a keystore's.
 ///
+/// The `vote` line is what an approver of a locked policy holds the text to:
+/// a vote signs `Op::PolicyUpdate`, which names the new policy by that hash
+/// alone, and the approver's page shows the new policy's text only when this
+/// statement ties that text to the hash in the vote.
+///
 /// The plaintext is hashed as bytes, never as parsed JSON: what the page
 /// hashes is the text it was given, and it reads the policy from that text.
 ///
 /// The registration key signs NEAR transactions too. The statement is text
 /// far longer than 32 bytes, so it is never a transaction hash or a NEP-413
 /// hash that key could be asked to sign elsewhere.
-pub fn policy_statement(dao: &str, wallet_pubkey: &str, blob: &[u8], plaintext: &[u8]) -> String {
+pub fn policy_statement(dao: &str, wallet_pubkey: &str, blob: &[u8], plaintext: &[u8], policy_hash: &str) -> String {
     use sha2::{Digest, Sha256};
     [
         POLICY_STATEMENT_TAG.to_string(),
@@ -360,8 +367,21 @@ pub fn policy_statement(dao: &str, wallet_pubkey: &str, blob: &[u8], plaintext: 
         format!("wallet:{wallet_pubkey}"),
         format!("blob:{}", hex::encode(Sha256::digest(blob))),
         format!("policy:{}", hex::encode(Sha256::digest(plaintext))),
+        format!("vote:{policy_hash}"),
     ]
     .join("\n")
+}
+
+/// The hash the approvers of a locked policy vote on for the policy
+/// `plaintext` (`Op::PolicyUpdate.policy_hash`): the plaintext parsed as JSON,
+/// as `sign-policy` parses the plaintext it decrypts, and hashed in its
+/// canonical form (`policy_canonical_hash_hex`). A plaintext that is not JSON
+/// has no such hash, and no statement is made for it.
+pub fn policy_vote_hash(plaintext: &[u8]) -> Result<String, ApiError> {
+    let policy: serde_json::Value = serde_json::from_slice(plaintext).map_err(|e| {
+        ApiError::BadRequest(format!("the policy is not JSON, so it has no hash its approvers could vote on: {e}"))
+    })?;
+    Ok(shared_tee_helpers::wallet_policy::policy_canonical_hash_hex(&policy))
 }
 
 /// [`policy_statement`], signed: what an answer that carries a policy's
@@ -373,6 +393,8 @@ pub struct PolicyStatement {
     pub keystore_public_key: String,
     /// The registration key's Ed25519 signature over [`policy_statement`], in hex.
     pub policy_statement_signature: String,
+    /// The statement's `vote` line: [`policy_vote_hash`] of the plaintext.
+    pub policy_hash: String,
 }
 
 /// What signs [`policy_statement`]: taken before a policy is encrypted or
@@ -388,13 +410,17 @@ pub(crate) fn policy_statement_signer(state: &AppState) -> Result<PolicyStatemen
 }
 
 impl PolicyStatementSigner {
-    pub(crate) fn state(&self, wallet_pubkey: &str, blob: &[u8], plaintext: &[u8]) -> PolicyStatement {
-        let statement = policy_statement(&self.dao, wallet_pubkey, blob, plaintext);
+    /// The statement over `blob` and `plaintext`, its `vote` line computed
+    /// here from `plaintext`; refused for a plaintext that is not JSON.
+    pub(crate) fn state(&self, wallet_pubkey: &str, blob: &[u8], plaintext: &[u8]) -> Result<PolicyStatement, ApiError> {
+        let policy_hash = policy_vote_hash(plaintext)?;
+        let statement = policy_statement(&self.dao, wallet_pubkey, blob, plaintext, &policy_hash);
         let signature = ed25519_dalek::Signer::sign(&self.registration, statement.as_bytes());
-        PolicyStatement {
+        Ok(PolicyStatement {
             keystore_public_key: registration_public_key(&self.registration),
             policy_statement_signature: hex::encode(signature.to_bytes()),
-        }
+            policy_hash,
+        })
     }
 }
 

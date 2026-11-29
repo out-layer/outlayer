@@ -81,9 +81,10 @@
 #
 # D takes two DAO votes on testnet (members' keys in the local keychain); between them every
 # wallet contract on testnet is refused, and the cleanup approves the build again if the run
-# stops there. T waits out the ten minutes, on the 0s wallet. No row leaves a prepared
-# operation behind on a wallet that is asked again: each is relayed to its end, and the one
-# kept unsigned (T's) is the last thing its wallet does but for T's own rows after its time.
+# stops there. T waits out the ten minutes and the coordinator's 30 s margin, on the 0s
+# wallet. No row leaves a prepared operation behind on a wallet that is asked again: each is
+# relayed to its end, and the one kept unsigned (T's) is the last thing its wallet does but
+# for T's own rows after its time.
 # Not here: an extension added to a wallet contract by hand (it takes both keys, so it is the
 # owner's after the exit, when the keystore no longer serves that generation anyway: keystore
 # unit tests hold the rule), and the NEAR Intents kinds (mainnet only).
@@ -674,10 +675,16 @@ if new_wallet 2; then
         keep_prepared z
         relay_with "z$i-$TS" "$(node "$AGENT_JS" half "$WORK/z.msg")"
         if [[ "$HTTP" == 200 ]] && settle "z$i-$TS" && [[ "$STATUS" == success ]]; then ZOK=$((ZOK + 1))
-        else ZFAIL="call $i: $HTTP status=$STATUS $(why)"; break; fi
+        else ZFAIL="call $i: $HTTP status=$STATUS $(why)"; Z_HELD=1; break; fi
       else ZFAIL="call $i asked: $HTTP $(why)"; break; fi
       (( i % 25 == 0 )) && note "Z  $(date -u +%T) after $i calls: $(view_account "$ACC0S" | jq -r .result.storage_usage) bytes, last nonce $(jq -r .nonce "$WORK/z.msg")"
     done
+    # A call that was handed the TEE half and did not succeed holds the wallet until its
+    # time ends (600 s + the coordinator's 30 s clock margin): S5 and T ask on this wallet next.
+    if [[ -n "${Z_HELD:-}" ]]; then
+      Z_UNTIL=$(( $(jq -r .created_at_ns "$WORK/z.msg" | cut -c1-10) + 600 + 30 + 15 ))
+      (( Z_UNTIL > $(date +%s) )) && { note "Z  the failed call holds the wallet: waiting until $(date -u -r "$Z_UNTIL" +%T)"; sleep $(( Z_UNTIL - $(date +%s) )); }
+    fi
     if (( ${STORAGE_MOVES:-0} > 0 )); then
       Z1=$(view_account "$ACC0S" | jq -r .result.storage_usage)
       if [[ -z "$ZFAIL" ]]; then pass "Z  $ZOK calls from a zero-balance 0s contract: storage $Z0 → $Z1 bytes (zero-balance limit 770)"
@@ -763,8 +770,10 @@ else fail "D  the build is not approved again"; fi
 
 log "T  a request past its time"
 if [[ -n "$T_HALF" ]]; then
-  WAIT=$(( T_DEADLINE + 15 - $(date +%s) ))
-  (( WAIT > 0 )) && { note "waiting ${WAIT}s for the request's ten minutes to end"; sleep "$WAIT"; }
+  # The coordinator holds the wallet 30 s past the request's end (CHAIN_CLOCK_MARGIN_SECS in
+  # the coordinator's custody/status.rs): the chain's clock may differ from its database's.
+  WAIT=$(( T_DEADLINE + 30 + 15 - $(date +%s) ))
+  (( WAIT > 0 )) && { note "waiting ${WAIT}s for the request's ten minutes and the coordinator's 30 s margin to end"; sleep "$WAIT"; }
   # It still waits for the agent's half; past its time it holds the wallet no longer.
   on_0s ask "tn-$TS" "$TRANSFER_TINY"
   if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == awaiting_signature ]]; then

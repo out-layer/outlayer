@@ -159,29 +159,49 @@ fn the_policy_statement_is_the_vectors() {
     assert_eq!(hex::encode(Sha256::digest(&blob)), field("blob_sha256"));
     assert_eq!(hex::encode(Sha256::digest(plaintext.as_bytes())), field("policy_sha256"));
 
-    let statement = policy_statement(&field("dao"), &field("wallet"), &blob, plaintext.as_bytes());
+    // the vote line is the hash `sign-policy` builds `Op::PolicyUpdate` with
+    let parsed: serde_json::Value = serde_json::from_str(&plaintext).unwrap();
+    assert_eq!(shared_tee_helpers::wallet_policy::policy_canonical_hash_hex(&parsed), field("policy_hash"));
+    assert_eq!(policy_vote_hash(plaintext.as_bytes()).unwrap(), field("policy_hash"));
+
+    let statement = policy_statement(&field("dao"), &field("wallet"), &blob, plaintext.as_bytes(), &field("policy_hash"));
     assert_eq!(
         statement,
         "OUTLAYER_WALLET_POLICY/V1\n\
          dao:dao.outlayer.testnet\n\
          wallet:ed25519:3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\n\
          blob:c9f1a5f79d7bea01a54f4edb41673722f627ee2e82dda324946b63cf4b9b16af\n\
-         policy:002fe573075e40d38573f78c351d185d9e44cea84776dd6b00d1ab0210705a65"
+         policy:002fe573075e40d38573f78c351d185d9e44cea84776dd6b00d1ab0210705a65\n\
+         vote:d085bb86de50d4c0e5814673d5c35f6718b05ea5bb92e29647ecb19005a905c7"
     );
     assert_eq!(statement, field("statement"));
     assert!(statement.len() > 32 && !statement.ends_with('\n'));
 
     let seed: [u8; 32] = hex::decode(field("secret_seed")).unwrap().try_into().unwrap();
     let signer = PolicyStatementSigner { dao: field("dao"), registration: ed25519_dalek::SigningKey::from_bytes(&seed) };
-    let stated = signer.state(&field("wallet"), &blob, plaintext.as_bytes());
+    let stated = signer.state(&field("wallet"), &blob, plaintext.as_bytes()).unwrap();
     assert_eq!(stated.keystore_public_key, field("public_key"));
     assert_eq!(stated.policy_statement_signature, field("signature"));
+    assert_eq!(stated.policy_hash, field("policy_hash"));
 
-    // one byte of either side is another statement
+    // one byte of either side, or another vote, is another statement
     let mut other = blob.clone();
     other[0] ^= 1;
-    assert_ne!(policy_statement(&field("dao"), &field("wallet"), &other, plaintext.as_bytes()), statement);
-    assert_ne!(policy_statement(&field("dao"), &field("wallet"), &blob, format!("{plaintext} ").as_bytes()), statement);
+    let vote = field("policy_hash");
+    assert_ne!(policy_statement(&field("dao"), &field("wallet"), &other, plaintext.as_bytes(), &vote), statement);
+    assert_ne!(policy_statement(&field("dao"), &field("wallet"), &blob, format!("{plaintext} ").as_bytes(), &vote), statement);
+    assert_ne!(policy_statement(&field("dao"), &field("wallet"), &blob, plaintext.as_bytes(), &"00".repeat(32)), statement);
+
+    // the same policy spelled with a space is other bytes and the same vote
+    let spaced = format!("{plaintext} ");
+    let restated = signer.state(&field("wallet"), &blob, spaced.as_bytes()).unwrap();
+    assert_eq!(restated.policy_hash, field("policy_hash"));
+    assert_ne!(restated.policy_statement_signature, field("signature"));
+
+    // a plaintext that is not JSON has no vote, and no statement
+    for not_json in [&b"not json"[..], b"", b"{\"a\":1"] {
+        assert!(matches!(signer.state(&field("wallet"), &blob, not_json), Err(ApiError::BadRequest(_))), "{not_json:?}");
+    }
 }
 
 /// A keystore with no registration key in the DAO states no policy, so it
@@ -841,7 +861,8 @@ mod at_the_door {
     }
 
     /// The statement `answer` carries verifies as the registration key's
-    /// over `blob` and `plaintext`, for the wallet's own key.
+    /// over `blob` and `plaintext`, for the wallet's own key, with the vote
+    /// `sign-policy` would build for that plaintext.
     fn assert_states(stand: &Stand, answer: &PolicyStatement, blob: &[u8], plaintext: &[u8]) {
         let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
         let wallet = stand
@@ -851,8 +872,15 @@ mod at_the_door {
             .unwrap()
             .get_public_key_for_seed(Some(&customer), &crate::api::wallet_seed(WALLET, "near"))
             .unwrap();
-        let statement =
-            policy_statement("dao.test", &format!("ed25519:{}", hex::encode(wallet.as_bytes())), blob, plaintext);
+        let vote = shared_tee_helpers::wallet_policy::policy_canonical_hash_hex(&serde_json::from_slice(plaintext).unwrap());
+        assert_eq!(answer.policy_hash, vote);
+        let statement = policy_statement(
+            "dao.test",
+            &format!("ed25519:{}", hex::encode(wallet.as_bytes())),
+            blob,
+            plaintext,
+            &vote,
+        );
         let registered = &stand.state.mpc_context.get().unwrap().keystore_dao_signer.public_key;
         assert_eq!(answer.keystore_public_key, registered.to_string());
         let public_key: near_crypto::PublicKey = answer.keystore_public_key.parse().unwrap();
@@ -898,11 +926,51 @@ mod at_the_door {
         let wire = serde_json::to_value(&opened).unwrap();
         let mut names: Vec<_> = wire.as_object().unwrap().keys().cloned().collect();
         names.sort();
-        assert_eq!(names, ["keystore_public_key", "policy_json", "policy_statement_signature"]);
+        assert_eq!(names, ["keystore_public_key", "policy_hash", "policy_json", "policy_statement_signature"]);
         let wire = serde_json::to_value(&encrypted).unwrap();
         let mut names: Vec<_> = wire.as_object().unwrap().keys().cloned().collect();
         names.sort();
-        assert_eq!(names, ["encrypted_base64", "keystore_public_key", "policy_statement_signature"]);
+        assert_eq!(names, ["encrypted_base64", "keystore_public_key", "policy_hash", "policy_statement_signature"]);
+    }
+
+    /// A `policy_json` that is not JSON has no hash its approvers could vote
+    /// on: it is not encrypted, and a ciphertext of one is not opened.
+    #[tokio::test]
+    async fn a_policy_that_is_not_json_is_neither_encrypted_nor_opened() {
+        let stand = stand().await;
+        for not_json in ["not json", "", "{\"version\":1"] {
+            let refused = crate::api::wallet_encrypt_policy_handler(
+                State(stand.state.clone()),
+                scope(Some(SCOPE)),
+                Json(serde_json::from_value(json!({"wallet_id": WALLET, "policy_json": not_json})).unwrap()),
+            )
+            .await
+            .map(|_| ());
+            assert!(matches!(&refused, Err(ApiError::BadRequest(reason)) if reason.contains("not JSON")), "{not_json:?}: {refused:?}");
+        }
+
+        // a ciphertext of a plaintext that is not JSON, made as encrypt-policy makes one
+        let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
+        let blob = stand
+            .state
+            .keystore
+            .try_read()
+            .unwrap()
+            .encrypt(Some(&customer), &format!("wallet-policy:{WALLET}"), b"not json")
+            .unwrap();
+        let refused = crate::api::wallet_open_policy_handler(
+            State(stand.state.clone()),
+            scope(Some(SCOPE)),
+            Json(
+                serde_json::from_value(
+                    json!({"wallet_id": WALLET, "encrypted_data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &blob)}),
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .map(|_| ());
+        assert!(matches!(&refused, Err(ApiError::BadRequest(reason)) if reason.contains("not JSON")), "{refused:?}");
     }
 
     /// Nothing is stated for bytes that are not this wallet's policy: another

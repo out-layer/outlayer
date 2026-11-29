@@ -273,8 +273,8 @@ landed "L4 frozen" && meta_is L4 1 true true
 log "L5 the owner asks for an open policy"
 if hold L5 "$OPEN"; then
   [[ "$(jq -r .request_type <<<"$BODY")" == policy_update ]] && pass "L5 approval type policy_update" || fail "L5 type $(jq -r .request_type <<<"$BODY")"
-  [[ "$(jq -r '.request_data.policy.approval' <<<"$BODY")" == null ]] && pass "L5 the approvers see the new policy (no approval block)" \
-    || fail "L5 request_data.policy carries an approval block"
+  [[ "$(jq -r '.request_data.policy_json | fromjson | .approval' <<<"$BODY")" == null ]] && pass "L5 the approvers see the new policy (no approval block)" \
+    || fail "L5 request_data.policy_json carries an approval block"
   [[ "$(jq -r '.request_data.version' <<<"$BODY")" == 2 && "$(jq -r '.request_data.locked' <<<"$BODY")" == false ]] \
     && pass "L5 they vote on version 2, unlocked" || fail "L5 request_data $(jq -c '{version,locked}' <<<"$BODY")"
   [[ "$(jq -r '.required_approvals' <<<"$BODY")" == 2 ]] && pass "L5 2 approvals required" || fail "L5 required $(jq -r .required_approvals <<<"$BODY")"
