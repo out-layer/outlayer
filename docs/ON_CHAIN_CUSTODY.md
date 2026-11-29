@@ -524,8 +524,8 @@ token's own for a token. A token is its id inside NEAR Intents
 | `awaiting_signature` | prepared and counted; `message` and `tee_half` are present | checks `message`, signs its half, relays |
 | `relayed` | the transaction `tx_hash` was sent and its outcome is not recorded | reads the operation; the read settles it |
 | `success` | the request executed on chain. For a swap or a withdrawal to another chain it says the input reached 1Click's deposit address; `route_status` on a read follows the route | — |
-| `failed` | the chain refused; `result` carries the chain's failure | reads the failure; the same thing again is another operation under another id |
-| `closed` | ended with nothing sent, for `reason`: the vote was rejected or expired, an approval was not used within its 24 hours, a prepared request was not relayed within ten minutes, its transaction never reached the chain in that time, or the node refused it three times | reads the reason; the same thing again is another operation under another id |
+| `failed` | the chain refused; `result` carries the chain's failure | reads the failure; the same thing again is another operation under another id, taken once the request's time has ended ([section 7](#7-limits-and-usage)) |
+| `closed` | ended with nothing sent, for `reason`: the vote was rejected or expired, an approval was not used within its 24 hours, a prepared request was not relayed within ten minutes, its transaction never reached the chain in that time, or the node refused it three times | reads the reason; the same thing again is another operation under another id. After a close that came once the enclave's half was handed out, that id is taken once the request's time has ended ([section 7](#7-limits-and-usage)) |
 
 ### The agent's signed request
 
@@ -587,6 +587,7 @@ later request under the same id is compared with. It is not the hash of
 | `409 conflict` | the nonce was taken, or the `id` was used for another content |
 | `409 wallet_busy` | another operation is using this wallet; one operation of a wallet runs at a time |
 | `409 conflict` (votes) | 20 operations of this wallet already wait for the approvers; one is decided or closes before another is asked for |
+| `409 operation_waiting` | another operation of this wallet was handed the enclave's half, did not succeed, and is within its ten minutes and 30 seconds more; `waiting_operation_id` names it ([section 7](#7-limits-and-usage)) |
 | `429 rate_limited` | too many quotes for this wallet; try later |
 | `429 operation_limit_reached` | the wallet's counted ceiling on operations is reached |
 
@@ -662,10 +663,18 @@ operation, with amounts below the policy's threshold passing without one.
   every other kind counts its input amount under its token.
 - **A prepared request that is not relayed within ten minutes is closed.** The
   wallet contract accepts a request for ten minutes from its `created_at_ns`.
+- **A wallet has one prepared request at a time.** While another operation
+  of the wallet was handed the enclave's half, did not succeed, and is within
+  its ten minutes (and 30 seconds more, for the chain's clock), a new id is
+  refused with `409 operation_waiting`, and `waiting_operation_id` names that
+  operation. Whatever its status, its request can still be executed until
+  that time ends. The agent reads it by its id, relays it if it is still
+  wanted, or asks again once its time has ended; an operation is not
+  cancelled. Asking under its own id continues it.
 - **A freeze stops new requests, not the one already prepared.** A prepared
   request carries the enclave's half, and the wallet contract accepts it with
-  the agent's half until its ten minutes end. One operation runs at a time, so that
-  is one request at most.
+  the agent's half until its ten minutes end. A wallet has one prepared
+  request at a time, so that is one request at most.
 - One operation of a wallet runs at a time (`409 wallet_busy`), so the limits
   are counted correctly.
 - The working account pays the gas of every relay, and keeps **0.5 NEAR** for
@@ -928,7 +937,7 @@ keystore route that reads the chain or derives a key:
 | Keystore route | Asked by | Does |
 |---|---|---|
 | `/wallet/contract/key` | coordinator | the enclave's public key of a wallet's wallet contract, with a statement over it signed by the keystore's registration key |
-| `/wallet/contract/prepare` | coordinator | admits the wallet contract, verifies the agent's request, judges the operation by the owner's policy, builds the request and signs the enclave's half |
+| `/wallet/contract/prepare` | coordinator | admits the wallet contract, verifies the agent's request, judges the operation by the owner's policy against the wallet's usage (the coordinator's whole usage document, or nothing is judged), builds the request and signs the enclave's half |
 | `/wallet/contract/relay` | coordinator | admits the wallet contract, verifies the proof, signs the relaying transaction with the wallet's NEAR key |
 | `/wallet/contract/identity` | worker | whether a caller's wallet is the one an account is the wallet contract of |
 

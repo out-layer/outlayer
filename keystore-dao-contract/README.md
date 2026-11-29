@@ -47,7 +47,7 @@ delay are the root of trust. Every governance method is for DAO members only.
 - **The owner** (`owner_id`) cannot propose, vote or execute. It cancels a
   pending or approved proposal — except one that replaces a role (`SetOwner`, or a
   `Call` to `set_owner` / `set_governance` / `set_operator` on a governed
-  contract), one that revokes a keystore build, a `Call` that revokes a worker build or key
+  contract), one that revokes a keystore build or a wallet contract build, a `Call` that revokes a worker build or key
   (`remove_approved_measurements`, `clear_all_approved_measurements`, `remove_worker_keys`),
   or a `SetDelay` that raises the delay,
   which members can only vote down — takes a keystore's guest OS, compose or measurements
@@ -468,7 +468,8 @@ owner to the next generation; the keystore stops serving the one that left.
 
 - `cancel(proposal_id)` — a pending or approved governance proposal, not one
   that replaces the owner or the governance (`SetOwner`, a `Call` to `set_owner` /
-  `set_governance`), revokes a keystore build, revokes a worker build or key (a `Call` to
+  `set_governance`), revokes a keystore build or a wallet contract build
+  (`RevokeWalletContract`), revokes a worker build or key (a `Call` to
   `remove_approved_measurements`, `clear_all_approved_measurements` or `remove_worker_keys`),
   or raises the delay. Of two approved
   `SetDelay` proposals the newer wins: an older one no longer executes after it.

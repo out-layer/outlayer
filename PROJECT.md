@@ -797,7 +797,8 @@ Base: `https://api.outlayer.ai`. Full list: [API.md](API.md#agent-custody-wallet
 | POST | `/wallet/v1/call` | Bearer | Native NEAR contract call |
 | GET | `/wallet/v1/requests/{id}` | Bearer | Poll async status |
 | GET | `/wallet/v1/policy` | Bearer | View the wallet's policy |
-| POST | `/wallet/v1/encrypt-policy` | Bearer | Encrypt policy for on-chain storage |
+| POST | `/wallet/v1/encrypt-policy` | Bearer | Encrypt policy for on-chain storage; answers the plaintext and the keystore's statement over the ciphertext (`OUTLAYER_WALLET_POLICY/V1`) |
+| POST | `/wallet/v1/open-policy` | Bearer | The plaintext of a policy ciphertext with the keystore's statement over the two |
 | POST | `/wallet/v1/approve/{id}` | None — the vote proves the voter | Multisig vote: a NEP-413 signature by an approver's access key, or an authorization a keyless approver's wallet contract resolves |
 | POST | `/wallet/v1/reject/{id}` | None — the vote proves the voter | Multisig NO vote, proven the same two ways; a policy approver's reject vetoes |
 | GET | `/wallet/v1/audit` | Bearer | Full event history |

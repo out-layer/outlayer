@@ -85,7 +85,8 @@ secret issued by the NEAR MPC network. All endpoints except `/register` require
 | POST/GET | `/wallet/v1/limit-orders` | Create / list limit orders (via 1Click); `/{id}`, `/{id}/cancel`, `/cancel-all` |
 | POST | `/wallet/v1/create-payment-key` | A key with money on it — no call limit (USDC or NEAR deposit) |
 | GET | `/wallet/v1/policy` | The wallet's policy |
-| POST | `/wallet/v1/sign-policy` · `/encrypt-policy` | Prepare a policy for storing on chain (spend limits, allowlists) |
+| POST | `/wallet/v1/sign-policy` · `/encrypt-policy` | Prepare a policy for storing on chain (spend limits, allowlists). `encrypt-policy` answers the ciphertext with its plaintext and the keystore's signed statement over the two, for the owner to verify before signing |
+| POST | `/wallet/v1/open-policy` | The plaintext of a policy's ciphertext (as the contract holds it) with the keystore's signed statement over the two: a stored policy read without trusting the API |
 | GET/POST | `/wallet/v1/approval/{id}` · `/approve/{id}` · `/reject/{id}` · `/pending_approvals` | Multisig approval flow |
 | PUT/DELETE | `/wallet/v1/api-key` · `/api-key/{key_hash}` | Register a delegate `wk_` key (for a sub-agent wallet by seed, or for a deterministic wallet by NEAR signature) / revoke one |
 | GET | `/wallet/v1/requests` · `/requests/{id}` | Request list / status |
@@ -109,7 +110,7 @@ key names the account; the agent's own key asks for each operation.
 | GET | `/wallet/v1/contract/setup` | Wallet API key | Collect the finished setup: the account and the agent's key, sealed to the agent's one-time key |
 | GET | `/wallet/v1/contract/setup/owner` | Setup token (`Authorization: Bearer`) | What the owner's page needs: the wallet's TEE key and the message the agent's key is derived from |
 | POST | `/wallet/v1/contract/setup/owner` | Setup token (`Authorization: Bearer`) | Finish: name the owner's account or a sub-account of it and hand the agent its sealed key; the token ends |
-| POST | `/wallet/contract/v1/operations` | Agent's signature | Ask for an operation: the owner's policy judges it, and the enclave signs its half of the request for an operation the policy allows |
+| POST | `/wallet/contract/v1/operations` | Agent's signature | Ask for an operation: the owner's policy judges it, and the enclave signs its half of the request for an operation the policy allows. A wallet has one prepared request at a time: another is `409 operation_waiting`, whose `waiting_operation_id` names it |
 | GET | `/wallet/contract/v1/operations/{id}` | Agent's signature | Where the operation stands |
 | POST | `/wallet/contract/v1/operations/{id}/relay` | Agent's signature | The agent adds its half; the wallet's own NEAR account sends the transaction to the wallet contract and pays its gas |
 
