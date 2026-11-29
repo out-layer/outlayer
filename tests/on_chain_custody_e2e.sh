@@ -571,7 +571,7 @@ if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == awaiting_signature ]]; 
   ask "o2-$TS" "$TRANSFER_TINY"
   if [[ "$HTTP" == 409 && "$(jq -r .error <<<"$BODY")" == operation_waiting \
         && "$(jq -r '.waiting_operation_id // ""' <<<"$BODY")" == "o1-$TS" && -z "$(jq -r '.tee_half // ""' <<<"$BODY")" ]] \
-     && jq -r '.message // ""' <<<"$BODY" | grep -qF "\`o1-$TS\` of this wallet is prepared and not over"; then
+     && jq -r '.message // ""' <<<"$BODY" | grep -qF "\`o1-$TS\` of this wallet was prepared and its request can still execute"; then
     pass "O  with one operation prepared, a new id is refused and names the one that waits (409 operation_waiting, waiting_operation_id)"
   else fail "O  a new id beside a prepared operation: $HTTP $(why)"; fi
   op_state "o2-$TS"; O2_HTTP=$HTTP
