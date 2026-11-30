@@ -1,154 +1,166 @@
-# The policy engine, behind the 1Click API
+# The policy engine
 
-An agent's money moves only as its owner's rules allow. The policy engine is
-what holds every move to those rules, and the 1Click API is the door agents and
-apps already use. This page is how the two fit: what 1Click calls, what the
-owner does on chain, and what each side adds.
+An agent acts on its own, around the clock, on input nobody reviewed. The
+policy engine holds every move of its money to the rules its owner set: what
+kinds of operation, which tokens, how much per transaction and per period, to
+whom, and what needs a person's approval. Part 1 is the engine. Part 2 is how
+it runs inside the 1Click API.
 
-The design underneath, the custody it protects and the threat model:
-[ON_CHAIN_CUSTODY_DESIGN.md](ON_CHAIN_CUSTODY_DESIGN.md),
-[ON_CHAIN_CUSTODY_THREAT_MODEL.md](ON_CHAIN_CUSTODY_THREAT_MODEL.md). Routes and
-byte formats: [ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md).
+The design underneath: [ON_CHAIN_CUSTODY_DESIGN.md](ON_CHAIN_CUSTODY_DESIGN.md).
+The threat model: [ON_CHAIN_CUSTODY_THREAT_MODEL.md](ON_CHAIN_CUSTODY_THREAT_MODEL.md).
+Routes and byte formats: [ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md).
 
-## 1. The idea in one picture
+---
 
-```text
-  agent / app ──► 1Click API ──► policy engine ──► chain
-                  quotes          the owner's      the wallet contract executes
-                  intents         policy, limits,  only with two signatures:
-                  relayer         approvals,       the agent's and the engine's
-                  status          freeze
-                                     ▲
-  owner ─────────────────────────────┘ sets the policy, approves, freezes, leaves
-                                       (on chain, from the owner's own wallet)
-```
+# Part 1. The engine
 
-* **The agent talks to 1Click only.** It asks for a quote, a swap, a transfer,
-  a withdrawal to another chain, as it does today.
-* **1Click asks the policy engine** before anything leaves the agent's wallet.
-  The engine judges the operation by the owner's policy and, if it passes,
-  adds the second signature.
-* **The chain enforces it.** The agent's main balance sits in a NEAR Intents
-  wallet contract that executes a request only with both signatures. Neither
-  the agent, nor the engine, nor 1Click moves funds alone.
-* **The owner acts from their own wallet,** on chain: the policy, approvals,
-  freeze and leaving are the owner's transactions and signatures, not calls a
-  service makes for them.
+## 1. What it protects
 
-## 2. Roles
+| Balance | Where | Signed by |
+|---|---|---|
+| **Main** | the agent's NEAR Intents wallet contract | the agent's key **and** the engine's key; the contract executes only with both |
+| **Working** | an account whose key the engine's enclave holds | the engine, under the same policy |
+
+The main balance holds the agent's funds. The working balance is for work that
+needs no NEAR transaction per move or another chain directly: a confidential
+balance, EVM chains, Solana, trading venues. The agent moves to it what the
+work needs and returns the rest. One policy and one set of limits cover both.
+
+## 2. The policy
+
+| Rule | What the owner sets |
+|---|---|
+| Kinds | transfer, contract call, swap, withdrawal to another chain |
+| Tokens | which tokens each kind may move |
+| Limits | per transaction, and per hour, day and month, per token |
+| Receivers | an allowlist or a blocklist |
+| Approvals | M of N approvers sign the exact operation above an amount; an amount per period runs without them; a payment to an unlisted address can wait for them instead of being refused |
+| Lock | a change of the policy, and the owner's exit, need the same approvers |
+| Freeze | one transaction from the owner stops new operations at once |
+
+The policy lives on NEAR, stored by the owner's account and changed by no one
+else. The engine reads it from the chain before every signature.
+
+## 3. Roles
 
 | Role | Holds | Does |
 |---|---|---|
-| Agent | its own key A | asks for operations; signs each move last, after checking it |
-| Owner | their NEAR account | stores the policy, approves above the limits, freezes, leaves |
-| Approvers (M of N) | their NEAR accounts | sign the exact operation above the owner's threshold |
-| 1Click API | quotes, deposit addresses, a relayer | the agents' entrance; builds the route; relays |
-| Policy engine | key E, in an attested enclave | judges by the policy on chain; signs only what passes |
-| Wallet contract | the main balance | executes with A and E, nothing else |
+| Agent | its own key | asks for operations; signs each move last, after checking it |
+| Owner | their NEAR account | sets up the wallet, stores the policy, approves, freezes, leaves |
+| Approvers | their NEAR accounts | sign the exact operation above the owner's threshold |
+| Policy engine | its key, in an attested enclave | judges by the policy; signs only what passes |
+| Wallet contract | the main balance | executes with both signatures and nothing else |
 
-## 3. One swap, through 1Click
+## 4. One operation
 
-1. **Agent → 1Click:** a swap request (token in, amount, token out, minimum
-   out), signed with the agent's key A.
-2. **1Click:** takes the quote and its deposit address, as today. The quote's
-   recipient and refund address are the wallet contract.
-3. **1Click → engine:** "prepare this operation for this wallet contract, to
-   this deposit address". The engine reads the owner's policy and the wallet
-   contract from the chain, checks the kind, token, amount, limits and
-   receivers, and, when approvals are needed, whether they are there. It builds
-   the wallet contract's request itself (one `mt_transfer` of the input to the
-   deposit address) and signs its half, E.
-4. **1Click → agent:** the request with E's half. The agent compares it with
-   what it asked for and with the quote, and signs its half, A.
-5. **1Click:** relays `w_execute_signed` with both halves (any NEAR account can
-   relay; the request cannot be changed) and follows the deposit to its
-   result, as today.
+1. **Prepare.** The agent asks for an operation, signed with its key. The
+   engine reads the policy and the wallet contract from the chain, judges the
+   operation, and, if it passes, builds the wallet contract's request itself
+   and signs its half. Above the threshold it waits for the approvers first;
+   outside the policy it refuses with the reason.
+2. **Sign.** The agent compares the request with what it asked for and adds
+   its half.
+3. **Submit.** Any NEAR account sends the request with both halves to the
+   wallet contract. Nobody can change it on the way.
 
-A transfer, a contract call and a withdrawal on NEAR are the same steps
-without the quote. A refused operation stops at step 3 with the policy's
-reason; an operation above the threshold waits at step 3 for the approvers.
+A wallet has one prepared operation at a time. For a swap or a withdrawal to
+another chain, the request funds a 1Click quote: one `mt_transfer` of the input
+to the quote's deposit address.
 
-**Nothing here is new to 1Click's own model:** the quote, the deposit address,
-the relayer and the status are what it runs today. What it adds is one call to
-the engine before the deposit, and handing the agent the request to sign.
+## 5. What the owner and approvers sign
 
-## 4. What goes through the API, what goes on chain
-
-| Action | Who | Through | Authorized by |
-|---|---|---|---|
-| Ask for an operation, read its status | agent | 1Click API → engine | the agent's key A |
-| Sign the move | agent | 1Click API → chain | A over the exact request, plus E from the engine |
-| Relay the move | 1Click (or anyone) | chain | the two signatures; the relayer adds nothing |
-| Set up the wallet contract | owner | page + one transaction | the owner's NEAR key |
-| Store or change the policy | owner | engine prepares the ciphertext, owner's transaction stores it | the owner's NEAR key; a locked policy also its approvers |
-| Approve an operation above the limits | approvers | signature (NEP-413), or a transaction for a contract approver | each approver's NEAR account |
-| Freeze, unfreeze | owner | transaction, straight to the policy contract | the owner's NEAR key |
-| Leave without the engine | owner | transactions to the governance contract, then an offline tool | the owner's NEAR key, NEAR MPC |
-| Read the policy and the freeze | engine | chain | — |
-
-Everything that decides where money may go is on chain or signed by a person
-in their own wallet. The API carries requests and signatures; it holds no key
-and decides nothing alone.
-
-## 5. What the engine offers 1Click
-
-Server to server, for 1Click's backend:
-
-| Call | Returns | Today |
+| Action | Signed by | Form |
 |---|---|---|
-| **Prepare** an operation (with the quote's deposit address for a swap) | the wallet contract's request and the engine's half, or the refusal | runs, called by the agent; a 1Click credential to add |
-| **Operation status** | prepared, waiting for approvers, relayed, succeeded, failed | runs |
-| **Policy, as stated** | the owner's policy text with the engine's signed statement over it, so 1Click (or the agent) can show it and know it is the one the engine judges by | runs |
-| **Events** | an approval is needed, and the other wallet events, signed | runs (webhooks) |
-| **Check** an operation for a wallet contract | allowed / needs approvers / refused, with the reason; nothing is signed | runs for the working balance; to add for the wallet contract |
+| Set up the wallet contract | owner | one message (the agent's key follows from it) and one transaction |
+| Store or change the policy | owner; a locked policy also its approvers | a transaction carrying the policy, encrypted for the engine |
+| Approve an operation above the limits | each approver | a signed message (NEP-413) over the exact operation, or a transaction for an approver that is a contract |
+| Freeze, unfreeze | owner | a transaction to the policy contract |
+| Leave without the engine | owner | transactions to the governance contract; then an offline tool signs with both keys |
 
-The engine holds 1Click to the same rule as anyone: an operation counts only
-with the agent's signature, and the policy is read from the chain, not taken
-from the caller.
+Every one of them is signed in the signer's own wallet. The engine holds no
+key of the owner's or the approvers'.
 
-## 6. Two balances: main and working
+## 6. What the engine offers
 
-* **Main balance, the wallet contract.** Two signatures for every move;
-  NEAR and NEAR Intents, and other chains through 1Click swaps and
-  withdrawals.
-* **Working balance, an enclave-held account.** Signed by the engine alone,
-  under the same policy and limits: one call per move and no NEAR transaction,
-  for a confidential balance, EVM chains, Solana and venues. The agent moves to
-  it what the work needs and returns the rest.
+| Call | Returns |
+|---|---|
+| **Prepare** an operation | the wallet contract's request and the engine's half, a wait for approvers, or the refusal |
+| **Status** of an operation | prepared, waiting for approvers, sent, succeeded, failed |
+| **Check** an operation | allowed, needs approvers or refused, with the reason; nothing signed (the working balance today; the wallet contract to add) |
+| **Policy, as stated** | the policy text with the engine's signed statement over it |
+| **Events** | an approval is needed, and the wallet's other events, signed |
 
-One policy and one set of limits cover both.
+## 7. What runs today
 
-## 7. What 1Click adds
+The engine with all the rules above and the owner's exit; the wallet
+contract's two-key signing standard on the NEAR Intents wallet contract; an
+API, a JS SDK and the owner's setup page, end to end on testnet. A swap from a
+wallet contract through a 1Click quote and one `mt_transfer` is checked on
+mainnet.
 
-| Item | Why | Size |
-|---|---|---|
-| Call **prepare** before taking a deposit from a wallet contract | the move needs the engine's half | one call |
-| Hand the agent the request to sign; take back its half | the agent signs last, over the exact bytes | one round trip |
-| Relay `w_execute_signed` | the move reaches the chain with the route it belongs to | the relayer exists |
-| Pass **check** results and reasons to the agent | an agent learns why it was refused | error mapping |
-| **A signing standard for a contract** in `MultiPayload` (NEP-641, `w_resolve_auth`) | confidential intents and signed intents from the wallet contract, with no NEAR transaction; the wallet contract's two-key standard already implements the contract side (`verify_offchain_msg`) | 1Click and the Intents verifier |
+---
 
-The first four make swaps and withdrawals from the wallet contract work through
-1Click. The fifth moves the confidential balance from the working account to
-the wallet contract.
+# Part 2. Inside the 1Click API
 
-## 8. What already runs
+## 8. 1Click's own pattern
 
-* The policy engine: kinds of operation, limits per transaction and per period,
-  receivers' allowlists, M-of-N approvals, freeze, a lock on the policy itself;
-  the owner's exit.
-* The wallet contract's two-key signing standard on the NEAR Intents wallet
-  contract, the engine's side, an API and a JS SDK, and the owner's setup page,
-  end to end on testnet.
-* Swaps from a wallet contract through 1Click by a quote and one `mt_transfer`,
-  checked on mainnet.
+The 1Click API already works in three steps:
 
-## 9. To agree on
+1. **`/v0/generate-intent`** checks the target state and the caller's right to
+   act, and returns an unsigned payload.
+2. The user signs it in their own wallet.
+3. **`/v0/submit-intent`** checks the signature and executes.
+
+The policy engine fits into steps 1 and 3. Agents and apps keep one entrance,
+the 1Click API, and see the engine only through its answers.
+
+## 9. A move from the wallet contract, in 1Click's steps
+
+| 1Click step | What happens |
+|---|---|
+| `/v0/quote` | as today; the quote's recipient and refund address are the wallet contract |
+| `/v0/generate-intent` for a wallet contract | 1Click asks the engine to **prepare** the operation with the quote's deposit address; the engine judges it and returns the request with its half; 1Click returns the request as the payload to sign |
+| the agent signs | the agent's key signs the request, last |
+| `/v0/submit-intent` | 1Click joins the two halves and sends the request to the wallet contract |
+| `/v0/status` | as today |
+
+A transfer, a contract call or a withdrawal on NEAR is the same, without the
+quote. A refusal comes back from `generate-intent` with the policy's reason; an
+operation above the threshold comes back as waiting for the approvers.
+
+## 10. The owner's and approvers' actions, in the same steps
+
+Each action of section 5 is a payload to sign, so 1Click can offer it the same
+way: `generate-intent` returns the transaction or the message, the owner or the
+approver signs it in their wallet, `submit-intent` sends it.
+
+| Action | Payload |
+|---|---|
+| Store or change the policy | the `store_wallet_policy` transaction, with the policy the engine encrypted and stated |
+| Approve | the NEP-413 message over the exact operation |
+| Freeze, unfreeze | the transaction to the policy contract |
+| Set up | the setup message, then the transaction that creates the wallet contract |
+
+The owner's exit stays on chain, with NEAR and NEAR MPC: it works with no
+service at all.
+
+## 11. What 1Click adds
+
+| Item | What it is |
+|---|---|
+| A wallet contract as a signer | `generate-intent` and `submit-intent` for a signer that is a wallet contract: the payload is the wallet contract's request, the signature has two halves |
+| One call to the engine in `generate-intent` | **prepare**, with the quote's deposit address |
+| Sending the request | `submit-intent` calls `w_execute_signed` on the wallet contract |
+| Request types for the owner and approvers | section 10, if 1Click offers those actions in its API |
+| Passing the engine's answers through | the refusal reasons, the wait for approvers, the statuses |
+| A contract signing standard in `MultiPayload` (NEP-641, `w_resolve_auth`) | signed intents and confidential intents from the wallet contract with no NEAR transaction; the wallet contract's two-key standard already implements the contract side |
+
+## 12. To agree on
 
 | Question | Our proposal |
 |---|---|
-| How an agent authenticates to 1Click | by its key A, the key that signs its moves |
+| How an agent authenticates to 1Click | by its key, the key that signs its moves |
 | Where the spending counters live | in the engine, one set across both balances |
-| One policy schema | the engine's: kinds, limits per transaction and per period, allowlists, approvals, lock, freeze |
+| One policy schema | the engine's (section 2) |
 | Errors and events | the engine's codes passed through, mapped once |
-| The contract signing standard (§7, last row) | NEP-641, on 1Click's and the Intents verifier's side |
+| The contract signing standard (section 11, last row) | NEP-641, on 1Click's and the Intents verifier's side |
