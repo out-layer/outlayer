@@ -124,7 +124,7 @@ One policy and one set of limits cover both.
 |---|---|---|
 | Call **prepare** before taking a deposit from a wallet contract | the move needs the engine's half | one call |
 | Hand the agent the request to sign; take back its half | the agent signs last, over the exact bytes | one round trip |
-| Relay `w_execute_signed` | the agent need not hold NEAR for gas | the relayer exists |
+| Relay `w_execute_signed` | the move reaches the chain with the route it belongs to | the relayer exists |
 | Pass **check** results and reasons to the agent | an agent learns why it was refused | error mapping |
 | **A signing standard for a contract** in `MultiPayload` (NEP-641, `w_resolve_auth`) | confidential intents and signed intents from the wallet contract, with no NEAR transaction; the wallet contract's two-key standard already implements the contract side (`verify_offchain_msg`) | 1Click and the Intents verifier |
 
@@ -148,7 +148,6 @@ the wallet contract.
 | Question | Our proposal |
 |---|---|
 | How an agent authenticates to 1Click | by its key A, the key that signs its moves |
-| Who relays and pays gas | 1Click's relayer |
 | Where the spending counters live | in the engine, one set across both balances |
 | One policy schema | the engine's: kinds, limits per transaction and per period, allowlists, approvals, lock, freeze |
 | Errors and events | the engine's codes passed through, mapped once |
