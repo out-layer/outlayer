@@ -7116,6 +7116,50 @@ mod policy_lock_tests {
         assert!(matches!(&err, ApiError::Forbidden(m) if m.starts_with("policy is locked")), "{err:?}");
     }
 
+    /// The policy's own freeze under a lock: with the contract's flag clear,
+    /// the wallet's policy is read as frozen and every operation is refused as
+    /// such; setting the freeze and lifting it are both writes the quorum
+    /// decides, so the owner's key alone does neither.
+    #[tokio::test]
+    async fn a_freeze_in_a_locked_policy_is_set_and_lifted_only_by_its_quorum() {
+        use shared_tee_helpers::wallet_policy::{evaluate, Decision};
+        let mut frozen = current_locked();
+        frozen["frozen"] = json!(true);
+
+        // Frozen by its policy alone: every operation is refused as frozen.
+        let (state, _) = chain(Some((frozen.clone(), 1, true, false))).await;
+        let (policy, _) = load_wallet_policy_with_owner(&state, WALLET_ID, None)
+            .await
+            .expect("the chain is read")
+            .expect("a policy is on chain");
+        assert!(policy.frozen, "the policy's own freeze is read");
+        let transfer = Op::Transfer { to: "bob.testnet".into(), amount: "1".into() };
+        assert!(matches!(evaluate(&policy, &transfer, None, 1_800_000_000), Decision::Frozen));
+
+        // Lifting it: refused without the votes, signed with them, still locked.
+        let pk = pubkey(&state).await;
+        let lift = blob(&state, &current_locked()).await;
+        let err = sign(&state, request(&lift, None)).await.expect_err("the owner alone lifts nothing");
+        assert!(matches!(&err, ApiError::Forbidden(m) if m.starts_with("policy is locked")), "{err:?}");
+        let hash = request_hash(&update_op(&pk, &current_locked(), 2, CALLER));
+        let resp = sign(&state, request(&lift, Some(vote(&pk, &hash, "a.testnet", [5u8; 32]))))
+            .await
+            .expect("the quorum lifts the freeze");
+        assert_signed_over(&resp, &lift, 2, true);
+
+        // Setting it on a locked policy: the same.
+        let (state, _) = chain(Some((current_locked(), 1, true, false))).await;
+        let pk = pubkey(&state).await;
+        let set = blob(&state, &frozen).await;
+        let err = sign(&state, request(&set, None)).await.expect_err("the owner alone sets nothing under the lock");
+        assert!(matches!(&err, ApiError::Forbidden(m) if m.starts_with("policy is locked")), "{err:?}");
+        let hash = request_hash(&update_op(&pk, &frozen, 2, CALLER));
+        let resp = sign(&state, request(&set, Some(vote(&pk, &hash, "a.testnet", [5u8; 32]))))
+            .await
+            .expect("the quorum sets the freeze");
+        assert_signed_over(&resp, &set, 2, true);
+    }
+
     /// `wallet/sign` refuses a policy update before touching the chain: the RPC
     /// here is dead, and a read would answer InternalError, not BadRequest.
     #[tokio::test]

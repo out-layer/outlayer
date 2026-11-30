@@ -14,7 +14,7 @@ at risk, and what the owner does about it. The design itself is in
 | NEAR MPC is compromised | 11 of the 16 mainnet nodes | **none** | nothing |
 | OutLayer's governance is used against its users | a quorum of the OutLayer DAO's members | **none** | leaves through the owner exit (24 to 48 hours) before a change of the DAO contract's code or of the approved builds takes effect (72 hours after its vote) |
 | The agent's machine or model is compromised | the agent's host, or a prompt injection | **what the policy allows** without the owner | freezes; then sets up a new agent key and wallet contract, allows that account in the policy, unfreezes and moves the funds, or leaves through the exit; replaces the agent's API and payment keys |
-| The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | with the approvers, moves the funds out; replaces the key |
+| The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | with the approvers, freezes the wallet in its policy, which the stolen key cannot lift; then, with their quorum, moves the funds out; replaces the key |
 | A relayer, proxy or RPC on the path | a position on the network | **none** | nothing |
 
 **What the policy allows** is the owner's choice: the kinds of operation,
@@ -172,6 +172,11 @@ Malware on the agent's host, a stolen key A, or a prompt injection.
   alone is not. The approvers and the owner then move the funds out, and the
   owner replaces the key. A wallet contract installed on the owner's own
   account is under that account's keys.
+* **A freeze the stolen key cannot lift.** With the approvers' quorum the
+  owner stores the policy with its own freeze set: the wallet then starts no
+  operation, and lifting that freeze is a policy change that needs the
+  quorum again.
+  The owner's instant freeze stays one transaction from their account.
 * **The owner exit** takes the window the owner set, and any single approver
   cancels it.
 * The lock is the owner's choice; the approvers can be a Ledger, a second

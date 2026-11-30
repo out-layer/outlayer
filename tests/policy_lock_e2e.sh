@@ -40,7 +40,12 @@
 #       on). A keeps the lock on purpose: had A unlocked the policy, C's
 #       approvers would no longer be approvers and their votes would be
 #       refused at the door, never reaching the keystore
-#   L13 the quorum unlocks the policy (version 5) and it deletes
+#   L15 a freeze in the policy itself: the quorum stores `frozen: true`
+#       (version 5); the wallet refuses with the contract's flag clear; the
+#       owner sets and lifts the contract's freeze alone and the wallet STILL
+#       refuses; lifting the policy's freeze is held for the approvers; with
+#       their quorum it is lifted (version 6) and the wallet answers again
+#   L13 the quorum unlocks the policy (the next version) and it deletes
 #   L14 a second wallet of PARENT names the same receiver: its held write is
 #       announced under ITS wallet id, verified, and a wait keyed on the first
 #       wallet's id does not take it; its policy is then unlocked and deleted
@@ -142,6 +147,23 @@ hold() {
   api - GET "/wallet/v1/approval/$AID" >/dev/null
   WPK=$(jq -r '.wallet_pubkey' <<<"$BODY")
   pass "$1 held: approval $AID, request $RID"
+}
+# transfer_refused_frozen <desc> — a transfer from the wallet is refused as
+# frozen. The policy is judged before the balance, so the wallet needs no funds.
+transfer_refused_frozen() {
+  api "$SEED" POST /wallet/v1/transfer \
+    "$(jq -nc --arg to "$PARENT" '{chain:"near", to:$to, amount:"1000000000000000000000"}')" >/dev/null
+  [[ "$HTTP" == 403 && "$(jq -r '.error // empty' <<<"$BODY")" == wallet_frozen ]] && pass "$1 transfer refused: wallet_frozen" \
+    || fail "$1 transfer answered HTTP $HTTP $(jq -r '.error // .message // ""' <<<"$BODY" | head -c 160), expected 403 wallet_frozen"
+}
+# policy_frozen_is <desc> <true|false> — GET /policy after the coordinator's
+# cache is dropped: the wallet's freeze as the API reports it.
+# Both `frozen` (either freeze) and `policy_frozen` (the policy's own) are judged.
+policy_frozen_is() {
+  api "$SEED" POST /wallet/v1/invalidate-cache "$(jq -nc --arg w "$WALLET_ID" '{wallet_id:$w}')" >/dev/null
+  api "$SEED" GET /wallet/v1/policy >/dev/null
+  local got; got="$(jq -r .frozen <<<"$BODY")/$(jq -r .policy_frozen <<<"$BODY")"
+  [[ "$got" == "$2/$2" ]] && pass "$1 GET /policy frozen/policy_frozen $got" || fail "$1 GET /policy frozen/policy_frozen $got, expected $2/$2"
 }
 wait_request() { # wait_request <rid> — ST, BODY
   local i; ST=""
@@ -397,13 +419,60 @@ if [[ -n "${A_AID:-}" && -n "${B_AID:-}" && -n "${C_AID:-}" ]]; then
   meta_is "L12 end" 4 true
 fi
 
+# ── L15 ──────────────────────────────────────────────────────────────────────
+log "L15 a freeze in the policy: set by the quorum, kept through the owner's unfreeze, lifted by the quorum"
+FROZEN_B=$(jq -c '. + {frozen:true}' <<<"$LOCKED_B")
+if hold "L15 freeze" "$FROZEN_B"; then
+  [[ "$(jq -r '.request_data.policy_json | fromjson | .frozen' <<<"$BODY")" == true ]] \
+    && pass "L15 the approvers see the freeze in the policy they vote on" || fail "L15 request_data.policy_json does not carry frozen: true"
+  quorum "L15 freeze" "$AID" "$RHASH"; wait_request "$RID"
+  if [[ "$ST" == success ]] && { store_write "$(jq -c '.result' <<<"$BODY")"; landed "L15 the quorum's freeze stored"; }; then
+    meta_is "L15 the contract's flag is clear" 5 true false
+    policy_frozen_is "L15 frozen by the policy alone" true
+    transfer_refused_frozen "L15 frozen by the policy alone"
+
+    call "$PARENT" freeze_wallet "$(jq -nc --arg k "$WALLET_PUBKEY" '{wallet_pubkey:$k}')" '0 NEAR'
+    landed "L15 the owner sets the contract's freeze"
+    call "$PARENT" unfreeze_wallet "$(jq -nc --arg k "$WALLET_PUBKEY" '{wallet_pubkey:$k}')" '0 NEAR'
+    landed "L15 the owner lifts the contract's freeze alone" && meta_is "L15 after the owner's unfreeze" 5 true false
+    policy_frozen_is "L15 after the owner's unfreeze" true
+    # The keystore reads the chain through its own RPC, which may be a block behind
+    # the one this suite reads: asked again after a pause, so the refusal is the
+    # policy's and not a contract flag not yet seen as lifted.
+    sleep 8
+    transfer_refused_frozen "L15 after the owner's unfreeze, the policy's freeze holds:"
+
+    if hold "L15 lift" "$LOCKED_B"; then
+      pass "L15 lifting the policy's freeze waits for the approvers"
+      meta_is "L15 nothing stored while held" 5 true false
+      quorum "L15 lift" "$AID" "$RHASH"; wait_request "$RID"
+      if [[ "$ST" == success ]] && { store_write "$(jq -c '.result' <<<"$BODY")"; landed "L15 the quorum lifts the freeze"; }; then
+        meta_is "L15 lifted" 6 true false
+        policy_frozen_is "L15 lifted" false
+        api "$SEED" POST /wallet/v1/transfer \
+          "$(jq -nc --arg to "$PARENT" '{chain:"near", to:$to, amount:"1000000000000000000000"}')" >/dev/null
+        # Under the locked 2-of-2 policy a transfer is held for its approvers: the
+        # wallet judges it again, and nothing moves without their votes.
+        [[ -n "$(jq -r '.approval_id // empty' <<<"$BODY")" ]] \
+          && pass "L15 the wallet takes operations again: the transfer is held for the approvers" \
+          || fail "L15 after the lift the transfer answered HTTP $HTTP $(jq -r '.error // .message // ""' <<<"$BODY" | head -c 160), expected an approval"
+      else
+        fail "L15 lifting the freeze ended $ST: $(jq -c '.result' <<<"$BODY" | head -c 200)"
+      fi
+    fi
+  else
+    fail "L15 the freeze ended $ST: $(jq -c '.result' <<<"$BODY" | head -c 200)"
+  fi
+fi
+
 # ── L13 ──────────────────────────────────────────────────────────────────────
 log "L13 the quorum unlocks, then the policy deletes"
+L13_V=$(( $(meta | jq -r '.version') + 1 ))
 if hold "L13" "$OPEN"; then
   quorum "L13" "$AID" "$RHASH"; wait_request "$RID"
   if [[ "$ST" == success ]]; then
     store_write "$(jq -c '.result' <<<"$BODY")"
-    landed "L13 unlocked (version 5)" && meta_is "L13" 5 false
+    landed "L13 unlocked (version $L13_V)" && meta_is "L13" "$L13_V" false
   else
     fail "L13 unlock ended $ST: $(jq -c '.result' <<<"$BODY" | head -c 200)"
   fi

@@ -675,6 +675,13 @@ operation, with amounts below the policy's threshold passing without one.
   request carries the enclave's half, and the wallet contract accepts it with
   the agent's half until its ten minutes end. A wallet has one prepared
   request at a time, so that is one request at most.
+- **Two freezes.** `freeze_wallet` on the policy contract is the owner's
+  instant brake: one transaction stops new requests, and `unfreeze_wallet`
+  lifts it, both from the owner's account alone. The policy's own `frozen`
+  (`encrypt-policy` with `"frozen": true`) stops them the same way and is part
+  of the policy, so on a locked policy setting it and lifting it are policy
+  changes that wait for the approvers' quorum: the owner's key alone cannot
+  lift it. While either is set, nothing is prepared (`403 wallet_frozen`).
 - One operation of a wallet runs at a time (`409 wallet_busy`), so the limits
   are counted correctly.
 - The working account pays the gas of every relay, and keeps **0.5 NEAR** for

@@ -36,7 +36,7 @@ work needs and returns the rest. One policy and one set of limits cover both.
 | Receivers | an allowlist or a blocklist |
 | Approvals | M of N approvers sign the exact operation above an amount; an amount per period runs without them; a payment to an unlisted address can wait for them instead of being refused |
 | Lock | a change of the policy, and the owner's exit, need the same approvers |
-| Freeze | one transaction from the owner stops new operations at once |
+| Freeze | one transaction from the owner stops new operations at once; under a lock, a freeze written into the policy is lifted only by the approvers |
 
 The policy lives on NEAR, stored by the owner's account and changed by no one
 else. The engine reads it from the chain before every signature.
