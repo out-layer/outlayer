@@ -75,10 +75,12 @@ for a in "$APPROVER" "$APPROVER2"; do
 done
 
 # vote <approve|reject> <account> — a NEP-413 vote by <account>'s own key over
-# the approval AID / wallet WPK / hash RHASH.
+# the approval AID / wallet WPK / hash RHASH, ending with the approval's end as
+# its detail names it.
 vote() {
-  local verb=$1 who=$2 msg nonce sig body
-  msg="$verb:$AID:$WPK:$RHASH"
+  local verb=$1 who=$2 msg nonce sig body vu
+  vu=$(curl -sS --max-time 20 "$COORDINATOR_URL/wallet/v1/approval/$AID" | jq -r '.valid_until // empty')
+  msg="$verb:$AID:$WPK:$RHASH:$vu"
   nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   sig=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$(creds "$who" private_key)" "$RECOVERY_BIN" sign-nep413 \
     --message "$msg" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce" | jq -r '.signature')

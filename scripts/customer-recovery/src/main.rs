@@ -605,9 +605,9 @@ fn verify_sign_message_subcommand(
 /// --message <s> --recipient <s> --nonce-base64 <b64>`
 ///
 /// Produces a NEP-413 signature in base64. The inverse of
-/// `verify-sign-message`. Used by `tests/approval_flow_e2e.sh` to
-/// have the approver locally sign `approve:<approval_id>:<request_hash>`
-/// without a wallet UI.
+/// `verify-sign-message`. Used by the e2e suites to have an approver
+/// sign its vote (`approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`)
+/// locally, without a wallet UI.
 ///
 /// Parse an `ed25519:<base58>` NEAR-expanded private key into a
 /// `SigningKey` + base58 pubkey, with a **consistency check** that

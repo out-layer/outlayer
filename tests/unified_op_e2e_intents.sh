@@ -50,7 +50,7 @@
 #   Everything here is HEADLESS (no browser wallet) — every signature is produced locally by
 #   `scripts/customer-recovery` from keys in ~/.near-credentials. "Real user signature" in the
 #   dashboard sense is NOT required; the dashboard's dumb approve/reject is the same NEP-413 string
-#   this suite signs (`{vote}:{approval_id}:{wallet_pubkey}:{request_hash}`).
+#   this suite signs (`{vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`).
 #
 # ── NOT coordinator-reachable on testnet (documented, covered by crate unit tests) ────────────────
 #   * raw_sign chains allowlist — no coordinator endpoint builds Op::Raw (raw signing is keystore-only,
@@ -652,7 +652,7 @@ fi
 #       used to be rejected ("does not support multisig"). It now returns pending_approval
 #       and, after the approval threshold is met, the keystore signs the Trusted artifact
 #       (the 1Click quote is fetched FRESH at execution; approval binds token_in/amount_in).
-#       Mirrors T4's machinery: approval:{threshold,approvers}, the {vote}:{aid}:{wpk}:{hash}
+#       Mirrors T4's machinery: approval:{threshold,approvers}, the {vote}:{aid}:{wpk}:{hash}:{valid_until}
 #       NEP-413 vote over the API-provided request_hash, POST /wallet/v1/approve/<aid>,
 #       and polling /wallet/v1/requests/<rid> for the status transition.
 # ════════════════════════════════════════════════════════════════════════════════
@@ -662,13 +662,14 @@ if want T9 && intents_mainnet T9; then
   if [[ -f "$CREDS_DIR/$APPROVER1.json" ]]; then
     A1_PRIV=$(jq -r .private_key "$CREDS_DIR/$APPROVER1.json"); A1_PUB=$(jq -r .public_key "$CREDS_DIR/$APPROVER1.json")
 
-    # vote helper: identical binding to T4 — fetch wallet_pubkey from the approval and sign
-    # the NEP-413 string {vote}:{approval_id}:{wallet_pubkey}:{request_hash}, then POST it.
+    # vote helper: identical binding to T4 — fetch wallet_pubkey and valid_until from the approval and sign
+    # the NEP-413 string {vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}, then POST it.
     vote() {
-      local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk
-      wpk=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid" | jq -r '.wallet_pubkey // empty')
+      local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk vu det
+      det=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid")
+      wpk=$(echo "$det" | jq -r '.wallet_pubkey // empty'); vu=$(echo "$det" | jq -r '.valid_until // empty')
       nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
-      sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
+      sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h:$vu" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
       sig=$(echo "$sj" | jq -r '.signature')
       curl -sS -o /tmp/uop.body -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/$v/$aid" -H 'Content-Type: application/json' \
         -d "$(jq -nc --arg s "$sig" --arg pk "$pub" --arg ac "$acct" --arg nc "$nonce" '{signature:$s,public_key:$pk,account_id:$ac,nonce:$nc}')"
@@ -737,10 +738,11 @@ if want T10 && intents_mainnet T10; then
     A1_PRIV=$(jq -r .private_key "$CREDS_DIR/$APPROVER1.json"); A1_PUB=$(jq -r .public_key "$CREDS_DIR/$APPROVER1.json")
 
     vote() {
-      local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk
-      wpk=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid" | jq -r '.wallet_pubkey // empty')
+      local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk vu det
+      det=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid")
+      wpk=$(echo "$det" | jq -r '.wallet_pubkey // empty'); vu=$(echo "$det" | jq -r '.valid_until // empty')
       nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
-      sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
+      sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h:$vu" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
       sig=$(echo "$sj" | jq -r '.signature')
       curl -sS -o /tmp/uop.body -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/$v/$aid" -H 'Content-Type: application/json' \
         -d "$(jq -nc --arg s "$sig" --arg pk "$pub" --arg ac "$acct" --arg nc "$nonce" '{signature:$s,public_key:$pk,account_id:$ac,nonce:$nc}')"
@@ -968,12 +970,13 @@ if [[ "${T12M:-0}" == "1" ]] && want T12m && intents_mainnet T12m; then
     A1_PRIV=$(jq -r .private_key "$CREDS_DIR/$APPROVER1.json"); A1_PUB=$(jq -r .public_key "$CREDS_DIR/$APPROVER1.json")
     P_PUB=$(jq -r .public_key "$CREDS_DIR/$PARENT.json")
 
-    # The T9/T10 vote: sign {vote}:{approval_id}:{wallet_pubkey}:{request_hash} (NEP-413) and POST it.
+    # The T9/T10 vote: sign {vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until} (NEP-413) and POST it.
     vote() {
-      local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk
-      wpk=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid" | jq -r '.wallet_pubkey // empty')
+      local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk vu det
+      det=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid")
+      wpk=$(echo "$det" | jq -r '.wallet_pubkey // empty'); vu=$(echo "$det" | jq -r '.valid_until // empty')
       nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
-      sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
+      sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h:$vu" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
       sig=$(echo "$sj" | jq -r '.signature')
       curl -sS -o /tmp/uop.body -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/$v/$aid" -H 'Content-Type: application/json' \
         -d "$(jq -nc --arg s "$sig" --arg pk "$pub" --arg ac "$acct" --arg nc "$nonce" '{signature:$s,public_key:$pk,account_id:$ac,nonce:$nc}')"
@@ -1374,12 +1377,13 @@ if want T16 && intents_mainnet T16; then
         note "T16b skipped — APPROVER1 creds required for the confidential-multisig part"
       else
         A1_PRIV=$(jq -r .private_key "$CREDS_DIR/$APPROVER1.json"); A1_PUB=$(jq -r .public_key "$CREDS_DIR/$APPROVER1.json")
-        # vote helper: identical binding to T9/T10 — sign NEP-413 {vote}:{approval_id}:{wallet_pubkey}:{request_hash}.
+        # vote helper: identical binding to T9/T10 — sign NEP-413 {vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}.
         vote() {
-          local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk
-          wpk=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid" | jq -r '.wallet_pubkey // empty')
+          local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk vu det
+          det=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid")
+          wpk=$(echo "$det" | jq -r '.wallet_pubkey // empty'); vu=$(echo "$det" | jq -r '.valid_until // empty')
           nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
-          sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
+          sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h:$vu" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
           sig=$(echo "$sj" | jq -r '.signature')
           curl -sS -o /tmp/uop.body -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/$v/$aid" -H 'Content-Type: application/json' \
             -d "$(jq -nc --arg s "$sig" --arg pk "$pub" --arg ac "$acct" --arg nc "$nonce" '{signature:$s,public_key:$pk,account_id:$ac,nonce:$nc}')"

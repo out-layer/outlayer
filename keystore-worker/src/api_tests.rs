@@ -1,5 +1,15 @@
 use super::*;
 
+/// An approval's end an hour from this run's start: inside the window the
+/// keystore takes votes in. One value per run, so a vote and its ballot agree.
+#[cfg(test)]
+fn open_until() -> u64 {
+    static OPEN_UNTIL: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600
+    });
+    *OPEN_UNTIL
+}
+
 #[cfg(test)]
 mod wallet_sign_tests {
     use super::*;
@@ -647,7 +657,7 @@ mod wallet_sign_tests {
     // --- Approval binding: a substituted op cannot reuse genuine approvals ---------
     //
     // The keystore derives request_hash from the canonical op and the approvers sign
-    // `approve:{id}:{wallet_pubkey}:{request_hash}` (see `approval_vote_message`). If any
+    // `approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}` (see `approval_vote_message`). If any
     // op field is substituted, request_hash changes, so a signature collected for the
     // original op fails to verify against the substituted op's message — the binding is
     // automatic. The `sign_vote` helper below exercises this substitution/domain-separation
@@ -905,14 +915,19 @@ mod tests {
         let pub_b = "ed25519:BBBB";
         // The wallet pubkey is part of the signed string, so a signature collected for
         // wallet A's message can never satisfy wallet B's (different message → different sig).
-        let a = approval_vote_message(VoteVerb::Approve, id, pub_a, hash);
-        let b = approval_vote_message(VoteVerb::Approve, id, pub_b, hash);
+        let a = approval_vote_message(VoteVerb::Approve, id, pub_a, hash, 7);
+        let b = approval_vote_message(VoteVerb::Approve, id, pub_b, hash, 7);
         assert_ne!(a, b, "approval message must differ per wallet pubkey");
-        assert_eq!(a, "approve:appr-1:ed25519:AAAA:abc123");
+        assert_eq!(a, "approve:appr-1:ed25519:AAAA:abc123:7");
         // approve vs reject are domain-separated for the SAME wallet.
         assert_ne!(
-            approval_vote_message(VoteVerb::Approve, id, pub_a, hash),
-            approval_vote_message(VoteVerb::Reject, id, pub_a, hash)
+            approval_vote_message(VoteVerb::Approve, id, pub_a, hash, 7),
+            approval_vote_message(VoteVerb::Reject, id, pub_a, hash, 7)
+        );
+        // and a vote names the end of its approval: another end, another text.
+        assert_ne!(
+            approval_vote_message(VoteVerb::Approve, id, pub_a, hash, 7),
+            approval_vote_message(VoteVerb::Approve, id, pub_a, hash, 8)
         );
     }
 
@@ -1470,6 +1485,7 @@ mod tests {
             Some(&ApprovalInfo {
                 approval_id: "a1".to_string(),
                 recipient: "definitely-not-this-keystore.testnet".to_string(),
+                valid_until: open_until(),
                 approvals: votes(MAX_APPROVAL_VOTES + 1),
                 rejections: vec![],
                 contract_approvals: vec![],
@@ -1502,6 +1518,7 @@ mod tests {
             Some(&ApprovalInfo {
                 approval_id: "a1".to_string(),
                 recipient: "outlayer.test".to_string(),
+                valid_until: open_until(),
                 approvals: vec![],
                 rejections: votes(MAX_APPROVAL_VOTES + 1),
                 contract_approvals: vec![],
@@ -1533,6 +1550,7 @@ mod tests {
             Some(&ApprovalInfo {
                 approval_id: "a1".to_string(),
                 recipient: "definitely-not-this-keystore.testnet".to_string(),
+                valid_until: open_until(),
                 approvals: votes(MAX_APPROVAL_VOTES),
                 rejections: vec![],
                 contract_approvals: vec![],
@@ -6195,7 +6213,7 @@ mod contract_vote_tests {
     const AID: &str = "a1";
 
     fn msg(verb: VoteVerb) -> String {
-        approval_vote_message(verb, AID, WALLET, HASH)
+        approval_vote_message(verb, AID, WALLET, HASH, open_until())
     }
 
     fn policy(approvers: serde_json::Value, required: u64) -> shared_tee_helpers::wallet_policy::Policy {
@@ -6215,6 +6233,7 @@ mod contract_vote_tests {
         ApprovalInfo {
             approval_id: AID.to_string(),
             recipient: "outlayer.test".to_string(),
+            valid_until: open_until(),
             approvals: vec![],
             rejections: vec![],
             contract_approvals: approvals,
@@ -6322,18 +6341,25 @@ mod contract_vote_tests {
     #[test]
     fn a_ballot_without_contract_votes_still_reads() {
         let old: ApprovalInfo = serde_json::from_value(json!({
-            "approval_id": "a", "recipient": "r", "approvals": [], "rejections": []
+            "approval_id": "a", "recipient": "r", "valid_until": 7, "approvals": [], "rejections": []
         }))
         .unwrap();
+        assert!(
+            serde_json::from_value::<ApprovalInfo>(json!({
+                "approval_id": "a", "recipient": "r", "approvals": [], "rejections": []
+            }))
+            .is_err(),
+            "a ballot that names no end is not one"
+        );
         assert!(old.contract_approvals.is_empty() && old.contract_rejections.is_empty());
         let new: ApprovalInfo = serde_json::from_value(json!({
-            "approval_id": "a", "recipient": "r", "approvals": [],
+            "approval_id": "a", "recipient": "r", "valid_until": 7, "approvals": [],
             "contract_approvals": [{"approver_id": "w.near", "shape": "eip712", "authorization": "{}"}]
         }))
         .unwrap();
         assert_eq!(new.contract_approvals[0].shape, shared_tee_helpers::contract_vote::Shape::Eip712);
         assert!(serde_json::from_value::<ApprovalInfo>(json!({
-            "approval_id": "a", "recipient": "r", "approvals": [],
+            "approval_id": "a", "recipient": "r", "valid_until": 7, "approvals": [],
             "contract_approvals": [{"approver_id": "w.near", "shape": "passkey", "authorization": "{}"}]
         }))
         .is_err(), "an unknown shape must not parse");
@@ -6659,7 +6685,7 @@ mod payment_check_multisig_tests {
         use sha2::{Digest, Sha256};
         let wallet_pubkey = derive_wallet_ed25519_pubkey(state, None, WALLET_ID).await.expect("wallet pubkey");
         let request_hash = shared_tee_helpers::wallet_policy::request_hash(&check_op());
-        let message = approval_vote_message(VoteVerb::Approve, APPROVAL_ID, &wallet_pubkey, &request_hash);
+        let message = approval_vote_message(VoteVerb::Approve, APPROVAL_ID, &wallet_pubkey, &request_hash, open_until());
         let sk = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
         let nonce = [9u8; 32];
         let payload = Nep413Payload { message, nonce, recipient: "outlayer.test".to_string(), callback_url: None };
@@ -6669,6 +6695,7 @@ mod payment_check_multisig_tests {
         json!({
             "approval_id": APPROVAL_ID,
             "recipient": "outlayer.test",
+            "valid_until": open_until(),
             "approvals": [{
                 "approver_id": "a.testnet",
                 "public_key": format!("ed25519:{}", bs58::encode(sk.verifying_key().to_bytes()).into_string()),
@@ -6874,7 +6901,7 @@ mod policy_lock_tests {
 
     /// One NEP-413 YES vote over `hash` for this wallet, by `approver` with `key`.
     fn vote(pubkey: &str, hash: &str, approver: &str, key: [u8; 32]) -> serde_json::Value {
-        let message = approval_vote_message(VoteVerb::Approve, APPROVAL_ID, pubkey, hash);
+        let message = approval_vote_message(VoteVerb::Approve, APPROVAL_ID, pubkey, hash, open_until());
         let sk = ed25519_dalek::SigningKey::from_bytes(&key);
         let nonce = [9u8; 32];
         let payload = Nep413Payload { message, nonce, recipient: "outlayer.test".to_string(), callback_url: None };
@@ -6882,7 +6909,7 @@ mod policy_lock_tests {
         to_hash.extend_from_slice(&borsh::to_vec(&payload).unwrap());
         let sig = sk.sign(&Sha256::digest(&to_hash));
         json!({
-            "approval_id": APPROVAL_ID, "recipient": "outlayer.test",
+            "approval_id": APPROVAL_ID, "recipient": "outlayer.test", "valid_until": open_until(),
             "approvals": [{
                 "approver_id": approver,
                 "public_key": format!("ed25519:{}", bs58::encode(sk.verifying_key().to_bytes()).into_string()),
@@ -7088,9 +7115,9 @@ mod policy_lock_tests {
         let data = blob(&state, &new_open()).await;
         let pk = pubkey(&state).await;
         let hash = request_hash(&update_op(&pk, &new_open(), 2, CALLER));
-        *chain.resolve_to.lock().unwrap() = approval_vote_message(VoteVerb::Approve, APPROVAL_ID, &pk, &hash);
+        *chain.resolve_to.lock().unwrap() = approval_vote_message(VoteVerb::Approve, APPROVAL_ID, &pk, &hash, open_until());
         let ballot = json!({
-            "approval_id": APPROVAL_ID, "recipient": "outlayer.test", "approvals": [],
+            "approval_id": APPROVAL_ID, "recipient": "outlayer.test", "valid_until": open_until(), "approvals": [],
             "contract_approvals": [{ "approver_id": "wallet.testnet", "shape": "nep641", "authorization": "good-approve" }],
         });
         let resp = sign(&state, request(&data, Some(ballot))).await.expect("the wallet's resolution counts");
@@ -7114,6 +7141,43 @@ mod policy_lock_tests {
         // And without the votes a frozen locked policy is as locked as any.
         let err = sign(&state, request(&data, None)).await.expect_err("still locked");
         assert!(matches!(&err, ApiError::Forbidden(m) if m.starts_with("policy is locked")), "{err:?}");
+    }
+
+    /// A vote counts only inside its approval's time: a ballot whose end has
+    /// passed, or stands further ahead than an approval lives, is refused before
+    /// any signature; a vote signed for one end does not count for another.
+    #[tokio::test]
+    async fn votes_count_only_until_the_end_their_approval_names() {
+        use shared_tee_helpers::contract_vote::{APPROVAL_WINDOW_SECS, VOTE_CLOCK_MARGIN_SECS};
+        let (state, _) = chain(Some((current_locked(), 1, true, false))).await;
+        let data = blob(&state, &new_open()).await;
+        let pk = pubkey(&state).await;
+        let hash = request_hash(&update_op(&pk, &new_open(), 2, CALLER));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let refused = |err: ApiError, needle: &str| {
+            assert!(matches!(&err, ApiError::Forbidden(m) if m.contains(needle)), "{err:?}");
+        };
+
+        // A ballot whose end has passed: its votes, valid when cast, count for nothing.
+        let mut spent = vote(&pk, &hash, "a.testnet", [5u8; 32]);
+        spent["valid_until"] = json!(now - 1);
+        refused(sign(&state, request(&data, Some(spent))).await.expect_err("spent"), "expired");
+
+        // An end further ahead than an approval lives was not set by an approval.
+        let mut far = vote(&pk, &hash, "a.testnet", [5u8; 32]);
+        far["valid_until"] = json!(now + APPROVAL_WINDOW_SECS + VOTE_CLOCK_MARGIN_SECS + 60);
+        refused(sign(&state, request(&data, Some(far))).await.expect_err("too far"), "further ahead");
+
+        // The votes were signed for one end; a ballot naming another does not carry them.
+        let mut moved = vote(&pk, &hash, "a.testnet", [5u8; 32]);
+        moved["valid_until"] = json!(open_until() + 60);
+        refused(sign(&state, request(&data, Some(moved))).await.expect_err("another end"), "Insufficient valid approvals");
+
+        // The same votes, under the end they were signed for, count.
+        let resp = sign(&state, request(&data, Some(vote(&pk, &hash, "a.testnet", [5u8; 32]))))
+            .await
+            .expect("the votes count inside their time");
+        assert_signed_over(&resp, &data, 2, false);
     }
 
     /// The policy's own freeze under a lock: with the contract's flag clear,

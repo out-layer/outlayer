@@ -811,7 +811,14 @@ if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == pending_approval && -n 
   [[ "$(jq -r --arg id "$APPROVAL_ID" '[.approvals[]? | select(.approval_id == $id) | .type][0] // ""' <<<"$BODY")" == wallet_contract ]] \
     && pass "P2 the wallet's pending approvals list it as wallet_contract" || fail "P2 pending_approvals: $HTTP $(why)"
   DETAILS=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$APPROVAL_ID")
-  APPROVE_MSG="approve:$APPROVAL_ID:$(jq -r .wallet_pubkey <<<"$DETAILS"):$(jq -r .request_hash <<<"$DETAILS")"
+  # The vote names the approval's end: `expires_at` in unix seconds, within the day it lives.
+  P2_UNTIL=$(jq -r '.valid_until // ""' <<<"$DETAILS")
+  P2_NOW=$(date +%s)
+  [[ "$P2_UNTIL" =~ ^[0-9]+$ ]] && (( P2_UNTIL > P2_NOW && P2_UNTIL <= P2_NOW + 86400 + 300 )) \
+    && [[ "$P2_UNTIL" == "$(jq -r '.expires_at | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601' <<<"$DETAILS")" ]] \
+    && pass "P2 the approval names its end for the vote: valid_until is its expires_at, within a day" \
+    || fail "P2 valid_until '$P2_UNTIL' against expires_at $(jq -r .expires_at <<<"$DETAILS")"
+  APPROVE_MSG="approve:$APPROVAL_ID:$(jq -r .wallet_pubkey <<<"$DETAILS"):$(jq -r .request_hash <<<"$DETAILS"):$P2_UNTIL"
   NONCE_B64=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   VOTE=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$(jq -r .private_key "$CREDS_DIR/$APPROVER.json")" "$RECOVERY_BIN" sign-nep413 \
     --message "$APPROVE_MSG" --recipient "$CONTRACT_ID" --nonce-base64 "$NONCE_B64" | jq -r .signature)
@@ -969,11 +976,11 @@ policy_store() { tx "$OWNER" "$CONTRACT_ID" store_wallet_policy "$1" '0.1 NEAR';
 # policy_vote <approver> <approval id> <request hash> — a NEP-413 approve by the approver's own
 # key. HTTP and BODY are the coordinator's answer.
 policy_vote() {
-  local who=$1 aid=$2 hash=$3 wpk nonce sig
-  api - GET "/wallet/v1/approval/$aid" >/dev/null; wpk=$(jq -r '.wallet_pubkey // ""' <<<"$BODY")
+  local who=$1 aid=$2 hash=$3 wpk vu nonce sig
+  api - GET "/wallet/v1/approval/$aid" >/dev/null; wpk=$(jq -r '.wallet_pubkey // ""' <<<"$BODY"); vu=$(jq -r '.valid_until // ""' <<<"$BODY")
   nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   sig=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$(jq -r .private_key "$CREDS_DIR/$who.json")" "$RECOVERY_BIN" sign-nep413 \
-    --message "approve:$aid:$wpk:$hash" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce" | jq -r .signature)
+    --message "approve:$aid:$wpk:$hash:$vu" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce" | jq -r .signature)
   api - POST "/wallet/v1/approve/$aid" "$(jq -nc --arg s "$sig" --arg pk "$(jq -r .public_key "$CREDS_DIR/$who.json")" \
     --arg a "$who" --arg n "$nonce" '{signature:$s, public_key:$pk, account_id:$a, nonce:$n}')" >/dev/null
 }

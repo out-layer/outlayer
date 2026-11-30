@@ -894,7 +894,7 @@ pub struct WalletSignPolicyResponse {
     pub request_hash: Option<String>,
 }
 
-/// A single approver's NEP-413 signature over `approve:{approval_id}:{wallet_pubkey}:{request_hash}`.
+/// A single approver's NEP-413 signature over `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`.
 #[derive(Debug, Deserialize)]
 pub struct ApproverSig {
     pub approver_id: String, // NEAR account id; must be in the wallet policy's approvers
@@ -913,21 +913,25 @@ pub struct ApprovalInfo {
     pub approval_id: String,
     /// NEP-413 `recipient` the approvers signed against; asserted == this keystore's contract.
     pub recipient: String,
-    /// YES votes — NEP-413 sigs over `approve:{approval_id}:{wallet_pubkey}:{request_hash}`.
+    /// When the approval ends (unix seconds), named in every vote's text. No
+    /// vote counts from then on, nor when it stands further ahead than an
+    /// approval lives (`contract_vote::votes_in_time`).
+    pub valid_until: u64,
+    /// YES votes — NEP-413 sigs over `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`.
     pub approvals: Vec<ApproverSig>,
-    /// NO votes (vetoes) — NEP-413 sigs over `reject:{approval_id}:{wallet_pubkey}:{request_hash}`. Any
+    /// NO votes (vetoes) — NEP-413 sigs over `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`. Any
     /// vote from a REAL policy approver (valid sig + on-chain key + in approver set)
     /// vetoes the operation; non-approver rejections are ignored. Symmetric with approvals.
     #[serde(default)]
     pub rejections: Vec<ApproverSig>,
     /// YES votes from contract-wallet approvers (accounts without keys): an
     /// `authorization` blob the approver's own contract resolves to
-    /// `approve:{approval_id}:{wallet_pubkey}:{request_hash}`. The keystore
+    /// `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`. The keystore
     /// re-resolves each on chain; the coordinator only carries them.
     #[serde(default)]
     pub contract_approvals: Vec<ContractVote>,
     /// NO votes (vetoes) from contract-wallet approvers, resolving to
-    /// `reject:{approval_id}:{wallet_pubkey}:{request_hash}`.
+    /// `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`.
     #[serde(default)]
     pub contract_rejections: Vec<ContractVote>,
 }
@@ -1096,7 +1100,7 @@ pub struct WalletCheckPolicyResponse {
     pub required_approvals: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Canonical request hash the dashboard signs (`approve:{id}:{wallet_pubkey}:{request_hash}`).
+    /// Canonical request hash the dashboard signs (`approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_hash: Option<String>,
     /// Narrow carve-out: the owner's event-delivery URL (NOT a secret). The rest of the

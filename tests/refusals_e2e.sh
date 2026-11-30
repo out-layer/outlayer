@@ -184,6 +184,8 @@ SPEND_R=$(req POST /wallet/v1/transfer "$(AUTH "$SEED")" \
   "$(jq -nc --arg to "$PARENT" --arg a "$SPEND" '{chain:"near", to:$to, amount:$a}')")
 APPROVAL_ID=$(jq -r '.approval_id // empty' <<<"$(body_of "$SPEND_R")")
 REQUEST_HASH=$(jq -r '.request_hash // empty' <<<"$(body_of "$SPEND_R")")
+VALID_UNTIL=""
+[[ -n "$APPROVAL_ID" ]] && VALID_UNTIL=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$APPROVAL_ID" | jq -r '.valid_until // empty')
 if [[ -z "$APPROVAL_ID" ]]; then
   fail "setup no approval was minted (HTTP $(code_of "$SPEND_R")): $(head -c 200 <<<"$(body_of "$SPEND_R")")"
   note "N1–N3 need one; skipping to N4."
@@ -191,16 +193,16 @@ else
   pass "setup approval $APPROVAL_ID awaiting a vote"
 fi
 
-# Signs `reject:{id}:{wallet_pubkey}:{request_hash}` and leaves the pieces the
+# Signs `reject:{id}:{wallet_pubkey}:{request_hash}:{valid_until}` and leaves the pieces the
 # endpoint needs in $REJ_SIG / $REJ_NONCE. Shaped exactly like the approve half
 # in approval_flow_wk_e2e.sh: the nonce is generated HERE and handed to both the
 # signer and the request — the signer does not hand one back.
 REJ_SIG=""; REJ_NONCE=""
-sign_reject() { # sign_reject <approval_id> <wallet_pubkey> <request_hash>
+sign_reject() { # sign_reject <approval_id> <wallet_pubkey> <request_hash> <valid_until>
   REJ_NONCE=$(nonce)
   REJ_SIG=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$PARENT_PRIVKEY" "$RECOVERY_BIN" sign-nep413 \
  \
-    --message "reject:$1:$2:$3" \
+    --message "reject:$1:$2:$3:$4" \
     --recipient "$CONTRACT_ID" \
     --nonce-base64 "$REJ_NONCE" | jq -r '.signature')
   [[ -n "$REJ_SIG" && "$REJ_SIG" != "null" ]]
@@ -217,7 +219,7 @@ if [[ -n "$APPROVAL_ID" ]]; then
   # whatever that approval is later carrying.
   log "N1 reject signed over another request's hash"
   WRONG_HASH=$(printf '%s' "$REQUEST_HASH" | tr '0-9a-f' '1-9a-f0')
-  if ! sign_reject "$APPROVAL_ID" "$WALLET_PUBKEY" "$WRONG_HASH"; then
+  if ! sign_reject "$APPROVAL_ID" "$WALLET_PUBKEY" "$WRONG_HASH" "$VALID_UNTIL"; then
     fail "N1 could not sign — the probe never reached the endpoint"
   else
     R=$(req POST "/wallet/v1/reject/$APPROVAL_ID" "" "$(reject_body "$REJ_SIG")")
@@ -234,7 +236,7 @@ if [[ -n "$APPROVAL_ID" ]]; then
     || fail "N2 an unsigned rejection was accepted (HTTP $(code_of "$R"))"
   # A missing field is a 400 and a bad signature a 401 — both 4xx, and which is
   # which is not the claim here, so this one stays broad.
-  if ! sign_reject "$APPROVAL_ID" "$WALLET_PUBKEY" "$REQUEST_HASH"; then
+  if ! sign_reject "$APPROVAL_ID" "$WALLET_PUBKEY" "$REQUEST_HASH" "$VALID_UNTIL"; then
     fail "N2 could not sign — the corrupt-signature half never ran"
   else
     R=$(req POST "/wallet/v1/reject/$APPROVAL_ID" "" "$(reject_body "$(rev <<<"$REJ_SIG")")")
@@ -248,7 +250,7 @@ if [[ -n "$APPROVAL_ID" ]]; then
   # stranger's rejection never reaches the ballot — otherwise anyone could
   # silence anyone by filing vetoes. The keystore checks the approver again.
   log "N3 a well-formed rejection from a non-approver is refused at the door"
-  if ! sign_reject "$APPROVAL_ID" "$WALLET_PUBKEY" "$REQUEST_HASH"; then
+  if ! sign_reject "$APPROVAL_ID" "$WALLET_PUBKEY" "$REQUEST_HASH" "$VALID_UNTIL"; then
     fail "N3 could not sign — the probe never reached the endpoint"
     R="000 {}"
   else

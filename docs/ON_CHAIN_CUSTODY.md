@@ -649,6 +649,13 @@ operation, with amounts below the policy's threshold passing without one.
   operation is prepared. A vote that ended any other way closes the operation
   with the reason.
 - An approval covers one exact operation, which still has to fit the policy.
+- **A vote names the end of its approval.** An approver signs
+  `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`
+  (`reject:…` for a reject), where `valid_until` is the approval's
+  `expires_at` in unix seconds, as `GET /wallet/v1/approval/{id}` answers it.
+  The enclave counts no vote from that time on, nor one whose time stands
+  further ahead than an approval lives, so a vote cannot be used once its
+  approval has ended.
 
 ## 7. Limits and usage
 

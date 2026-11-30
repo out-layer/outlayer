@@ -163,16 +163,19 @@ else
   CHECK=$(jq -nc --arg t "nep141:usdc.near" '{kind:"payment_check", amount:"1000", token:$t}')
   OTHER=$(jq -nc --arg t "nep141:usdc.near" '{kind:"payment_check", amount:"999", token:$t}')
   hash_of() { jq -S -c . <<<"$1" | tr -d '\n' | shasum -a 256 | cut -d' ' -f1; }
+  # The approval's deadline (unix seconds): signed as the vote's last field and
+  # carried in approval_info; the keystore takes it up to 24h ahead.
+  VU=$(( $(date +%s) + 3600 ))
   vote() { # vote <voter> <request_hash> → one ApproverSig
     local n sj; n=$(nonce)
     sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$(jq -r .private_key "$HOME/.near-credentials/$NETWORK/$1.json")" "$RECOVERY_BIN" sign-nep413 \
-      --message "approve:ikeys-probe:ed25519:$ADDR:$2" --recipient "$CONTRACT_ID" --nonce-base64 "$n")
+      --message "approve:ikeys-probe:ed25519:$ADDR:$2:$VU" --recipient "$CONTRACT_ID" --nonce-base64 "$n")
     jq -nc --arg v "$1" --arg p "$(jq -r .public_key <<<"$sj")" --arg s "$(jq -r .signature <<<"$sj")" --arg n "$n" \
       '{approver_id:$v, public_key:$p, signature:$s, nonce:$n}'
   }
   check() { # check <intents-json> [vote]
     local info=null
-    [[ -n "${2:-}" ]] && info=$(jq -nc --arg r "$CONTRACT_ID" --argjson a "$2" '{approval_id:"ikeys-probe", recipient:$r, approvals:[$a], rejections:[]}')
+    [[ -n "${2:-}" ]] && info=$(jq -nc --arg r "$CONTRACT_ID" --argjson a "$2" --argjson vu "$VU" '{approval_id:"ikeys-probe", recipient:$r, approvals:[$a], rejections:[], valid_until:$vu}')
     ks /wallet/sign "$(jq -nc --arg w "$WID" --argjson op "$CHECK" --arg m "$(message "$1" "$ADDR")" --arg n "$(nonce)" --argjson ai "$info" \
       '{wallet_id:$w, op:$op, artifact:{message:$m, nonce_base64:$n, recipient:"intents.near"}} + (if $ai == null then {} else {approval_info:$ai} end)')"
   }

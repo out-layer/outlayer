@@ -204,12 +204,14 @@ With this policy in place:
 
 - An API key can **propose** a transfer. The response is a pending
   approval, not a transaction.
-- The approver signs `approve:{approval_id}:{wallet_pubkey}:{request_hash}`
-  as a NEP-413 message with their own wallet.
+- The approver signs `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`
+  as a NEP-413 message with their own wallet. `valid_until` is the end of
+  the approval, 24 hours after it was opened.
 - The enclave re-derives `request_hash` from the stored canonical
-  operation and verifies the signature itself. Our coordinator transports
-  the approver's signature; it cannot forge one, and it cannot re-bind it
-  to a different operation. What the approval then covers depends on who
+  operation and verifies the signature itself, and counts no vote from
+  `valid_until` on. Our coordinator transports the approver's signature; it
+  cannot forge one, re-bind it to a different operation, or use it after
+  its approval has ended. What the approval then covers depends on who
   builds the signed message: see the intents operations under
   [Limits we state plainly](#11-limits-we-state-plainly).
 - Only then does a signature over the transaction come into existence.
@@ -395,6 +397,14 @@ registration flow, is at https://app.outlayer.ai/docs/trust-verification.
   and monthly caps are counted outside the enclave, so a burst of
   simultaneous requests can overshoot one. Per-transaction limits,
   multisig and freeze are enforced inside the enclave and are exact.
+- **An approval is good for its day, not for one signature.** The enclave
+  counts the approvers' votes until the approval's `valid_until`, 24 hours
+  after it was opened. Within that day a compromised coordinator could
+  present the same votes again and have the same approved operation (same
+  receiver, same amount) signed more than once, each time within the
+  per-transaction cap. After `valid_until` the votes count for nothing. A
+  wallet contract's operation is signed once: the contract takes each
+  request's nonce once.
 - **A contract pause blocks freezing.** The contract owner can pause the
   contract; while it is paused, writes to it fail, `freeze_wallet`
   included. The enclave does not read the pause, so signing continues.

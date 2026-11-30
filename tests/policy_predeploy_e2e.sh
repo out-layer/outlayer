@@ -217,7 +217,7 @@ pass "B1 → pending_approval $APPROVAL_ID"
 DETAILS=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$APPROVAL_ID")
 NONCE=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
 SIG=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$APPROVER_PRIVKEY" "$RECOVERY_BIN" sign-nep413 \
-  --message "reject:$APPROVAL_ID:$(echo "$DETAILS" | jq -r '.wallet_pubkey'):$(echo "$DETAILS" | jq -r '.request_hash')" \
+  --message "reject:$APPROVAL_ID:$(echo "$DETAILS" | jq -r '.wallet_pubkey'):$(echo "$DETAILS" | jq -r '.request_hash'):$(echo "$DETAILS" | jq -r '.valid_until')" \
   --recipient "$CONTRACT_ID" --nonce-base64 "$NONCE" | jq -r '.signature')
 CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/reject/$APPROVAL_ID" \
   -H 'Content-Type: application/json' \

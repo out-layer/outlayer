@@ -4942,18 +4942,26 @@ async fn wallet_sign_policy_handler(
 /// policy requires approval for.
 ///
 /// The trust anchor is the on-chain policy (read + decrypted by `load_wallet_policy`)
-/// and the approvers' real NEP-413 signatures over `approve:{approval_id}:{wallet_pubkey}:{request_hash}`,
-/// where `request_hash` is derived HERE from the canonical `op` — never supplied by the
+/// and the approvers' real NEP-413 signatures over
+/// `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`, where
+/// `request_hash` is derived HERE from the canonical `op` — never supplied by the
 /// coordinator. So a genuine approval bundle cannot be replayed to authorize a different
-/// op (the binding is automatic), and the coordinator transports the signatures but
-/// cannot forge them.
+/// op (the binding is automatic), nor used once its approval has ended
+/// (`valid_until`), and the coordinator transports the signatures but cannot forge them.
 /// The exact NEP-413 message an approver/rejecter signs. Binds the vote to (a) the approval
 /// id, (b) THIS wallet's on-chain pubkey — so a signature collected for wallet A can never be
-/// replayed onto wallet B — and (c) the canonical request hash. Pure + unit-tested.
+/// replayed onto wallet B — (c) the canonical request hash and (d) the time the approval
+/// ends. Pure + unit-tested.
 /// The same string a contract-wallet approver's resolver must answer
 /// (`shared_tee_helpers::contract_vote::vote_message`, one function for both).
-fn approval_vote_message(verb: VoteVerb, approval_id: &str, wallet_pubkey: &str, request_hash: &str) -> String {
-    shared_tee_helpers::contract_vote::vote_message(verb, approval_id, wallet_pubkey, request_hash)
+fn approval_vote_message(
+    verb: VoteVerb,
+    approval_id: &str,
+    wallet_pubkey: &str,
+    request_hash: &str,
+    valid_until: u64,
+) -> String {
+    shared_tee_helpers::contract_vote::vote_message(verb, approval_id, wallet_pubkey, request_hash, valid_until)
 }
 
 /// Re-resolve one contract-wallet vote on chain: the approver's own contract
@@ -5326,12 +5334,21 @@ pub(crate) async fn verify_approvals(
         )));
     }
 
+    // The votes name the time their approval ends, and this clock decides it: none
+    // counts from then on, nor when that time stands further ahead than an approval
+    // lives. Judged before any signature, so a spent ballot costs no verification.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| ApiError::InternalError("the keystore's clock is before 1970".to_string()))?;
+    shared_tee_helpers::contract_vote::votes_in_time(info.valid_until, now).map_err(ApiError::Forbidden)?;
+
     // Each approval must be a valid NEP-413 signature over
-    // `approve:{id}:{wallet_pubkey}:{request_hash}`, signed against THIS keystore's contract,
+    // `approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`, signed against THIS keystore's contract,
     // by a key that belongs to a policy approver's account. The `wallet_pubkey` binds the
     // vote to THIS wallet — a signature collected for wallet A cannot be replayed onto
     // wallet B (shared approvers + shared whitelisted destination). Count distinct approvers.
-    let message = approval_vote_message(VoteVerb::Approve, &info.approval_id, wallet_pubkey, request_hash);
+    let message = approval_vote_message(VoteVerb::Approve, &info.approval_id, wallet_pubkey, request_hash, info.valid_until);
     let mut approved_by: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for ap in &info.approvals {
         if approved_by.contains(ap.approver_id.as_str()) {
@@ -5372,10 +5389,11 @@ pub(crate) async fn verify_approvals(
     }
 
     // Veto: a NO vote from ANY real policy approver (valid sig over
-    // `reject:{id}:{wallet_pubkey}:{request_hash}` + on-chain key ownership + in the approver set)
+    // `reject:{id}:{wallet_pubkey}:{request_hash}:{valid_until}` + on-chain key ownership + in the approver set)
     // refuses the operation, regardless of how many approvals were collected.
     // Non-approver rejections are ignored — filtered exactly like non-approver approvals.
-    let reject_message = approval_vote_message(VoteVerb::Reject, &info.approval_id, wallet_pubkey, request_hash);
+    let reject_message =
+        approval_vote_message(VoteVerb::Reject, &info.approval_id, wallet_pubkey, request_hash, info.valid_until);
     for rj in &info.rejections {
         if !standing(&rj.approver_id).admits_key(&rj.public_key) {
             continue; // not a policy approver, or signed by a non-pinned key
