@@ -62,11 +62,12 @@
 #       2 of 2). The keystore signs the lock only when the owner's exit needs the same quorum
 #       in the DAO, and never with an approver pinned to a key; with the set named, the owner
 #       alone stores the first locked policy
-#   LF  under the lock the owner alone freezes: nothing is prepared; and unfreezes
-#       (an operation prepared before the freeze reached the coordinator is relayed first)
+#   LF  under the lock the owner alone freezes: nothing is prepared (an operation prepared
+#       before the freeze reached the coordinator is relayed first); the owner's unfreeze is
+#       refused on chain; a write with `unfreeze` is held for the approvers, who see it; with
+#       their quorum it lifts the freeze and the lock stays
 #   LZ  a freeze in the policy itself under the lock: the quorum stores `frozen: true`;
-#       nothing is prepared with the contract's flag clear; the owner sets and lifts the
-#       contract's freeze alone and still nothing is prepared; lifting the policy's freeze is
+#       nothing is prepared with the contract's flag clear; lifting the policy's freeze is
 #       held for the approvers, and with their quorum operations are prepared again
 #   LB  an operation inside the limits needs no approver: prepared, the TEE's half verified,
 #       the agent's half last, executed
@@ -960,11 +961,11 @@ chain_shows() { # chain_shows <row and what> <version/locked/frozen>
 # policy_ask <policy-json> — wallet 0's key asks the keystore to sign a policy for the owner.
 # 0: signed, BODY is the signature and L_ENC the ciphertext. 2: held for the approvers
 # (L_AID, L_RID, L_HASH). 1: refused, HTTP and BODY say why.
-policy_ask() {
+policy_ask() { # policy_ask <policy-json> [unfreeze true|false]
   L_ENC=""; L_AID=""; L_RID=""; L_HASH=""
   api_wk "$WK0" POST /wallet/v1/encrypt-policy "$1" >/dev/null
   L_ENC=$(jq -r '.encrypted_base64 // ""' <<<"$BODY" 2>/dev/null); [[ -n "$L_ENC" ]] || return 1
-  api_wk "$WK0" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$L_ENC" --arg c "$OWNER" '{encrypted_data:$ed, caller:$c}')" >/dev/null
+  api_wk "$WK0" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$L_ENC" --arg c "$OWNER" --argjson u "${2:-false}" '{encrypted_data:$ed, caller:$c, unfreeze:$u}')" >/dev/null
   if [[ "$(jq -r '.status // ""' <<<"$BODY" 2>/dev/null)" == pending_approval ]]; then
     L_AID=$(jq -r .approval_id <<<"$BODY"); L_RID=$(jq -r .request_id <<<"$BODY"); L_HASH=$(jq -r .request_hash <<<"$BODY")
     return 2
@@ -1081,55 +1082,63 @@ fi
 if [[ -z "$L_LOCKED" ]]; then
   skip "LF LZ LB LC LE LU: the locked policy is not on chain, so nothing under it is judged"
 else
-  # ── LF ─────────────────────────────────────────────────────────────────────
-  log "LF under the lock the owner alone freezes and unfreezes"
-  tx "$OWNER" "$CONTRACT_ID" freeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
-    && pass "LF freeze_wallet by the owner alone went through" || fail "LF freeze_wallet: $(near_why "$OUT")"
-  chain_shows "LF frozen" "$L_V/true/true"
-  refused_until lf "$TRANSFER_TINY" wallet_frozen && [[ "$HTTP" == 403 ]] \
-    && pass "LF nothing is prepared for a frozen wallet (403 wallet_frozen)" || fail "LF an operation of a frozen wallet: $HTTP $(why)"
-  tx "$OWNER" "$CONTRACT_ID" unfreeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
-    && pass "LF unfreeze_wallet by the owner alone went through" || fail "LF unfreeze_wallet: $(near_why "$OUT")"
-  chain_shows "LF unfrozen" "$L_V/true/false"
-
-  # ── LZ ─────────────────────────────────────────────────────────────────────
-  log "LZ a freeze in the policy: set by the quorum, kept through the owner's unfreeze, lifted by the quorum"
-  # policy_freeze <true|false> <row> — the lock policy with the policy's own freeze, held,
-  # voted by both approvers, signed and stored by the owner; L_V moves on by one.
-  policy_freeze() {
+  # quorum_write <policy-json> <row> [unfreeze] — a write held for the approvers, voted by
+  # both, signed and stored by the owner; L_V moves on by one.
+  quorum_write() {
     local aid rid hash
-    policy_ask "$(lock_policy "$L_PER" true | jq -c --argjson f "$1" '. + {frozen:$f}')"; RC=$?
+    policy_ask "$1" "${3:-false}"; RC=$?
     [[ $RC -eq 2 ]] || { fail "$2 the write was not held for the approvers: rc=$RC $HTTP $(why)"; return 1; }
     pass "$2 the owner alone gets no signature: the write is held for the approvers"
     aid=$L_AID; rid=$L_RID; hash=$L_HASH
     api - GET "/wallet/v1/approval/$aid" >/dev/null
-    [[ "$(jq -r '.request_data.policy_json | fromjson | .frozen' <<<"$BODY" 2>/dev/null)" == "$1" ]] \
-      && pass "$2 the approvers see frozen: $1 in the policy they vote on" || fail "$2 the approval's policy does not carry frozen: $1"
+    APPROVAL_SEEN=$BODY
     policy_vote "$APPROVER" "$aid" "$hash"; [[ "$HTTP" == 200 ]] || { fail "$2 the first vote: $HTTP $(why)"; return 1; }
     policy_vote "$APPROVER2" "$aid" "$hash"; [[ "$HTTP" == 200 ]] || { fail "$2 the second vote: $HTTP $(why)"; return 1; }
     policy_request "$rid"
-    if [[ "$R_ST" == success ]] && policy_store "$(jq -c '.result | {wallet_pubkey, encrypted_data, wallet_signature, version, locked, valid_until}' <<<"$BODY")"; then
+    if [[ "$R_ST" == success ]] && policy_store "$(jq -c '.result | {wallet_pubkey, encrypted_data, wallet_signature, version, locked, unfreeze, valid_until}' <<<"$BODY")"; then
       L_V=$((L_V + 1)); pass "$2 with the quorum the write is signed and the owner stores it (version $L_V)"; return 0
     fi
     fail "$2 the held write ended '$R_ST': $(near_why "$OUT") $(jq -c '.result' <<<"$BODY" 2>/dev/null | head -c 160)"; return 1
+  }
+
+  # ── LF ─────────────────────────────────────────────────────────────────────
+  log "LF under the lock the owner alone freezes; the quorum lifts the freeze and the lock stays"
+  tx "$OWNER" "$CONTRACT_ID" freeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
+    && { L_V=$((L_V + 1)); pass "LF freeze_wallet by the owner alone went through (the version moves on to $L_V)"; } \
+    || fail "LF freeze_wallet: $(near_why "$OUT")"
+  chain_shows "LF frozen" "$L_V/true/true"
+  refused_until lf "$TRANSFER_TINY" wallet_frozen && [[ "$HTTP" == 403 ]] \
+    && pass "LF nothing is prepared for a frozen wallet (403 wallet_frozen)" || fail "LF an operation of a frozen wallet: $HTTP $(why)"
+  if tx "$OWNER" "$CONTRACT_ID" unfreeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR'; then
+    fail "LF unfreeze_wallet by the owner alone went through under the lock"
+  elif grep -q "the freeze is lifted by a policy write the approvers' quorum signs with unfreeze" <<<"$(near_why "$OUT")"; then
+    pass "LF the owner alone does not unfreeze a locked wallet"
+  else fail "LF unfreeze_wallet refused for another reason: $(near_why "$OUT")"; fi
+  chain_shows "LF still frozen" "$L_V/true/true"
+  # A write that keeps the freeze cannot be passed off as one that lifts it: the signature
+  # carries `unfreeze`, and the contract rebuilds the message with what it is sent.
+  if quorum_write "$(lock_policy "$L_PER" true)" "LF unfreeze" true; then
+    [[ "$(jq -r '.request_data.unfreeze' <<<"$APPROVAL_SEEN" 2>/dev/null)" == true ]] \
+      && pass "LF the approvers saw the write lift the freeze" || fail "LF the approval does not carry unfreeze: true"
+    chain_shows "LF unfrozen by the quorum, still locked" "$L_V/true/false"
+  fi
+
+  # ── LZ ─────────────────────────────────────────────────────────────────────
+  log "LZ a freeze in the policy: set by the quorum, lifted by the quorum"
+  # policy_freeze <true|false> <row> — the lock policy with the policy's own freeze, by the quorum.
+  policy_freeze() {
+    quorum_write "$(lock_policy "$L_PER" true | jq -c --argjson f "$1" '. + {frozen:$f}')" "$2" || return 1
+    [[ "$(jq -r '.request_data.policy_json | fromjson | .frozen' <<<"$APPROVAL_SEEN" 2>/dev/null)" == "$1" ]] \
+      && pass "$2 the approvers saw frozen: $1 in the policy they voted on" || fail "$2 the approval's policy did not carry frozen: $1"
   }
   if policy_freeze true LZ; then
     chain_shows "LZ the contract's flag is clear" "$L_V/true/false"
     refused_until lz "$TRANSFER_TINY" wallet_frozen && [[ "$HTTP" == 403 ]] \
       && pass "LZ frozen by the policy alone: nothing is prepared (403 wallet_frozen)" || fail "LZ an operation of a wallet its policy freezes: $HTTP $(why)"
-    tx "$OWNER" "$CONTRACT_ID" freeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
-      && tx "$OWNER" "$CONTRACT_ID" unfreeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
-      && pass "LZ the owner sets and lifts the contract's freeze alone" || fail "LZ the owner's freeze and unfreeze: $(near_why "$OUT")"
-    chain_shows "LZ after the owner's unfreeze" "$L_V/true/false"
-    # The keystore reads the chain through its own RPC, which may be a block behind
-    # this suite's: asked after a pause, so the refusal is the policy's.
-    sleep 8
     api_wk "$WK0" GET /wallet/v1/policy >/dev/null
-    [[ "$(jq -r '"\(.frozen)/\(.policy_frozen)"' <<<"$BODY" 2>/dev/null)" == true/true ]] \
-      && pass "LZ GET /policy: frozen, by the policy" || fail "LZ GET /policy frozen/policy_frozen: $(jq -r '"\(.frozen)/\(.policy_frozen)"' <<<"$BODY" 2>/dev/null)"
-    ask "lz-own-$TS" "$TRANSFER_TINY"
-    [[ "$HTTP" == 403 && "$(jq -r '.error // ""' <<<"$BODY")" == wallet_frozen ]] \
-      && pass "LZ the owner's unfreeze does not lift the policy's freeze (403 wallet_frozen)" || fail "LZ after the owner's unfreeze: $HTTP $(why)"
+    [[ "$(jq -r '"\(.frozen)/\(.policy_frozen)/\(.contract_frozen)"' <<<"$BODY" 2>/dev/null)" == true/true/false ]] \
+      && pass "LZ GET /policy: frozen, by the policy, not by the contract" \
+      || fail "LZ GET /policy frozen/policy_frozen/contract_frozen: $(jq -r '"\(.frozen)/\(.policy_frozen)/\(.contract_frozen)"' <<<"$BODY" 2>/dev/null)"
     if policy_freeze false "LZ lift"; then
       chain_shows "LZ lifted" "$L_V/true/false"
       if ask_until lz "$TRANSFER_TINY" awaiting_signature; then

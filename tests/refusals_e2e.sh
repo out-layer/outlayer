@@ -191,6 +191,8 @@ if [[ -z "$APPROVAL_ID" ]]; then
   note "N1–N3 need one; skipping to N4."
 else
   pass "setup approval $APPROVAL_ID awaiting a vote"
+  # N1–N3 sign over it: without it a vote is refused whatever its hash says.
+  [[ "$VALID_UNTIL" =~ ^[0-9]+$ ]] || fail "setup approval $APPROVAL_ID answers no valid_until: N1–N3 judge nothing"
 fi
 
 # Signs `reject:{id}:{wallet_pubkey}:{request_hash}:{valid_until}` and leaves the pieces the

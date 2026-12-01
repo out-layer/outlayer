@@ -262,7 +262,7 @@ fi
 
 # ── N. freeze ──────────────────────────────────────────────────────────────
 #
-# Freeze is NOT a field of the encrypted policy: `freeze_wallet(wallet_pubkey)`
+# The owner's freeze is not the policy's own `frozen`: `freeze_wallet(wallet_pubkey)`
 # is an on-chain call by the owner, and the worker syncs the flag inward. So it
 # is exercised where it actually lives, on a wallet of its own — a frozen
 # wallet refuses everything, and wedging the fixture would end the run.

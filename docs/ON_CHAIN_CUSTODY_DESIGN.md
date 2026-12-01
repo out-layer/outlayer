@@ -113,7 +113,7 @@ What each party can do alone:
 | Enclave (E) | refuse | move anything out of the wallet contract: A is required |
 | Coordinator / API | carry and relay | sign either half, or ask in the agent's name |
 | NEAR MPC | reach E, through the master | reach A; move anything in the wallet contract |
-| Owner account | store the policy, approve, freeze; hold both keys after an exit | — |
+| Owner account | store the policy, freeze, approve while the policy is not locked; hold both keys after an exit | — |
 | Wallet contract | — | execute without both signatures |
 
 ## 4. One operation
@@ -166,7 +166,7 @@ worded.
 | The coordinator | no key and no move; the enclave verifies the agent's signature and reads the wallet contract itself |
 | The agent's machine | A. Every operation still passes the enclave's policy; the owner freezes the wallet |
 | A prompt injection into the agent | an operation request, which the enclave judges by the policy |
-| The owner's key, under a locked policy | on a wallet contract account with no access key, what the policy allows per period: a change of the policy, its unlock and an exit need the approvers' quorum. A wallet contract on the owner's own account is under that account's keys |
+| The owner's key, under a locked policy | on a wallet contract account with no access key, what the policy allows per period: a change of the policy, its unlock, lifting a freeze and an exit need the approvers' quorum. A wallet contract on the owner's own account is under that account's keys |
 | NEAR MPC | E, through the master; not A, which comes from the owner's own signature. Nothing moves |
 
 On a wallet contract account with no access key (the `0s…` default and a

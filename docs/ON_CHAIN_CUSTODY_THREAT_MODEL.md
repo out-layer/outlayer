@@ -14,7 +14,7 @@ at risk, and what the owner does about it. The design itself is in
 | NEAR MPC is compromised | 11 of the 16 mainnet nodes | **none** | nothing |
 | OutLayer's governance is used against its users | a quorum of the OutLayer DAO's members | **none** | leaves through the owner exit (24 to 48 hours) before a change of the DAO contract's code or of the approved builds takes effect (72 hours after its vote) |
 | The agent's machine or model is compromised | the agent's host, or a prompt injection | **what the policy allows** without the owner | freezes; then sets up a new agent key and wallet contract, allows that account in the policy, unfreezes and moves the funds, or leaves through the exit; replaces the agent's API and payment keys |
-| The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | with the approvers, freezes the wallet in its policy, which the stolen key cannot lift; then, with their quorum, moves the funds out; replaces the key |
+| The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | freezes the wallet in one transaction, which the stolen key cannot lift while the policy is locked (for a lock stored with the owner outside its approvers); then the approvers lift the freeze with a policy that pays only an account the thief does not hold, the lock staying, and the owner moves the funds there. A thief who keeps the key can freeze again and hold the wallet frozen: nothing leaves, and nothing moves until the key is replaced |
 | A relayer, proxy or RPC on the path | a position on the network | **none** | nothing |
 
 **What the policy allows** is the owner's choice: the kinds of operation,
@@ -160,23 +160,52 @@ Malware on the agent's host, a stolen key A, or a prompt injection.
   straight to the contract. A freeze stops new requests at once; a request
   prepared in the last ten minutes can still execute. The owner then sets up
   a new agent key and wallet contract, allows that account in the policy,
-  unfreezes and moves the funds, or leaves through the owner exit. The
-  agent's API key and payment key were on the same host, so the owner
-  replaces them too.
+  unfreezes and moves the funds, or leaves through the owner exit. Under a
+  lock the change of the policy and the unfreeze are one write, under the
+  approvers' quorum. The agent's API key and payment key were on the same host, so the
+  owner replaces them too.
 
 ### 2.7 The owner's key is stolen
 
 * **With a locked policy**, on a wallet contract account that has no access
-  key: what the policy allows per period. A change of the policy, its unlock
-  and the owner exit each need the approvers' quorum, which the stolen key
-  alone is not. The approvers and the owner then move the funds out, and the
-  owner replaces the key. A wallet contract installed on the owner's own
-  account is under that account's keys.
-* **A freeze the stolen key cannot lift.** With the approvers' quorum the
-  owner stores the policy with its own freeze set: the wallet then starts no
-  operation, and lifting that freeze is a policy change that needs the
-  quorum again.
-  The owner's instant freeze stays one transaction from their account.
+  key: what the policy allows per period. A change of the policy, its unlock,
+  lifting a freeze and the owner exit each need the approvers' quorum, and the
+  owner is not one of the approvers: the keystore refuses a lock that names
+  the account storing it, so the owner's account has no vote. The keystore checks this when a lock is stored, so a lock already on
+  chain keeps the approvers it was stored with until its next write. The approvers and
+  the owner then move the funds out, and the owner replaces the key. A wallet
+  contract installed on the owner's own account is under that account's keys.
+* **A freeze the stolen key cannot lift.** The owner freezes the wallet with
+  one transaction from their account. While the policy is locked the contract
+  does not lift that freeze for the owner's account: a policy write lifts it
+  only when its signature carries `unfreeze`, which the enclave gives only
+  with the approvers' quorum, and the lock stays. The freeze moves the
+  policy's version on, so nothing signed before it can lift it, and votes
+  are bound to the state of the policy they were cast over, so votes cast
+  before it do not count for any later change. A freeze written into the
+  policy itself is a policy change, set and lifted with the quorum.
+* **The approvers lift the freeze without giving up the lock.** They lift it
+  together with a policy that pays only an account the thief does not hold
+  and lets nothing leave any other way (no swap, no withdrawal to another
+  chain, no call), and the owner moves the funds there. An unlock would hand the policy back to
+  the owner's account, the thief's key included: the approvers' page says when
+  a change unlocks the policy or lifts the owner's freeze.
+* **The stolen key can freeze too.** It can freeze again after the approvers
+  lift a freeze, and a freeze voids a write they approved but nobody stored
+  yet; only the owner's account sends that write and the exit. A thief who
+  keeps the key, or removes the owner's other keys, can hold the wallet frozen
+  for as long as they hold it: nothing leaves, and nothing moves out to the
+  owner either. The funds are safe and stuck until the account is the owner's
+  alone again.
+* **The freeze is the owner's transaction.** It holds once sent; until then the
+  wallet runs within the policy. A thief who first removes the owner's keys
+  from the account leaves the owner unable to send it, and the approvers have
+  no brake of their own: what leaves is still what the policy allows per
+  period.
+* **Approvers are keys the owner's key does not reach.** Which keys an
+  approver account holds is the owner's choice and is not checked: an approver
+  account the owner's key controls (a sub-account, an account under the same
+  seed phrase) votes with the thief.
 * **The owner exit** takes the window the owner set, and any single approver
   cancels it.
 * The lock is the owner's choice; the approvers can be a Ledger, a second

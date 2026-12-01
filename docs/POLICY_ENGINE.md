@@ -35,8 +35,8 @@ work needs and returns the rest. One policy and one set of limits cover both.
 | Limits | per transaction, and per hour, day and month, per token |
 | Receivers | an allowlist or a blocklist |
 | Approvals | M of N approvers sign the exact operation above an amount; an amount per period runs without them; a payment to an unlisted address can wait for them instead of being refused |
-| Lock | a change of the policy, and the owner's exit, need the same approvers |
-| Freeze | one transaction from the owner stops new operations at once; under a lock, a freeze written into the policy is lifted only by the approvers |
+| Lock | a change of the policy, the lifting of a freeze and the owner's exit need the same approvers, of whom the owner is not one (checked when the lock is stored) |
+| Freeze | one transaction from the owner stops new operations at once; under a lock it is lifted only by a policy change the approvers approve, and the lock stays |
 
 The policy lives on NEAR, stored by the owner's account and changed by no one
 else. The engine reads it from the chain before every signature.
@@ -74,7 +74,8 @@ to the quote's deposit address.
 | Set up the wallet contract | owner | one message (the agent's key follows from it) and one transaction |
 | Store or change the policy | owner; a locked policy also its approvers | a transaction carrying the policy, encrypted for the engine |
 | Approve an operation above the limits | each approver | a signed message (NEP-413) over the exact operation, or a transaction for an approver that is a contract |
-| Freeze, unfreeze | owner | a transaction to the policy contract |
+| Freeze | owner | a transaction to the policy contract |
+| Unfreeze | owner; under a lock the approvers, with a policy change | a transaction to the policy contract |
 | Leave without the engine | owner | transactions to the governance contract; then an offline tool signs with both keys |
 
 Every one of them is signed in the signer's own wallet. The engine holds no

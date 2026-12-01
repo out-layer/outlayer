@@ -191,8 +191,13 @@ if [[ -z "$POLICY_PUBKEY" ]]; then
 else
   SHOUTED="ed25519:$(printf '%s' "${POLICY_PUBKEY#ed25519:}" | tr 'a-f' 'A-F')"
   HAS=$(view has_wallet_policy "$(jq -nc --arg k "$POLICY_PUBKEY" '{wallet_pubkey:$k}')")
+  STATE=$(view get_wallet_policy "$(jq -nc --arg k "$POLICY_PUBKEY" '{wallet_pubkey:$k}')")
   if [[ "$HAS" != "true" ]]; then
     note "P3 SKIPPED — $CONTRACT_ID holds no policy for $POLICY_PUBKEY"
+  elif [[ "$(jq -r '.frozen' <<<"$STATE" 2>/dev/null)" != false || "$(jq -r '.locked' <<<"$STATE" 2>/dev/null)" != false ]]; then
+    # A freeze moves the version on and, under a lock, is not thawed by the owner:
+    # the probe would void the fixture's signed writes or leave it frozen.
+    note "P3 SKIPPED — the fixture's policy is frozen or locked; P3 needs one that is neither"
   else
     if call "$CALLER" freeze_wallet "$(jq -nc --arg k "$SHOUTED" '{wallet_pubkey:$k}')" '0 NEAR'; then
       pass "P3 the shouted key froze the same wallet — freeze follows the KEY"

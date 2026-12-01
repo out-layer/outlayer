@@ -138,9 +138,15 @@ Two facts about the policy matter more than any other on this page:
   with `approval.locked` makes every later write — including the one that
   clears the lock — and every delete wait for the votes of the approvers it
   names, counted against its threshold, inside the enclave. The controller
-  alone can set the lock, as a tightening, and cannot lift it; freezing stays
-  the controller's alone. So an organisation whose wallet is governed two of
-  two cannot have one controller rewrite the policy to one of one.
+  alone can set the lock, as a tightening, and cannot lift it, and is not one
+  of the approvers: a lock that names the controller among them is
+  refused when it is stored (a lock already on chain keeps its
+  approvers until its next write).
+  The controller freezes the wallet alone; while the policy is locked, a
+  freeze is lifted only by a policy write the quorum approves, and the lock
+  stays. So an organisation whose
+  wallet is governed two of two cannot have one controller rewrite the policy
+  to one of one.
 - **A wallet with no policy is unrestricted.** Registration does not
   create rules. Until a policy is stored, whoever holds the API key can
   move the balance within the limits of the primitives enabled by
@@ -148,7 +154,7 @@ Two facts about the policy matter more than any other on this page:
 
 The controller can also freeze the wallet by sending one transaction
 directly to the contract. That path does not involve our API at all, so a
-freeze works even if OutLayer is unreachable or uncooperative, except while
+freeze works even if OutLayer is unreachable or uncooperative, and while
 the contract is paused (section 11).
 
 ## 5. Making the owner's signature mandatory
@@ -402,12 +408,15 @@ registration flow, is at https://app.outlayer.ai/docs/trust-verification.
   after it was opened. Within that day a compromised coordinator could
   present the same votes again and have the same approved operation (same
   receiver, same amount) signed more than once, each time within the
-  per-transaction cap. After `valid_until` the votes count for nothing. A
+  per-transaction cap. After `valid_until`, by the enclave's clock (which its
+  host supplies), the votes count for nothing. A
   wallet contract's operation is signed once: the contract takes each
   request's nonce once.
-- **A contract pause blocks freezing.** The contract owner can pause the
-  contract; while it is paused, writes to it fail, `freeze_wallet`
-  included. The enclave does not read the pause, so signing continues.
+- **A contract pause blocks storing a policy and unfreezing, not freezing.**
+  The contract owner can pause the contract; while it is paused,
+  `store_wallet_policy` and `unfreeze_wallet` fail, but `freeze_wallet`
+  works: a pause never takes the owner's emergency stop away. The enclave
+  does not read the pause, so signing continues.
 - **We can refuse service.** An operator can stop executing or shut down
   infrastructure. Outside the governance keys below it cannot move funds,
   and with a vault it cannot prevent you from taking over your own keys.

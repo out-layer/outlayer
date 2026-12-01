@@ -30,6 +30,8 @@
 #      D1 no votes → 403   D2 the approver's vote → signed
 #      D3 a non-approver's vote → 403   D4 a vote over another op → 403
 #      D5 the approver's vote with an add_public_key artifact → 403
+#      D6 the approver's vote whose approval ended a minute ago → 403 expired
+#      D7 the approver's vote naming an end 25 hours ahead → 403
 #
 # Not here: the jwt challenge (the keystore reads intents.near.current_salt(),
 # which testnet has not), and everything the COORDINATOR decides — those are unit
@@ -49,7 +51,7 @@
 #   PARENT=outlayer-alice.testnet ./tests/intents_keystore_e2e.sh --apply
 set -uo pipefail
 source "$(dirname "$0")/lib/hos_common.sh"
-[[ "${1:-}" == "--apply" ]] || { sed -n 2,48p "$0"; exit 0; }
+[[ "${1:-}" == "--apply" ]] || { sed -n 2,50p "$0"; exit 0; }
 hos_require
 [[ -f "$REPO_ROOT/scripts/.env" ]] && { set -a; source "$REPO_ROOT/scripts/.env"; set +a; }
 KEYSTORE_URL="${KEYSTORE_URL:-${SMOKE_KEYSTORE_URL_TESTNET:-}}"
@@ -158,7 +160,7 @@ SEED_D="ikeys-$(date +%s)-$$"
 read -r WID ADDR < <(wallet_address "$SEED_D")
 if [[ -z "${WID:-}" ]] || ! store_policy "$SEED_D" "$WID" "$(jq -nc --arg a "$APPROVER" \
      '{rules:{}, approval:{threshold:{required:1}, approvers:[{id:$a}]}, capabilities:{payment_check:{allowed:true}}}')"; then
-  fail "D the multisig wallet could not be set up; D1–D5 are unjudged"
+  fail "D the multisig wallet could not be set up; D1–D7 are unjudged"
 else
   CHECK=$(jq -nc --arg t "nep141:usdc.near" '{kind:"payment_check", amount:"1000", token:$t}')
   OTHER=$(jq -nc --arg t "nep141:usdc.near" '{kind:"payment_check", amount:"999", token:$t}')
@@ -185,6 +187,11 @@ else
   check "$FUND" "$(vote "$NOT_APPROVER" "$(hash_of "$CHECK")")";   refused "D3 a non-approver's vote does not count"
   check "$FUND" "$(vote "$APPROVER" "$(hash_of "$OTHER")")";       refused "D4 a vote binds the request hash"
   check "[$ADDKEY]" "$(vote "$APPROVER" "$(hash_of "$CHECK")")";   refused "D5 an approval does not open an account-control artifact" "trusted op artifact refused"
+  # The vote is signed over the same end the ballot carries, so only the end is wrong.
+  VU=$(( $(date +%s) - 60 ))
+  check "$FUND" "$(vote "$APPROVER" "$(hash_of "$CHECK")")";       refused "D6 a vote whose approval has ended does not count" "votes expired"
+  VU=$(( $(date +%s) + 25 * 3600 ))
+  check "$FUND" "$(vote "$APPROVER" "$(hash_of "$CHECK")")";       refused "D7 a vote naming an end further ahead than an approval lives does not count" "further ahead"
 fi
 
 verdict "intents keystore"

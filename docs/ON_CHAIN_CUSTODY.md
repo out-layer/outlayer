@@ -71,7 +71,7 @@ other wallet is refused with `400 bad_request` on every route below.
 |---|---|---|
 | Agent | its Ed25519 key: it signs the agent's HTTPS requests and the agent's half of every move out of the wallet contract | move nothing |
 | Enclave (Intel TDX) | nothing at rest; it derives its key for a wallet contract when it signs | move nothing out of the wallet contract |
-| Owner account | the right to store the policy, approve, freeze and start an exit | move nothing out of the wallet contract before an exit completes |
+| Owner account | the right to store the policy, freeze and start an exit; approve while the policy is not locked | move nothing out of the wallet contract before an exit completes |
 | Wallet contract | the agent's main balance; the pair of public keys in its state | nothing: it executes a request that carries both signatures |
 | The wallet contract account's own NEAR access keys | none on a `0s` account or a sub-account the setup made; the owner's own, when the owner account is the agent's | everything on the account, past both signatures and past the policy |
 | The agent's OutLayer wallet (working account) | a key in the enclave, as every OutLayer wallet | relay a transaction and pay its gas; hold what the agent took out to work with |
@@ -653,9 +653,12 @@ operation, with amounts below the policy's threshold passing without one.
   `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`
   (`reject:…` for a reject), where `valid_until` is the approval's
   `expires_at` in unix seconds, as `GET /wallet/v1/approval/{id}` answers it.
-  The enclave counts no vote from that time on, nor one whose time stands
+  The enclave counts no vote from that time on by its own clock (which its host
+  supplies), nor one whose time stands
   further ahead than an approval lives, so a vote cannot be used once its
-  approval has ended.
+  approval has ended. An approver's tool signs only a `valid_until` that
+  equals `expires_at` and lies within the next 24 hours: a vote for a later end
+  is one the API could hold back and use in that end's last day.
 
 ## 7. Limits and usage
 
@@ -683,12 +686,20 @@ operation, with amounts below the policy's threshold passing without one.
   the agent's half until its ten minutes end. A wallet has one prepared
   request at a time, so that is one request at most.
 - **Two freezes.** `freeze_wallet` on the policy contract is the owner's
-  instant brake: one transaction stops new requests, and `unfreeze_wallet`
-  lifts it, both from the owner's account alone. The policy's own `frozen`
-  (`encrypt-policy` with `"frozen": true`) stops them the same way and is part
-  of the policy, so on a locked policy setting it and lifting it are policy
-  changes that wait for the approvers' quorum: the owner's key alone cannot
-  lift it. While either is set, nothing is prepared (`403 wallet_frozen`).
+  instant brake: one transaction from the owner's account stops new requests.
+  `unfreeze_wallet` lifts it from the same account, except while the policy is
+  locked: then a policy write lifts it, filed with `sign-policy`'s
+  `"unfreeze": true` and voted by the approvers' quorum with the rest of the
+  change; the lock stays. A freeze moves the policy's version on, so a write
+  approved or signed before it cannot lift it, and the votes on a change are
+  bound to the state of the policy they were cast over (its `updated_at` on
+  chain): after a write or a freeze they count for nothing. The policy's own `frozen` (`encrypt-policy`
+  with `"frozen": true`) stops requests the same way and is part of the
+  policy, so on a locked policy setting it and lifting it are policy changes
+  that wait for the quorum. The owner has no vote in that quorum: the keystore
+  refuses a lock whose approvers name the account that stores it. It checks this when a lock is stored, so a lock already
+  on chain keeps the approvers it was stored with until its next write. While either
+  freeze is set, nothing is prepared (`403 wallet_frozen`).
 - One operation of a wallet runs at a time (`409 wallet_busy`), so the limits
   are counted correctly.
 - The working account pays the gas of every relay, and keeps **0.5 NEAR** for
@@ -811,7 +822,7 @@ The commands and the moves they build:
 | The coordinator (the API in front of the enclave) | no move of its own and no request in the agent's name: the enclave verifies the agent's signature and reads the wallet contract itself. The agent checks the request before it signs, and the 1Click deposit address of a swap or a withdrawal to another chain at 1Click itself. At a setup the page seals the owner's signature to the key in the link, the agent checks it and derives its key itself, and the page and the agent take the enclave's key only with a statement of a keystore the DAO approved. The coordinator supplies the request's nonce and the counters of what was spent |
 | The agent's machine | the agent's key. Every operation still passes the enclave's policy; the owner freezes the wallet, sets up another agent on another account and moves the assets there |
 | A prompt injection into the agent | an operation request, which the enclave judges by the policy |
-| The owner account's key | the agent's key, by the setup's signature. With a locked policy: what the policy allows as it stands, since a change of policy and an exit both need the approvers. Without a lock the owner's key is the whole authority |
+| The owner account's key | the agent's key, by the setup's signature. With a locked policy: what the policy allows as it stands, since a change of policy, the lifting of a freeze and an exit all need the approvers, and the owner is not one of them (by account: an approver account holding the owner's key votes with it; checked when a lock is stored; a lock already on chain keeps its approvers until its next write). Without a lock the owner's key is the whole authority |
 | An access key of the wallet contract's account, where the owner kept one | everything on that account, at once: the key is above the contract, and neither the policy nor its lock applies |
 | A setup token | the right to name this wallet's wallet contract once, within 24 hours: the owner's account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build, always with this wallet's enclave key in its pair. A holder who finishes first with a `0s` contract of their own agent key acts as the agent, within the owner's policy, until the owner finishes a new setup: on the page, a new wallet contract for the owner's own key (section 4). The token ends when the setup is finished and says so after; the agent collects no setup whose seal is not the owner's signature. The sealed signature opens with the agent's one-time key alone |
 | NEAR MPC | the enclave's key, through the master; not the agent's, which comes from the owner's own signature. No move out of a wallet contract |

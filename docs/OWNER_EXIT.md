@@ -91,7 +91,11 @@ a way round it, so the owner's exit needs the same quorum:
   the first set takes effect at once, every later change needs the quorum of the set in
   force;
 - the keystore signs a locked policy for the owner's wallet only when the DAO's set equals
-  the policy's;
+  the policy's, and the owner is none of its approvers: a lock that names the account
+  storing it is refused when it is stored (a lock already on chain keeps its approvers
+  until its next write), so the owner's account has no vote on the policy or on the
+  exit — an approver account the owner's key controls (a sub-account, an account under
+  the same seed phrase) still votes with it;
 - an approver votes on an exit with a transaction from their account (`approve_exit`,
   `reject_exit`); one reject ends that exit.
 
