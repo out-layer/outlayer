@@ -27,7 +27,12 @@ pub struct WalletPolicyEntry {
 /// as the keystore read it from the plaintext and signed it: while it is set,
 /// the keystore signs the next write only with the approvers' quorum, and the
 /// contract refuses a delete. Absent: `{0, false}` — a policy written before
-/// versions existed, or none at all.
+/// versions existed, or none ever stored.
+///
+/// The record outlives its policy: a delete leaves it and moves the version on,
+/// so a policy stored again under the same key continues the versions and no
+/// signature made before the delete stores. It is paid once, when it is first written, and
+/// is not part of the policy's refundable deposit (`policy_meta_deposit`).
 #[derive(Clone, Debug, Default)]
 #[near(serializers = [borsh, json])]
 pub struct PolicyMeta {
@@ -288,15 +293,17 @@ pub(crate) fn verify_wallet_signature(
 /// `encrypted_data` is length-prefixed, so it may hold anything at all without
 /// moving a boundary.
 ///
-/// The VERSION, the LOCK and the DEADLINE are signed too. The version is the
-/// one this write stores — the current one plus one — so a signature is good
-/// for exactly one write and cannot be filed again after the policy moved on.
-/// The lock is the new policy's `approval.locked` as the keystore read it from
-/// the plaintext: the contract cannot open the blob, and this is how it learns,
-/// under the wallet's own signature, whether the next write needs the
-/// approvers' quorum. The deadline (`valid_until`, unix seconds) is when the
-/// signature stops being filable: a write the approvers released is good for a
-/// while, not for ever.
+/// The VERSION, the LOCK, the UNFREEZE and the DEADLINE are signed too. The
+/// version is the one this write stores — the current one plus one — so a
+/// signature is good for exactly one write and cannot be filed again after the
+/// policy moved on. The lock is the new policy's `approval.locked` as the
+/// keystore read it from the plaintext: the contract cannot open the blob, and
+/// this is how it learns, under the wallet's own signature, whether the next
+/// write needs the approvers' quorum. The unfreeze says the write also lifts the
+/// contract's freeze: under a lock the keystore signs it only when the quorum
+/// voted for it, which is how a locked wallet is unfrozen without unlocking it.
+/// The deadline (`valid_until`, unix seconds) is when the signature stops being
+/// filable: a write the approvers released is good for a while, not for ever.
 ///
 /// The keystore builds the same string (`keystore-worker/src/api.rs`); the two
 /// are pinned to one fixture by a test on each side.
@@ -304,15 +311,17 @@ pub(crate) fn policy_store_message(
     wallet_pubkey: &str,
     version: u64,
     locked: bool,
+    unfreeze: bool,
     valid_until: u64,
     encrypted_data: &str,
     caller: &AccountId,
 ) -> String {
     format!(
-        "store_wallet_policy:v2:{}:{}:{}:{}:{}:{}:{}",
+        "store_wallet_policy:v3:{}:{}:{}:{}:{}:{}:{}:{}",
         wallet_pubkey,
         version,
         u8::from(locked),
+        u8::from(unfreeze),
         valid_until,
         encrypted_data.len(),
         encrypted_data,
@@ -344,6 +353,9 @@ impl Contract {
     /// * `version` - The version this write stores: the current one plus one
     /// * `locked` - The new policy's `approval.locked`, as the keystore signed it
     /// * `valid_until` - Unix seconds after which this signature is not filable
+    /// * `unfreeze` - The write also lifts the contract's freeze, as the keystore
+    ///   signed it; absent is `false`. Under a lock the keystore signs it only
+    ///   with the approvers' quorum
     /// * `storage_refund_to` - Who the storage deposit goes back to on a shrink
     ///   or a delete, for a sponsor that pays it. Set only when the policy is
     ///   CREATED; on an update it must be absent (the beneficiary changes it
@@ -359,8 +371,10 @@ impl Contract {
         locked: bool,
         valid_until: u64,
         storage_refund_to: Option<AccountId>,
+        unfreeze: Option<bool>,
     ) {
         self.assert_not_paused();
+        let unfreeze = unfreeze.unwrap_or(false);
 
         let caller = env::predecessor_account_id();
         let attached_deposit = env::attached_deposit().as_yoctonear();
@@ -420,7 +434,7 @@ impl Contract {
         // caller — see `policy_store_message` for why the bare hash was unsafe.
         let mut hasher = Sha256::new();
         hasher.update(
-            policy_store_message(&wallet_pubkey, version, locked, valid_until, &encrypted_data, &caller)
+            policy_store_message(&wallet_pubkey, version, locked, unfreeze, valid_until, &encrypted_data, &caller)
                 .as_bytes(),
         );
         let message_hash: [u8; 32] = hasher.finalize().into();
@@ -453,6 +467,8 @@ impl Contract {
             beneficiary.is_some(),
         );
         let required_deposit = storage_size as u128 * STORAGE_PRICE_PER_BYTE;
+        // The version record, on its first write only; kept back from every refund.
+        let meta_deposit = self.policy_meta_deposit(&wallet_pubkey);
         // Every refund of this deposit — the excess now, a shrink or a delete
         // later — goes to the beneficiary when there is one.
         let refund_to = beneficiary.unwrap_or_else(|| caller.clone());
@@ -471,16 +487,16 @@ impl Contract {
 
             let total_available = attached_deposit + existing.storage_deposit;
             assert!(
-                total_available >= required_deposit,
+                total_available >= required_deposit + meta_deposit,
                 "Insufficient deposit for update. Required: {}, available (attached {} + old {}): {}",
-                required_deposit,
+                required_deposit + meta_deposit,
                 attached_deposit,
                 existing.storage_deposit,
                 total_available
             );
 
             // Refund excess
-            let refund = total_available - required_deposit;
+            let refund = total_available - required_deposit - meta_deposit;
             if refund > 0 {
                 near_sdk::Promise::new(refund_to.clone())
                     .transfer(NearToken::from_yoctonear(refund));
@@ -489,15 +505,15 @@ impl Contract {
         } else {
             // New entry
             assert!(
-                attached_deposit >= required_deposit,
+                attached_deposit >= required_deposit + meta_deposit,
                 "Insufficient storage deposit. Required: {} yoctoNEAR, attached: {}",
-                required_deposit,
+                required_deposit + meta_deposit,
                 attached_deposit
             );
 
             // Refund excess
-            if attached_deposit > required_deposit {
-                let refund = attached_deposit - required_deposit;
+            if attached_deposit > required_deposit + meta_deposit {
+                let refund = attached_deposit - required_deposit - meta_deposit;
                 near_sdk::Promise::new(refund_to.clone())
                     .transfer(NearToken::from_yoctonear(refund));
             }
@@ -508,21 +524,14 @@ impl Contract {
         let entry = WalletPolicyEntry {
             owner: caller.clone(),
             encrypted_data,
-            // A FREEZE SURVIVES AN EDIT. A new entry starts unfrozen because
-            // there is nothing to carry; an update keeps whatever the entry
-            // held.
-            //
-            // This used to reset to `false`, and the direction was wrong.
-            // Freezing exists for the case where the agent's key is
-            // COMPROMISED — it takes no wallet signature precisely so the
-            // controller can act while the key is in someone else's hands. The
-            // controller's next move is usually to tighten the policy, and that
-            // edit silently reopened the wallet at the moment the attacker was
-            // still holding the key, with nothing in the answer to say so.
-            //
-            // Nothing is lost: `unfreeze_wallet` is the way out, it is
-            // controller-only exactly as this call is, and it says what it does.
-            frozen: was_frozen,
+            // A FREEZE SURVIVES AN EDIT unless the write says otherwise. A new
+            // entry starts unfrozen because there is nothing to carry; an update
+            // keeps whatever the entry held. Freezing is for a compromised key:
+            // the controller's next move is usually to tighten the policy, and
+            // that edit must not reopen the wallet while the attacker still
+            // holds the key. The way out is `unfreeze_wallet`, or, under a lock,
+            // a write signed with `unfreeze`.
+            frozen: was_frozen && !unfreeze,
             updated_at: env::block_timestamp(),
             storage_deposit: required_deposit,
         };
@@ -556,6 +565,10 @@ impl Contract {
 
     /// Freeze wallet (controller-only, NO wallet signature required)
     ///
+    /// Moves the policy's version on by one: a policy write signed before the
+    /// freeze cannot be filed after it. A frozen wallet can be frozen again for
+    /// that alone: it voids a write signed since, an unfreeze included.
+    ///
     /// Only the controller (caller == entry.owner) can freeze.
     /// Does not require wallet key signature — enables emergency freeze
     /// even if agent's key is compromised.
@@ -583,11 +596,16 @@ impl Contract {
             entry.owner
         );
 
-        assert!(!entry.frozen, "Wallet is already frozen");
-
         entry.frozen = true;
         entry.updated_at = env::block_timestamp();
         self.wallet_policies.insert(&wallet_pubkey, &entry);
+        // A freeze moves the version on, so every policy signature made before
+        // it — one carrying `unfreeze` included — is for a version that is no
+        // longer next. An unfreeze is then only ever signed for a freeze that
+        // was there when its approvers voted.
+        let mut meta = self.policy_meta.get(&wallet_pubkey).unwrap_or_default();
+        meta.version += 1;
+        self.policy_meta.insert(&wallet_pubkey, &meta);
 
         self.emit_system_event(crate::payment::SystemEvent::WalletFrozenChanged {
             wallet_pubkey,
@@ -598,8 +616,12 @@ impl Contract {
 
     /// Unfreeze wallet (controller-only, NO wallet signature required)
     ///
-    /// Only the controller (caller == entry.owner) can unfreeze. A lock on the
-    /// policy does not reach here: freezing and thawing are not policy writes.
+    /// Only the controller (caller == entry.owner) can unfreeze, and not while
+    /// the policy is locked. A lock guards the wallet against the controller's
+    /// own key; were the freeze lifted by that key alone, a thief holding it
+    /// would undo every freeze the owner set. Under a lock the freeze is lifted
+    /// by a `store_wallet_policy` signed with `unfreeze`, which the keystore
+    /// signs only with the approvers' quorum; the lock stays.
     pub fn unfreeze_wallet(&mut self, wallet_pubkey: String) {
         self.assert_not_paused();
 
@@ -620,6 +642,10 @@ impl Contract {
         );
 
         assert!(entry.frozen, "Wallet is not frozen");
+        assert!(
+            !self.policy_meta.get(&wallet_pubkey).unwrap_or_default().locked,
+            "policy is locked: the freeze is lifted by a policy write the approvers' quorum signs with unfreeze"
+        );
 
         entry.frozen = false;
         entry.updated_at = env::block_timestamp();
@@ -655,8 +681,12 @@ impl Contract {
             "policy is locked: store an unlocked policy with the approvers' quorum first"
         );
 
+        // The version record stays (`PolicyMeta`; unlocked, as asserted) and moves
+        // on, as a freeze moves it: every signature made before the delete is void.
+        let mut meta = self.policy_meta.get(&wallet_pubkey).unwrap_or_default();
+        meta.version += 1;
+        self.policy_meta.insert(&wallet_pubkey, &meta);
         self.wallet_policies.remove(&wallet_pubkey);
-        self.policy_meta.remove(&wallet_pubkey);
 
         // Remove from owner index
         if let Some(mut owner_set) = self.wallet_owner_index.get(&caller) {
@@ -796,13 +826,24 @@ impl Contract {
             &encrypted_data,
             storage_refund_to.is_some(),
         );
-        near_sdk::json_types::U128((storage_bytes as u128) * STORAGE_PRICE_PER_BYTE)
+        let meta_deposit = self.policy_meta_deposit(&lookup_wallet_pubkey(&wallet_pubkey));
+        near_sdk::json_types::U128((storage_bytes as u128) * STORAGE_PRICE_PER_BYTE + meta_deposit)
+    }
+
+    /// The version of the wallet's policy: of the one stored, or the one its
+    /// delete moved to; 0 when none was ever stored. The next write signs this
+    /// plus one.
+    pub fn get_wallet_policy_version(&self, wallet_pubkey: String) -> u64 {
+        self.policy_meta
+            .get(&lookup_wallet_pubkey(&wallet_pubkey))
+            .unwrap_or_default()
+            .version
     }
 }
 
 impl Contract {
-    /// Calculate storage size for wallet policy entry, its version-and-lock
-    /// record, and the beneficiary's record when there is one.
+    /// Calculate storage size for wallet policy entry and the beneficiary's
+    /// record when there is one: what a delete refunds.
     fn calculate_wallet_policy_storage_size(
         &self,
         wallet_pubkey: &str,
@@ -836,10 +877,19 @@ impl Contract {
             0
         };
 
-        // The policy's `PolicyMeta`: its map entry, the same key, a u64 and a bool.
-        let meta = BASE_OVERHEAD + key_size + 8 + 1;
+        BASE_OVERHEAD + key_size + value_size + beneficiary
+    }
 
-        BASE_OVERHEAD + key_size + value_size + meta + beneficiary
+    /// What a write must add for the wallet's version record (`PolicyMeta`):
+    /// its bytes — map entry, key, a u64 and a bool — when it has none yet,
+    /// nothing after. Not part of the refundable deposit: the record outlives
+    /// the policy.
+    fn policy_meta_deposit(&self, wallet_pubkey: &str) -> u128 {
+        if self.policy_meta.contains_key(&wallet_pubkey.to_string()) {
+            0
+        } else {
+            (40 + (4 + wallet_pubkey.len() as u128) + 8 + 1) * STORAGE_PRICE_PER_BYTE
+        }
     }
 }
 

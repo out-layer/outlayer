@@ -445,32 +445,42 @@ the on-chain entry before it signs. The account that sends
 
 #### `store_wallet_policy` (payable)
 
-`store_wallet_policy(wallet_pubkey, encrypted_data, wallet_signature, version, locked, valid_until, storage_refund_to?)`.
+`store_wallet_policy(wallet_pubkey, encrypted_data, wallet_signature, version, locked, valid_until, storage_refund_to?, unfreeze?)`.
 Create or update a policy. `wallet_pubkey` is `ed25519:<hex32>` or
 `secp256k1:<hex33>`; `encrypted_data` is at most 100 KB. Needs a signature by
 the wallet's own key over
-`sha256("store_wallet_policy:v2:{wallet_pubkey}:{version}:{locked 0|1}:{valid_until}:{len}:{encrypted_data}:{caller}")`
+`sha256("store_wallet_policy:v3:{wallet_pubkey}:{version}:{locked 0|1}:{unfreeze 0|1}:{valid_until}:{len}:{encrypted_data}:{caller}")`
 (the keystore makes it) and a storage deposit (`estimate_wallet_policy_cost`).
-An update must come from the same controller and keeps the frozen flag. Emits
+An update must come from the same controller and keeps the frozen flag, unless
+it is sent with `unfreeze: true` (optional, absent is `false`), which is inside
+the signature and lifts the freeze. Under a lock the keystore signs `unfreeze`
+only with the approvers' quorum: it is how a locked wallet is unfrozen, and the
+lock stays. Emits
 `WalletPolicyUpdated { wallet_pubkey, owner, encrypted_data, frozen, version, locked }`.
 
 `version` is the stored version plus one (a first policy: 1), checked before
 the signature — a stale one fails with `policy version is N, this signature
 was made for M` — so a signature is good for exactly one write. `valid_until`
-(unix seconds, seven days from signing) is checked the same way — `this policy
+(unix seconds, seven days from signing; for a write the approvers released, at
+most one day past the end of their approval) is checked the same way — `this policy
 signature expired at T` — so a signature is good for a while, not for ever.
 `locked` is the new policy's `approval.locked` as the keystore read it from
-the plaintext. All three come from the keystore's `sign-policy` answer and are
+the plaintext. All four, with `unfreeze`, come from the keystore's `sign-policy` answer and are
 inside the signature. The contract keeps them beside the entry (`policy_meta`, absent =
-version 0, unlocked). **While the stored policy is locked**, the keystore
+version 0, unlocked). That version record outlives the policy: a delete leaves it
+and moves the version on, as a freeze does, so a policy stored again under the key
+continues the versions and no signature made before the delete stores. It is charged with the first write and is not part of the
+refundable deposit. **While the stored policy is locked**, the keystore
 signs the next write only with the policy's approvers' quorum, and the
-contract refuses `delete_wallet_policy`; freezing and thawing are untouched.
+contract refuses `delete_wallet_policy` and `unfreeze_wallet`; `freeze_wallet`
+stays the controller's alone.
 
 `storage_refund_to` (optional) names who the storage deposit goes back to —
 for a sponsor that pays it while the owner signs. It is set only when the
 policy is CREATED: an update that names it fails. From then on every refund
 goes to it — the excess of the creating call, the difference when an update
-shrinks the policy, and the whole deposit on `delete_wallet_policy`. The owner
+shrinks the policy, and the deposit held on `delete_wallet_policy` (the version
+record charged with the first write is not refunded). The owner
 keeps every power over the policy itself (update, freeze, delete); it cannot
 change where the deposit goes. That includes the excess of the owner's own
 attachment on an update: attach exactly `estimate_wallet_policy_cost`, or the
@@ -506,15 +516,25 @@ contract cannot check this in advance.
 Controller only, and refused while the policy is locked (`policy is locked:
 store an unlocked policy with the approvers' quorum first`). Returns the whole
 deposit to the beneficiary when one is set, otherwise to the caller, and drops
-the beneficiary and the version record: a policy created again under the key
-starts without one, at version 1. The `WalletPolicyDeleted` event carries
-`refunded_to`.
+the beneficiary: a policy created again under the key starts without one. The
+version record stays (its deposit is not refunded) and moves on by one, so that
+policy takes the version after it (`get_wallet_policy_version` plus one). The `WalletPolicyDeleted` event
+carries `refunded_to`.
 
 #### `freeze_wallet` / `unfreeze_wallet`
 
 Controller only, no wallet signature: the emergency stop for a compromised
-agent key. `freeze_wallet` works while the contract is paused — a pause never
+agent key. `freeze_wallet` moves the policy's version on by one, so a policy
+signature made before the freeze — one with `unfreeze` included — cannot be
+filed after it; a frozen wallet can be frozen again for
+that alone. A write that lifts the freeze (`unfreeze: true`) emits
+`WalletPolicyUpdated { frozen: false, … }`, not `WalletFrozenChanged`. `freeze_wallet` works while the contract is paused — a pause never
 takes an owner's emergency stop away; `unfreeze_wallet` waits for the unpause.
+While the policy is locked `unfreeze_wallet` is refused (`policy is locked: the
+freeze is lifted by a policy write the approvers' quorum signs with unfreeze`):
+a lock guards against the controller's own key, so the freeze is lifted by
+`store_wallet_policy` with `unfreeze: true`, which the keystore signs only with
+the approvers' quorum. Any other policy write keeps the freeze.
 Emit `WalletFrozenChanged { wallet_pubkey, owner, frozen }`.
 
 #### Views
@@ -522,7 +542,8 @@ Emit `WalletFrozenChanged { wallet_pubkey, owner, frozen }`.
 - `get_wallet_policy(wallet_pubkey)` → `{owner, encrypted_data, frozen, updated_at, storage_refund_to, storage_deposit, version, locked}` or `null`. A sponsor checks `storage_refund_to` before it pays; `version` is what the next write must exceed by one.
 - `get_wallet_policies_by_owner(owner)` → `[{wallet_pubkey, owner, frozen, updated_at, storage_refund_to, version, locked}]`.
 - `has_wallet_policy(wallet_pubkey)` → `bool`.
-- `estimate_wallet_policy_cost(wallet_pubkey, encrypted_data, storage_refund_to?)` → yoctoNEAR as a string; with `storage_refund_to` it includes the beneficiary's record, as the store will charge it.
+- `get_wallet_policy_version(wallet_pubkey)` → `u64`: the version of the stored policy, or the one its delete moved to; 0 when none was ever stored. The next write signs this plus one.
+- `estimate_wallet_policy_cost(wallet_pubkey, encrypted_data, storage_refund_to?)` → yoctoNEAR as a string; with `storage_refund_to` it includes the beneficiary's record, and on a key with no version record yet the record's bytes, as the store will charge them.
 
 ### Secrets Management Functions
 
