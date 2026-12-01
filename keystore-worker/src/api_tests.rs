@@ -979,6 +979,26 @@ mod tests {
         }
     }
 
+    /// Under a lock neither the account storing the policy nor, for an
+    /// owner-scope wallet, its owner is an approver.
+    #[test]
+    fn a_lock_takes_no_vote_from_its_controller_or_its_owner() {
+        use crate::crypto::Customer;
+        let policy = |v: serde_json::Value| -> shared_tee_helpers::wallet_policy::Policy {
+            serde_json::from_value(v).unwrap()
+        };
+        let locked = |approvers: serde_json::Value| {
+            policy(serde_json::json!({ "approval": { "locked": true, "threshold": 1, "approvers": approvers } }))
+        };
+        let owner = Customer::Owner { account: "alice.near".parse().unwrap(), generation: 1 };
+        let refused = |r: Result<(), ApiError>| matches!(r, Err(ApiError::BadRequest(m)) if m.contains("approvers other than"));
+        assert!(refused(lock_has_no_controller_vote(&locked(serde_json::json!([{"id": "bob.near"}])), "bob.near", None)));
+        // The owner stored nothing here (another account did), and still has no vote.
+        assert!(refused(lock_has_no_controller_vote(&locked(serde_json::json!([{"id": "alice.near"}])), "carol.near", Some(&owner))));
+        assert!(lock_has_no_controller_vote(&locked(serde_json::json!([{"id": "bob.near"}])), "alice.near", Some(&owner)).is_ok());
+        assert!(lock_has_no_controller_vote(&policy(serde_json::json!({ "approval": { "threshold": 1, "approvers": [{"id": "alice.near"}] } })), "alice.near", Some(&owner)).is_ok(), "no lock, nothing to guard");
+    }
+
     #[test]
     fn the_exit_quorum_of_a_locked_policy() {
         let policy = |v: serde_json::Value| -> shared_tee_helpers::wallet_policy::Policy {
@@ -2696,12 +2716,12 @@ mod signing_oracle_tests {
     #[test]
     fn the_policy_store_message_format_is_pinned() {
         assert_eq!(
-            policy_store_message("ed25519:ab", 3, true, 1_700_000_000, "Y2lwaGVy", "alice.near"),
-            "store_wallet_policy:v2:ed25519:ab:3:1:1700000000:8:Y2lwaGVy:alice.near"
+            policy_store_message("ed25519:ab", 3, true, false, 1_700_000_000, "Y2lwaGVy", "alice.near"),
+            "store_wallet_policy:v3:ed25519:ab:3:1:0:1700000000:8:Y2lwaGVy:alice.near"
         );
         assert_eq!(
-            policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "Y2lwaGVy", "alice.near"),
-            "store_wallet_policy:v2:ed25519:ab:1:0:1700000000:8:Y2lwaGVy:alice.near"
+            policy_store_message("ed25519:ab", 1, false, true, 1_700_000_000, "Y2lwaGVy", "alice.near"),
+            "store_wallet_policy:v3:ed25519:ab:1:0:1:1700000000:8:Y2lwaGVy:alice.near"
         );
     }
 
@@ -2713,7 +2733,7 @@ mod signing_oracle_tests {
     /// their remaining fields line up.
     #[test]
     fn the_three_domains_are_distinct() {
-        let policy = policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "cipher", "alice.near");
+        let policy = policy_store_message("ed25519:ab", 1, false, false, 1_700_000_000, "cipher", "alice.near");
         let store = secret_store_message(
             "ed25519:ab",
             "a.near/p",
@@ -2725,7 +2745,7 @@ mod signing_oracle_tests {
         );
         let delete = secret_delete_message("ed25519:ab", "a.near/p", "agent", "alice.near");
 
-        assert!(policy.starts_with("store_wallet_policy:v2:"));
+        assert!(policy.starts_with("store_wallet_policy:v3:"));
         assert!(store.starts_with("store_secrets_for:v1:"));
         assert!(delete.starts_with("delete_agent_secret:v1:"));
         assert!(
@@ -2738,14 +2758,15 @@ mod signing_oracle_tests {
     /// that may send it.
     #[test]
     fn changing_any_policy_field_changes_the_message() {
-        let base = policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "cipher", "alice.near");
+        let base = policy_store_message("ed25519:ab", 1, false, false, 1_700_000_000, "cipher", "alice.near");
         for other in [
-            policy_store_message("ed25519:cd", 1, false, 1_700_000_000, "cipher", "alice.near"),
-            policy_store_message("ed25519:ab", 2, false, 1_700_000_000, "cipher", "alice.near"),
-            policy_store_message("ed25519:ab", 1, true, 1_700_000_000, "cipher", "alice.near"),
-            policy_store_message("ed25519:ab", 1, false, 1_700_000_001, "cipher", "alice.near"),
-            policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "other", "alice.near"),
-            policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "cipher", "thief.near"),
+            policy_store_message("ed25519:cd", 1, false, false, 1_700_000_000, "cipher", "alice.near"),
+            policy_store_message("ed25519:ab", 2, false, false, 1_700_000_000, "cipher", "alice.near"),
+            policy_store_message("ed25519:ab", 1, true, false, 1_700_000_000, "cipher", "alice.near"),
+            policy_store_message("ed25519:ab", 1, false, true, 1_700_000_000, "cipher", "alice.near"),
+            policy_store_message("ed25519:ab", 1, false, false, 1_700_000_001, "cipher", "alice.near"),
+            policy_store_message("ed25519:ab", 1, false, false, 1_700_000_000, "other", "alice.near"),
+            policy_store_message("ed25519:ab", 1, false, false, 1_700_000_000, "cipher", "thief.near"),
         ] {
             assert_ne!(base, other, "a changed argument must change the message");
         }
@@ -6802,6 +6823,8 @@ mod policy_lock_tests {
         seen: Arc<Mutex<Vec<serde_json::Value>>>,
         /// What every contract wallet's `w_resolve_auth` resolves to.
         resolve_to: Arc<Mutex<String>>,
+        /// `get_wallet_policy_version`: the version of a deleted policy (0: none ever).
+        deleted_version: Arc<Mutex<u64>>,
     }
 
     /// A chain holding `current` for the wallet — `(policy, version, locked,
@@ -6809,24 +6832,30 @@ mod policy_lock_tests {
     /// `view_access_key` answers FullAccess for any key; every contract wallet
     /// allows signatures and resolves to `resolve_to`.
     async fn chain(current: Option<(serde_json::Value, u64, bool, bool)>) -> (AppState, Chain) {
+        chain_changed_at(current, 0).await
+    }
+
+    /// [`chain`], with the entry's `updated_at` at `updated_at` (nanoseconds).
+    async fn chain_changed_at(current: Option<(serde_json::Value, u64, bool, bool)>, updated_at: u64) -> (AppState, Chain) {
         let keystore = crate::crypto::Keystore::generate();
         let view = current.map(|(policy, version, locked, frozen)| {
             let encrypted = keystore
                 .encrypt(None, &format!("wallet-policy:{WALLET_ID}"), policy.to_string().as_bytes())
                 .expect("the policy encrypts under the wallet's seed");
             json!({
-                "owner": "owner.testnet", "frozen": frozen, "updated_at": 0,
+                "owner": "owner.testnet", "frozen": frozen, "updated_at": updated_at,
                 "encrypted_data": base64::encode(encrypted), "version": version, "locked": locked,
             })
             .to_string()
         });
         let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let resolve_to: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let (log, resolve) = (seen.clone(), resolve_to.clone());
+        let deleted_version: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+        let (log, resolve, deleted) = (seen.clone(), resolve_to.clone(), deleted_version.clone());
         let app = axum::Router::new().route(
             "/",
             axum::routing::post(move |Json(body): Json<serde_json::Value>| {
-                let (view, log, resolve) = (view.clone(), log.clone(), resolve.clone());
+                let (view, log, resolve, deleted) = (view.clone(), log.clone(), resolve.clone(), deleted.clone());
                 async move {
                     let params = body["params"].clone();
                     log.lock().unwrap().push(params.clone());
@@ -6837,6 +6866,7 @@ mod policy_lock_tests {
                     }
                     let bytes = match params["method_name"].as_str().unwrap_or_default() {
                         "get_wallet_policy" => view.unwrap_or_else(|| "null".to_string()),
+                        "get_wallet_policy_version" => deleted.lock().unwrap().to_string(),
                         "w_is_signature_allowed" => "true".to_string(),
                         "w_resolve_auth" => json!({"payload": resolve.lock().unwrap().clone()}).to_string(),
                         other => panic!("the chain was asked for {other}"),
@@ -6865,7 +6895,7 @@ mod policy_lock_tests {
             tee_allowed_key_types: shared_tee_helpers::AllowedKeyTypes { ed25519: true, ml_dsa_65: true },
         };
         let near_client = crate::near::NearClient::new(&url, "outlayer.test").unwrap();
-        (AppState::new(keystore, config, Some(near_client)), Chain { seen, resolve_to })
+        (AppState::new(keystore, config, Some(near_client)), Chain { seen, resolve_to, deleted_version })
     }
 
     /// The new policy, encrypted under the wallet's policy seed as `encrypt-policy` does.
@@ -6890,11 +6920,22 @@ mod policy_lock_tests {
     }
 
     fn update_op(pubkey: &str, policy: &serde_json::Value, version: u64, caller: &str) -> Op {
+        update_op_unfreezing(pubkey, policy, version, caller, false)
+    }
+
+    /// The op over the entry [`chain`] holds (`updated_at` 0).
+    fn update_op_unfreezing(pubkey: &str, policy: &serde_json::Value, version: u64, caller: &str, unfreeze: bool) -> Op {
+        update_op_over(pubkey, policy, version, caller, unfreeze, "0")
+    }
+
+    fn update_op_over(pubkey: &str, policy: &serde_json::Value, version: u64, caller: &str, unfreeze: bool, replaces_updated_at: &str) -> Op {
         Op::PolicyUpdate {
             wallet_pubkey: pubkey.to_string(),
             policy_hash: policy_canonical_hash_hex(policy),
             version,
             locked: policy["approval"]["locked"].as_bool().unwrap_or(false),
+            unfreeze,
+            replaces_updated_at: replaces_updated_at.to_string(),
             caller: caller.to_string(),
         }
     }
@@ -6926,7 +6967,7 @@ mod policy_lock_tests {
             .map(|Json(r)| r)
     }
 
-    /// The signature verifies over exactly the contract's `v2` message, with
+    /// The signature verifies over exactly the contract's `v3` message, with
     /// the deadline the answer carries — a week out, give or take the test.
     fn assert_signed_over(resp: &WalletSignPolicyResponse, blob: &str, version: u64, locked: bool) {
         let vk = ed25519_dalek::VerifyingKey::from_bytes(
@@ -6935,17 +6976,22 @@ mod policy_lock_tests {
         .unwrap();
         let sig = ed25519_dalek::Signature::from_bytes(&hex::decode(&resp.signature_hex).unwrap().try_into().unwrap());
         let message = policy_store_message(
-            &format!("ed25519:{}", resp.public_key_hex), version, locked, resp.valid_until, blob, CALLER,
+            &format!("ed25519:{}", resp.public_key_hex), version, locked, resp.unfreeze, resp.valid_until, blob, CALLER,
         );
-        vk.verify(&Sha256::digest(message.as_bytes()), &sig).expect("the v2 message is what was signed");
+        vk.verify(&Sha256::digest(message.as_bytes()), &sig).expect("the v3 message is what was signed");
         assert_eq!((resp.version, resp.locked), (version, locked));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let expected = now + POLICY_SIGNATURE_TTL_SECS;
-        assert!(
-            resp.valid_until + 60 >= expected && resp.valid_until <= expected + 60,
-            "valid_until {} is not a week out ({expected})",
-            resp.valid_until
-        );
+        // A week out; a write released by votes, a day past the end of their approval.
+        if resp.request_hash.is_some() {
+            assert_eq!(resp.valid_until, open_until() + POLICY_FILING_AFTER_VOTES_SECS);
+        } else {
+            let expected = now + POLICY_SIGNATURE_TTL_SECS;
+            assert!(
+                resp.valid_until + 60 >= expected && resp.valid_until <= expected + 60,
+                "valid_until {} is not a week out ({expected})",
+                resp.valid_until
+            );
+        }
     }
 
     fn asked_for(chain: &Chain, method: &str) -> usize {
@@ -6961,6 +7007,23 @@ mod policy_lock_tests {
         assert_eq!(resp.policy_hash, policy_canonical_hash_hex(&new_open()));
         assert!(resp.request_hash.is_none(), "no lock, no vote hash");
         assert_eq!(asked_for(&chain, "get_wallet_policy"), 1);
+    }
+
+    /// A policy stored again after a delete continues its versions: the
+    /// version is read at the block the absent policy was read at.
+    #[tokio::test]
+    async fn a_policy_stored_again_after_a_delete_continues_its_versions() {
+        let (state, chain) = chain(None).await;
+        *chain.deleted_version.lock().unwrap() = 4;
+        let data = blob(&state, &new_open()).await;
+        let resp = sign(&state, request(&data, None)).await.expect("nothing on chain: no lock");
+        assert_signed_over(&resp, &data, 5, false);
+        let seen = chain.seen.lock().unwrap();
+        let version_read = seen
+            .iter()
+            .find(|p| p["method_name"] == "get_wallet_policy_version")
+            .expect("the deleted policy's version is read");
+        assert_eq!(version_read["block_id"], "11111111111111111111111111111111", "at the block of the policy read");
     }
 
     #[tokio::test]
@@ -7224,6 +7287,74 @@ mod policy_lock_tests {
         assert_signed_over(&resp, &set, 2, true);
     }
 
+    /// Under a lock the contract's freeze is lifted by a write signed with
+    /// `unfreeze`, and only when the quorum voted for exactly that: votes over
+    /// the same write without it do not count for it. The lock stays.
+    #[tokio::test]
+    async fn under_a_lock_an_unfreeze_is_signed_only_over_votes_for_it() {
+        let (state, _) = chain(Some((current_locked(), 1, true, true))).await;
+        let pk = pubkey(&state).await;
+        let data = blob(&state, &current_locked()).await;
+        let asking = |info: Option<serde_json::Value>| {
+            let mut r = request(&data, info);
+            r.unfreeze = true;
+            r
+        };
+
+        let err = sign(&state, asking(None)).await.expect_err("the owner alone lifts no freeze under the lock");
+        assert!(matches!(&err, ApiError::Forbidden(m) if m.starts_with("policy is locked")), "{err:?}");
+
+        let without = request_hash(&update_op(&pk, &current_locked(), 2, CALLER));
+        let err = sign(&state, asking(Some(vote(&pk, &without, "a.testnet", [5u8; 32])))).await.expect_err("votes for a write that keeps the freeze");
+        assert!(matches!(&err, ApiError::Forbidden(m) if m.contains("Insufficient valid approvals")), "{err:?}");
+
+        let with = request_hash(&update_op_unfreezing(&pk, &current_locked(), 2, CALLER, true));
+        let resp = sign(&state, asking(Some(vote(&pk, &with, "a.testnet", [5u8; 32])))).await.expect("the quorum lifts the freeze");
+        assert!(resp.unfreeze, "the answer says the write unfreezes");
+        assert_signed_over(&resp, &data, 2, true);
+    }
+
+    /// Votes are on one state of the wallet: the entry's `updated_at` is in the
+    /// op. Votes cast over another state — before a freeze or a write moved it,
+    /// for whatever version — do not count; the same change voted over the state
+    /// on chain does.
+    #[tokio::test]
+    async fn votes_count_only_over_the_state_on_chain() {
+        const AT: u64 = 1_800_000_000_123_456_789;
+        let (state, _) = chain_changed_at(Some((current_locked(), 1, true, true)), AT).await;
+        let pk = pubkey(&state).await;
+        let data = blob(&state, &current_locked()).await;
+        let asking = |info: serde_json::Value| {
+            let mut r = request(&data, Some(info));
+            r.unfreeze = true;
+            r
+        };
+        let earlier = request_hash(&update_op_over(&pk, &current_locked(), 2, CALLER, true, "1800000000000000000"));
+        let err = sign(&state, asking(vote(&pk, &earlier, "a.testnet", [5u8; 32]))).await.expect_err("votes over another state");
+        assert!(matches!(&err, ApiError::Forbidden(m) if m.contains("Insufficient valid approvals")), "{err:?}");
+
+        let now = request_hash(&update_op_over(&pk, &current_locked(), 2, CALLER, true, &AT.to_string()));
+        let resp = sign(&state, asking(vote(&pk, &now, "a.testnet", [5u8; 32]))).await.expect("votes over the state on chain");
+        assert_signed_over(&resp, &data, 2, true);
+    }
+
+    /// A lock that names the account storing it among its approvers is refused,
+    /// whatever the chain holds: that account's key is what the lock guards
+    /// against. The same approvers without it are signed.
+    #[tokio::test]
+    async fn a_lock_naming_its_controller_among_its_approvers_is_refused() {
+        let (state, _) = chain(None).await;
+        let mut with_owner = current_locked();
+        with_owner["approval"]["approvers"] = json!([{ "id": CALLER }, { "id": "a.testnet" }]);
+        let data = blob(&state, &with_owner).await;
+        let err = sign(&state, request(&data, None)).await.expect_err("the controller votes in no lock of its own");
+        assert!(matches!(&err, ApiError::BadRequest(m) if m.contains("approvers other than owner.testnet")), "{err:?}");
+
+        let data = blob(&state, &current_locked()).await;
+        let resp = sign(&state, request(&data, None)).await.expect("a lock with other approvers");
+        assert_signed_over(&resp, &data, 1, true);
+    }
+
     /// `wallet/sign` refuses a policy update before touching the chain: the RPC
     /// here is dead, and a read would answer InternalError, not BadRequest.
     #[tokio::test]
@@ -7245,7 +7376,7 @@ mod policy_lock_tests {
         let req: WalletSignRequest = serde_json::from_value(json!({
             "wallet_id": WALLET_ID,
             "op": { "kind": "policy_update", "wallet_pubkey": "ed25519:ab", "policy_hash": "cd",
-                    "version": 2, "locked": false, "caller": CALLER },
+                    "version": 2, "locked": false, "unfreeze": false, "replaces_updated_at": "0", "caller": CALLER },
         }))
         .expect("a sign request");
         let err = wallet_sign_handler(State(state), axum::http::HeaderMap::new(), Json(req))

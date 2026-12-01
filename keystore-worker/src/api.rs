@@ -4381,26 +4381,31 @@ fn secret_store_message(
 /// CALLER, a genuine policy signature could be lifted and replayed by whoever
 /// saw it first.
 ///
-/// The VERSION, the LOCK and the DEADLINE are signed too. The version is the
-/// one this write stores (the chain's plus one), so a signature is good for
-/// exactly one write. The lock is the new policy's `approval.locked` as read
-/// from the plaintext: the contract cannot open the blob, and this is how it
-/// learns, under the wallet's own signature, that the next write needs the
-/// approvers' quorum. The deadline (unix seconds) is when the signature stops
-/// being filable: [`POLICY_SIGNATURE_TTL_SECS`] from signing.
+/// The VERSION, the LOCK, the UNFREEZE and the DEADLINE are signed too. The
+/// version is the one this write stores (the chain's plus one), so a signature
+/// is good for exactly one write. The lock is the new policy's `approval.locked`
+/// as read from the plaintext: the contract cannot open the blob, and this is
+/// how it learns, under the wallet's own signature, that the next write needs
+/// the approvers' quorum. The unfreeze says the write also lifts the contract's
+/// freeze; under a lock it is signed only with the quorum's votes over it. The
+/// deadline (unix seconds) is when the signature stops being filable:
+/// [`POLICY_SIGNATURE_TTL_SECS`] from signing, and for a write released by
+/// votes no later than [`POLICY_FILING_AFTER_VOTES_SECS`] past their approval's end.
 fn policy_store_message(
     wallet_pubkey: &str,
     version: u64,
     locked: bool,
+    unfreeze: bool,
     valid_until: u64,
     encrypted_data: &str,
     caller: &str,
 ) -> String {
     format!(
-        "store_wallet_policy:v2:{}:{}:{}:{}:{}:{}:{}",
+        "store_wallet_policy:v3:{}:{}:{}:{}:{}:{}:{}:{}",
         wallet_pubkey,
         version,
         u8::from(locked),
+        u8::from(unfreeze),
         valid_until,
         encrypted_data.len(),
         encrypted_data,
@@ -4415,6 +4420,12 @@ fn policy_store_message(
 /// covers an owner who picks the signature up after the votes without
 /// turning an old approval into a standing one.
 const POLICY_SIGNATURE_TTL_SECS: u64 = 7 * 86_400;
+
+/// How long after its approval ends a signature the approvers released is
+/// still filable. Their votes stop counting when the approval ends; the
+/// signature made over them outlives it by this much and no more, so the owner
+/// has a day to file what was approved and an old approval is not a standing one.
+const POLICY_FILING_AFTER_VOTES_SECS: u64 = 86_400;
 
 /// The exact string the contract rebuilds and verifies in `delete_agent_secret`.
 ///
@@ -4723,6 +4734,22 @@ pub(crate) async fn policy_is_the_callers_to_store(
     )))
 }
 
+/// A lock guards against the key of the account that stores it, so that
+/// account votes in no quorum of its own lock; nor, for an owner-scope wallet,
+/// does its owner, whose exit the lock's approvers decide.
+fn lock_has_no_controller_vote(
+    policy: &shared_tee_helpers::wallet_policy::Policy,
+    caller: &str,
+    customer: Option<&crate::crypto::Customer>,
+) -> Result<(), ApiError> {
+    use shared_tee_helpers::wallet_policy::lock_excludes_controller;
+    lock_excludes_controller(policy, caller).map_err(ApiError::BadRequest)?;
+    if let Some(crate::crypto::Customer::Owner { account, .. }) = customer {
+        lock_excludes_controller(policy, account.as_str()).map_err(ApiError::BadRequest)?;
+    }
+    Ok(())
+}
+
 /// Sign encrypted policy data so the NEAR contract can verify wallet ownership.
 ///
 /// The contract's `store_wallet_policy` requires a signature over
@@ -4819,6 +4846,7 @@ async fn wallet_sign_policy_handler(
     // rule nobody could read or meet — is refused before anything is read from
     // the chain: the policy asking for it is wrong on its own terms.
     shared_tee_helpers::wallet_policy::policy_is_storable(&new_policy).map_err(ApiError::BadRequest)?;
+    lock_has_no_controller_vote(&new_policy, &req.caller, customer.as_ref())?;
     let locked_new = new_policy.approval.as_ref().and_then(|a| a.locked).unwrap_or(false);
     let policy_hash = shared_tee_helpers::wallet_policy::policy_canonical_hash_hex(&new_plain);
 
@@ -4854,6 +4882,7 @@ async fn wallet_sign_policy_handler(
     //    and the blob, so a vote over a different policy, version, lock or
     //    sender does not count.
     let mut request_hash = None;
+    let mut votes_end = None;
     if meta.locked {
         let current = current.ok_or_else(|| {
             ApiError::InternalError(
@@ -4879,6 +4908,8 @@ async fn wallet_sign_policy_handler(
             policy_hash: policy_hash.clone(),
             version,
             locked: locked_new,
+            unfreeze: req.unfreeze,
+            replaces_updated_at: meta.updated_at.clone(),
             caller: caller.to_string(),
         };
         let hash = shared_tee_helpers::wallet_policy::request_hash(&op);
@@ -4892,20 +4923,26 @@ async fn wallet_sign_policy_handler(
                 other => other,
             })?;
         request_hash = Some(hash);
+        votes_end = req.approval_info.as_ref().map(|info| info.valid_until);
     }
 
     // 4. Sign the message the CONTRACT rebuilds — domain first, caller last.
     //    The domain stops any other signature of this wallet being filed as a
     //    policy; the caller stops the resulting signature being usable by
     //    anyone but the account it was made for; the version makes it good for
-    //    one write; the deadline makes it good for a while.
-    let valid_until = std::time::SystemTime::now()
+    //    one write; the deadline makes it good for a while — a week, and for
+    //    a write the approvers released, a day past the end of their approval.
+    let week_out = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
         + POLICY_SIGNATURE_TTL_SECS;
+    let valid_until = match votes_end {
+        Some(end) => week_out.min(end.saturating_add(POLICY_FILING_AFTER_VOTES_SECS)),
+        None => week_out,
+    };
     let message =
-        policy_store_message(&policy_pubkey, version, locked_new, valid_until, &req.encrypted_data, caller);
+        policy_store_message(&policy_pubkey, version, locked_new, req.unfreeze, valid_until, &req.encrypted_data, caller);
     let message_hash = {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -4932,6 +4969,7 @@ async fn wallet_sign_policy_handler(
         public_key_hex,
         version,
         locked: locked_new,
+        unfreeze: req.unfreeze,
         valid_until,
         policy_hash,
         request_hash,
@@ -5463,11 +5501,15 @@ pub(crate) async fn derive_wallet_ed25519_pubkey(
 }
 
 /// A policy's version and lock as the contract's `get_wallet_policy` shows them.
-/// Absent fields read as `{0, false}`: no policy, or one from before versions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Absent fields read as `{0, false}`: a policy from before versions. With no
+/// policy, the version is the deleted one's (`get_wallet_policy_version`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PolicyMeta {
     version: u64,
     locked: bool,
+    /// The entry's `updated_at` on chain (nanoseconds, decimal): the state a
+    /// change of it replaces, which its votes are bound to.
+    updated_at: String,
 }
 
 /// The policy on chain as `sign-policy` needs it: decrypted WHATEVER its frozen
@@ -5489,13 +5531,38 @@ async fn load_wallet_policy_for_update(
     let near_client = state.near_client.as_ref().ok_or_else(|| {
         ApiError::InternalError("NEAR client not configured".to_string())
     })?;
-    let Some(view) = near_client
-        .get_wallet_policy(wallet_pubkey)
+    use near_primitives::types::{BlockId, BlockReference};
+    let contract = near_client.contract_id();
+    let args = serde_json::json!({ "wallet_pubkey": wallet_pubkey });
+    let read = near_client
+        .view_call_json_at(contract, "get_wallet_policy", args.clone(), BlockReference::latest())
         .await
-        .map_err(|e| ApiError::InternalError(format!("Failed to fetch wallet policy: {}", e)))?
-    else {
-        return Ok((None, PolicyMeta::default()));
-    };
+        .map_err(|e| ApiError::InternalError(format!("Failed to fetch wallet policy: {}", e)))?;
+    if read.value.is_null() {
+        // No policy: the next one continues the versions of a deleted one,
+        // read at the same block so nothing stored in between goes unseen.
+        let version = near_client
+            .view_call_json_at(
+                contract,
+                "get_wallet_policy_version",
+                args,
+                BlockReference::BlockId(BlockId::Hash(read.block_hash)),
+            )
+            .await
+            .map_err(|e| ApiError::InternalError(format!("Failed to fetch wallet policy version: {}", e)))?
+            .value
+            .as_u64()
+            .ok_or_else(|| {
+                ApiError::BadRequest(
+                    "this wallet's policy version could not be read from the chain, so nothing will \
+                     be signed. This is a schema mismatch between the contract and this build, not \
+                     a setting — it needs an operator, not a re-save"
+                        .to_string(),
+                )
+            })?;
+        return Ok((None, PolicyMeta { version, ..PolicyMeta::default() }));
+    }
+    let view = read.value;
 
     // Present but unreadable is a schema mismatch, not a value; absent is a
     // policy from before the field existed.
@@ -5518,6 +5585,11 @@ async fn load_wallet_policy_for_update(
         Some(v) => v.as_bool().ok_or_else(|| schema("freeze state"))?,
         None => false,
     };
+    let updated_at = view
+        .get("updated_at")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| schema("time of last change"))?
+        .to_string();
 
     let encrypted_data_b64 = view
         .get("encrypted_data")
@@ -5535,7 +5607,7 @@ async fn load_wallet_policy_for_update(
     let mut policy: shared_tee_helpers::wallet_policy::Policy = serde_json::from_slice(&decrypted)
         .map_err(|e| ApiError::InternalError(format!("Policy parse failed: {}", e)))?;
     policy.frozen = policy.frozen || frozen;
-    Ok((Some(policy), PolicyMeta { version, locked }))
+    Ok((Some(policy), PolicyMeta { version, locked, updated_at }))
 }
 
 async fn load_wallet_policy(

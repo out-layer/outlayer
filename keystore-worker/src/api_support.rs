@@ -791,6 +791,11 @@ pub struct WalletSignPolicyRequest {
     /// which is what stops a signature lifted off the chain being filed by a
     /// stranger.
     pub caller: String,
+    /// The write also lifts the contract's freeze. Signed into the message and,
+    /// under a lock, into the `Op::PolicyUpdate` the approvers vote on: it is how
+    /// a locked wallet is unfrozen without unlocking it. Absent is `false`.
+    #[serde(default)]
+    pub unfreeze: bool,
     /// The current policy's approvers' votes over `Op::PolicyUpdate` — required
     /// when the policy on chain is LOCKED (`approval.locked`), ignored otherwise.
     /// Verified here against the on-chain policy; the coordinator only carries them.
@@ -882,6 +887,9 @@ pub struct WalletSignPolicyResponse {
     /// The new policy's `approval.locked`, read from the plaintext and signed;
     /// `store_wallet_policy` must be called with exactly this.
     pub locked: bool,
+    /// Whether the write lifts the contract's freeze, as signed;
+    /// `store_wallet_policy` must be called with exactly this.
+    pub unfreeze: bool,
     /// Unix seconds after which the contract refuses this signature. Signed;
     /// `store_wallet_policy` must be called with exactly this.
     pub valid_until: u64,
