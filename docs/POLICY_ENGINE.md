@@ -75,7 +75,7 @@ to the quote's deposit address.
 | Store or change the policy | owner; a locked policy also its approvers | a transaction carrying the policy, encrypted for the engine |
 | Approve an operation above the limits | each approver | a signed message (NEP-413) over the exact operation, or a transaction for an approver that is a contract |
 | Freeze | owner | a transaction to the policy contract |
-| Unfreeze | owner; under a lock the approvers, with a policy change | a transaction to the policy contract |
+| Unfreeze | owner (`unfreeze_wallet`); under a lock, the owner files a policy write with `unfreeze` that the approvers' quorum approved | a transaction to the policy contract |
 | Leave without the engine | owner | transactions to the governance contract; then an offline tool signs with both keys |
 
 Every one of them is signed in the signer's own wallet. The engine holds no

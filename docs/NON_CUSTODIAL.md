@@ -122,7 +122,7 @@ checked against the wallet's policy **inside the enclave** before a
 signature exists.
 
 The policy lives encrypted in a NEAR smart contract, and only its
-controller can change it, so the rules cannot be edited by our operations
+controller — the owner account that stores it — can change it, so the rules cannot be edited by our operations
 team or anyone who compromises our servers. They can be read: the
 coordinator keeps a readable copy (see section 3).
 
@@ -135,18 +135,15 @@ Two facts about the policy matter more than any other on this page:
   the controller cannot be set to someone else by mistake or by us, and a
   signature is good for one write.
 - **A locked policy is changed only with its approvers' quorum.** A policy
-  with `approval.locked` makes every later write — including the one that
-  clears the lock — and every delete wait for the votes of the approvers it
+  with `approval.locked` makes every later write, including the one that
+  clears the lock, and every delete wait for the votes of the approvers it
   names, counted against its threshold, inside the enclave. The controller
-  alone can set the lock, as a tightening, and cannot lift it, and is not one
-  of the approvers: a lock that names the controller among them is
-  refused when it is stored (a lock already on chain keeps its
-  approvers until its next write).
-  The controller freezes the wallet alone; while the policy is locked, a
-  freeze is lifted only by a policy write the quorum approves, and the lock
-  stays. So an organisation whose
-  wallet is governed two of two cannot have one controller rewrite the policy
-  to one of one.
+  alone can set the lock, as a tightening, and cannot lift it. The controller
+  is not one of the approvers: a lock that names the controller's account
+  among them is refused when it is stored. The controller freezes the wallet
+  alone; under a lock that freeze is lifted only by a policy write the quorum
+  approves, and the lock stays. So an organisation whose wallet is governed
+  two of two cannot have one controller rewrite the policy to one of one.
 - **A wallet with no policy is unrestricted.** Registration does not
   create rules. Until a policy is stored, whoever holds the API key can
   move the balance within the limits of the primitives enabled by
@@ -227,13 +224,17 @@ is a precondition enforced by measured code, using the public key pinned
 in the on-chain policy. An approver entry without a `pubkey` accepts any
 full-access key of that account, which the enclave checks on chain.
 
+This configuration cannot carry `approval.locked`: a lock refuses the account
+that stores it as an approver. To have both, approve from a second account
+that holds none of the controller's keys.
+
 ## 6. The four configurations
 
 | Configuration | Who holds the API credential | Who can move funds | What OutLayer can do alone |
 |---|---|---|---|
 | **Default, no policy** | whoever registered the wallet | that credential holder, unrestricted | nothing outside the primitives, but the rules are empty — do not run value on this |
 | **Policy, no approvers** | the operator of the agent | the credential holder, within the owner's limits, whitelists and caps | nothing outside the policy; the controller can freeze on chain at any time |
-| **Policy with the owner as approver** | may be the platform or the agent | **no one without the owner's NEP-413 signature** | nothing; a proposal without the owner's signature never becomes a transaction |
+| **Policy with the owner as approver** (never under a lock) | may be the platform or the agent | **no one without the owner's NEP-413 signature** | nothing; a proposal without the owner's signature never becomes a transaction |
 | **Bound personal account** | the agent holds only a scoped extension | the account holder, always | nothing; the account's own keys stay with its holder, and the extension is revoked in one transaction |
 
 These describe who may authorise a transaction. The last column holds for

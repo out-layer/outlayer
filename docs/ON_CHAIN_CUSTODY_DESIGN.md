@@ -81,7 +81,7 @@ at its word:
   the addition of an extension, and signs for no wallet contract that has one.
 - **A global contract by its code hash.** The account names its code by hash,
   so the installing transaction carries no code, and a keyless account stays
-  on that code for good. The OutLayer DAO (`dao.outlayer.near`) approves
+  on that code for good. The keystore DAO (`dao.outlayer.near`) approves
   builds by that hash, and the
   enclave reads the account's hash from the chain before every signature.
 
@@ -102,7 +102,7 @@ the API carries a ciphertext it cannot open. Ed25519 signatures are
 deterministic, so the same signature gives the same key again and the agent's
 key needs no backup. E follows from the owner's master. NEAR MPC
 issues the master secret behind it only to an enclave whose attested build the
-OutLayer DAO approved, through the DAO's contract. The two are the agent signer and the TEE
+keystore DAO approved, through the DAO's contract. The two are the agent signer and the TEE
 signer of every request.
 
 What each party can do alone:
@@ -149,8 +149,8 @@ it before the second signature exists:
 | Limits | per transaction and per period (hour, day and month), per token |
 | Addresses | an allowlist or a blocklist of receivers |
 | Approvals | M of N approvers sign the exact operation in their own wallets; an amount per period goes out without them, and a payment to an address off the allowlist can wait for them instead of being refused |
-| Lock | a change of the policy, and an exit, need the same approvers |
-| Freeze | one transaction from the owner straight to the contract stops new requests at once |
+| Lock | a change of the policy, lifting the owner's freeze and an exit need the same approvers; the account that stores the policy is not one of them |
+| Freeze | one transaction from the owner straight to the contract stops new requests at once; under a lock only the approvers' quorum lifts it |
 
 One policy covers the wallet contract and the working account together, with
 one set of limits, so the owner writes the rules once. An agent can ask for
@@ -166,7 +166,7 @@ worded.
 | The coordinator | no key and no move; the enclave verifies the agent's signature and reads the wallet contract itself |
 | The agent's machine | A. Every operation still passes the enclave's policy; the owner freezes the wallet |
 | A prompt injection into the agent | an operation request, which the enclave judges by the policy |
-| The owner's key, under a locked policy | on a wallet contract account with no access key, what the policy allows per period: a change of the policy, its unlock, lifting a freeze and an exit need the approvers' quorum. A wallet contract on the owner's own account is under that account's keys |
+| The owner's key, under a locked policy | on a wallet contract account with no access key, what the policy allows per period: a change of the policy, its unlock, lifting a freeze and an exit need the approvers' quorum. A thief can freeze again, which leaves the funds safe but stuck. A wallet contract on the owner's own account is under that account's keys. Without a lock the owner's key is the whole authority over the policy; the threat model, sections 2.7 and 2.8, compares the lock with a delay on the owner's actions |
 | NEAR MPC | E, through the master; not A, which comes from the owner's own signature. Nothing moves |
 
 On a wallet contract account with no access key (the `0s…` default and a
@@ -180,7 +180,7 @@ that derives keys included.
 The owner leaves alone, holding both keys of every wallet contract they own
 ([OWNER_EXIT.md](OWNER_EXIT.md)).
 
-The owner's master is escrowed in the OutLayer DAO's contract (`dao.outlayer.near`), sealed under a
+The owner's master is escrowed in the keystore DAO's contract (`dao.outlayer.near`), sealed under a
 key only NEAR MPC can produce for that owner. The contract builds the key's
 path from the account that calls it, so the exit belongs to the owner account
 by its name. The owner starts an exit, waits the window they chose, and claims

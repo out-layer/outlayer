@@ -12,9 +12,9 @@ at risk, and what the owner does about it. The design itself is in
 | The server is compromised from outside | a remote exploit of the API host | **none** | nothing |
 | The TEE is read at the hardware level (DRAM interposer) | physical access to a powered-off keystore server, its root | **none** | nothing |
 | NEAR MPC is compromised | 11 of the 16 mainnet nodes | **none** | nothing |
-| OutLayer's governance is used against its users | a quorum of the OutLayer DAO's members | **none** | leaves through the owner exit (24 to 48 hours) before a change of the DAO contract's code or of the approved builds takes effect (72 hours after its vote) |
+| OutLayer's governance is used against its users | a quorum of the keystore DAO's members | **none** | leaves through the owner exit (24 to 48 hours) before a change of the DAO contract's code or of the approved builds takes effect (72 hours after its vote) |
 | The agent's machine or model is compromised | the agent's host, or a prompt injection | **what the policy allows** without the owner | freezes; then sets up a new agent key and wallet contract, allows that account in the policy, unfreezes and moves the funds, or leaves through the exit; replaces the agent's API and payment keys |
-| The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | freezes the wallet in one transaction, which the stolen key cannot lift while the policy is locked (for a lock stored with the owner outside its approvers); then the approvers lift the freeze with a policy that pays only an account the thief does not hold, the lock staying, and the owner moves the funds there. A thief who keeps the key can freeze again and hold the wallet frozen: nothing leaves, and nothing moves until the key is replaced |
+| The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | freezes in one transaction; under a lock the stolen key cannot lift it. The approvers lift it with a policy that pays only an account the thief does not hold, and the lock stays. The thief can freeze again: the funds are safe but stuck until the key is the owner's alone |
 | A relayer, proxy or RPC on the path | a position on the network | **none** | nothing |
 
 **What the policy allows** is the owner's choice: the kinds of operation,
@@ -42,7 +42,7 @@ executes a move only with two signatures:
 * **E, the enclave's key.** Derived inside the OutLayer keystore enclave
   (Intel TDX) from the owner's master, at the moment of signing. NEAR MPC
   gives the master secret only to an enclave whose build and instance the
-  OutLayer DAO (`dao.outlayer.near`) approved.
+  keystore DAO (`dao.outlayer.near`) approved.
 
 For each operation the agent signs a request; the enclave reads the owner's
 policy and the wallet contract from the chain, checks the operation, builds
@@ -86,7 +86,7 @@ An attacker holds the API host: the coordinator, its database, its queue.
   The agent verifies that signature, reads on chain that it was made by a
   full-access key of its owner, derives A from it itself, and takes the
   account only when the chain shows it holds A and E. The page and the agent
-  take E only with a statement signed by a keystore key the OutLayer DAO
+  take E only with a statement signed by a keystore key the keystore DAO
   approved, checked on chain.
 * **Cost:** a remote exploit of an internet-facing service, the cheapest
   attack on any provider. That is why the funds do not depend on that server.
@@ -134,7 +134,7 @@ mainnet nodes (read from `v1.signer`, 2026-11-28).
 
 ### 2.5 OutLayer's governance is used against its users
 
-A build that leaks the master is approved through the OutLayer DAO.
+A build that leaks the master is approved through the keystore DAO.
 
 * **What it needs:** the keys of a quorum of the DAO's members; the DAO
   contract changes only by their vote.
@@ -171,10 +171,12 @@ Malware on the agent's host, a stolen key A, or a prompt injection.
   key: what the policy allows per period. A change of the policy, its unlock,
   lifting a freeze and the owner exit each need the approvers' quorum, and the
   owner is not one of the approvers: the keystore refuses a lock that names
-  the account storing it, so the owner's account has no vote. The keystore checks this when a lock is stored, so a lock already on
-  chain keeps the approvers it was stored with until its next write. The approvers and
-  the owner then move the funds out, and the owner replaces the key. A wallet
-  contract installed on the owner's own account is under that account's keys.
+  the account storing it (the policy's controller), so the owner's account has
+  no vote. The keystore checks this at every write, not on the lock already
+  stored: a lock already on chain keeps its approvers until its next write.
+  The approvers and the owner then move the funds out, and the owner replaces
+  the key. A wallet contract installed on the owner's own account is under
+  that account's keys.
 * **A freeze the stolen key cannot lift.** The owner freezes the wallet with
   one transaction from their account. While the policy is locked the contract
   does not lift that freeze for the owner's account: a policy write lifts it
@@ -211,7 +213,36 @@ Malware on the agent's host, a stolen key A, or a prompt injection.
 * The lock is the owner's choice; the approvers can be a Ledger, a second
   person or a DAO.
 
-### 2.8 The relayer or the network
+### 2.8 The owner's key is stolen: without a lock, with a lock, and what a delay would add
+
+* **Without a lock** the owner's key is the whole authority over the policy:
+  one transaction replaces it, and the new policy allows what the thief wants.
+  The lock is the owner's choice because it needs approvers who are not the
+  owner and cannot be undone without them: a policy locked under approvers who
+  are gone stays locked, and a freeze under it stays.
+* **With a lock** a change of the policy, its unlock, its delete, lifting the
+  owner's freeze and the owner exit need the approvers' quorum, and the
+  owner's account has no vote. The owner freezes in one transaction; the
+  stolen key gets what the policy allows until the freeze lands. Its limits
+  are those of section 2.7: the approvers must be keys the owner's key does
+  not reach, which nothing checks; the thief can freeze again, which leaves
+  the funds safe and stuck; a thief who removes the owner's keys first leaves
+  no brake; a wallet contract on the owner's own account is under that
+  account's keys.
+* **An owner alone** locks the policy under a second key of their own, kept
+  on another device: a Ledger, or a passkey on a phone. The stolen key then
+  changes nothing without that device, and nothing waits. The second key must
+  be one the first does not reach; nothing checks that.
+* **A delay on the owner's actions** (a timelock) turns "at once" into "after
+  N days unless cancelled" and needs no second key. It holds only while the
+  owner learns of the change over a channel the thief does not control and
+  answers within the delay; the key that cancels is the stolen one, so the
+  thief files again and cancels the owner's own changes, the replacement of
+  the key included; and every change the owner wants waits the same days. A
+  lock decides up front, with a key the thief lacks. The policy has no delay
+  rule: its answers to an operation are allow, deny and ask the approvers.
+
+### 2.9 The relayer or the network
 
 The signed request covers the chain, the wallet contract, the nonce, its
 creation time and the single promise with all its fields. A relayer, a proxy
@@ -257,7 +288,7 @@ wallet.
 Nothing in this model waits to be built:
 
 * **The OutLayer keystore** on OutLayer's own TDX servers, its builds and
-  instances approved by the OutLayer DAO, its master from NEAR MPC.
+  instances approved by the keystore DAO, its master from NEAR MPC.
 * **The DAO contract** `dao.outlayer.near`: approved builds, the master by
   MPC CKD, and the owner exit, live on mainnet.
 * **The policy engine**: limits, allowlists, M-of-N approvals, freeze and the

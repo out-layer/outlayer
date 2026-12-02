@@ -465,12 +465,12 @@ was made for M` — so a signature is good for exactly one write. `valid_until`
 most one day past the end of their approval) is checked the same way — `this policy
 signature expired at T` — so a signature is good for a while, not for ever.
 `locked` is the new policy's `approval.locked` as the keystore read it from
-the plaintext. All four, with `unfreeze`, come from the keystore's `sign-policy` answer and are
+the plaintext. These four (`version`, `locked`, `unfreeze`, `valid_until`) come from the keystore's `sign-policy` answer and are
 inside the signature. The contract keeps them beside the entry (`policy_meta`, absent =
 version 0, unlocked). That version record outlives the policy: a delete leaves it
 and moves the version on, as a freeze does, so a policy stored again under the key
-continues the versions and no signature made before the delete stores. It is charged with the first write and is not part of the
-refundable deposit. **While the stored policy is locked**, the keystore
+continues the versions and no signature made before the delete stores. The record is
+charged with the first write and is not part of the refundable deposit. **While the stored policy is locked**, the keystore
 signs the next write only with the policy's approvers' quorum, and the
 contract refuses `delete_wallet_policy` and `unfreeze_wallet`; `freeze_wallet`
 stays the controller's alone.
@@ -524,7 +524,8 @@ carries `refunded_to`.
 #### `freeze_wallet` / `unfreeze_wallet`
 
 Controller only, no wallet signature: the emergency stop for a compromised
-agent key. `freeze_wallet` moves the policy's version on by one, so a policy
+agent key. Both emit `WalletFrozenChanged { wallet_pubkey, owner, frozen }`.
+`freeze_wallet` moves the policy's version on by one, so a policy
 signature made before the freeze — one with `unfreeze` included — cannot be
 filed after it; a frozen wallet can be frozen again for
 that alone. A write that lifts the freeze (`unfreeze: true`) emits
@@ -535,7 +536,6 @@ freeze is lifted by a policy write the approvers' quorum signs with unfreeze`):
 a lock guards against the controller's own key, so the freeze is lifted by
 `store_wallet_policy` with `unfreeze: true`, which the keystore signs only with
 the approvers' quorum. Any other policy write keeps the freeze.
-Emit `WalletFrozenChanged { wallet_pubkey, owner, frozen }`.
 
 #### Views
 
