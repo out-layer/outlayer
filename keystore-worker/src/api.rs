@@ -5500,6 +5500,11 @@ pub(crate) async fn derive_wallet_ed25519_pubkey(
     Ok(format!("ed25519:{}", hex::encode(ed25519_vk.as_bytes())))
 }
 
+/// How many times the snapshot of an absent policy and its version is read
+/// before the request fails: a node that lacks the final block answers the
+/// pinned read with an error, and the next attempt lands on another.
+const POLICY_SNAPSHOT_ATTEMPTS: usize = 3;
+
 /// A policy's version and lock as the contract's `get_wallet_policy` shows them.
 /// Absent fields read as `{0, false}`: a policy from before versions. With no
 /// policy, the version is the deleted one's (`get_wallet_policy_version`).
@@ -5531,38 +5536,67 @@ async fn load_wallet_policy_for_update(
     let near_client = state.near_client.as_ref().ok_or_else(|| {
         ApiError::InternalError("NEAR client not configured".to_string())
     })?;
-    use near_primitives::types::{BlockId, BlockReference};
+    use near_primitives::types::{BlockId, BlockReference, Finality};
     let contract = near_client.contract_id();
     let args = serde_json::json!({ "wallet_pubkey": wallet_pubkey });
-    let read = near_client
-        .view_call_json_at(contract, "get_wallet_policy", args.clone(), BlockReference::latest())
-        .await
-        .map_err(|e| ApiError::InternalError(format!("Failed to fetch wallet policy: {}", e)))?;
-    if read.value.is_null() {
-        // No policy: the next one continues the versions of a deleted one,
-        // read at the same block so nothing stored in between goes unseen.
-        let version = near_client
+    // The policy is read at a FINAL block, and when there is none, the version a
+    // deleted one left is read at that same block: one snapshot. A read of the
+    // newest block can show a fork that is dropped later — an unlocked policy
+    // where the chain ends up holding a locked one of the same version — and
+    // two reads at different blocks can pair "no policy" from a node behind
+    // with a version from one ahead. Either would sign, without the approvers,
+    // a write the contract then accepts over a lock. A node that lacks the
+    // final block fails the pinned read, and the pair is read again.
+    let mut last = None;
+    let mut snapshot = None;
+    for _ in 0..POLICY_SNAPSHOT_ATTEMPTS {
+        let policy = match near_client
+            .view_call_json_at(contract, "get_wallet_policy", args.clone(), BlockReference::Finality(Finality::Final))
+            .await
+        {
+            Ok(read) => read,
+            Err(e) => {
+                last = Some(e);
+                continue;
+            }
+        };
+        if !policy.value.is_null() {
+            snapshot = Some((policy.value, None));
+            break;
+        }
+        match near_client
             .view_call_json_at(
                 contract,
                 "get_wallet_policy_version",
-                args,
-                BlockReference::BlockId(BlockId::Hash(read.block_hash)),
+                args.clone(),
+                BlockReference::BlockId(BlockId::Hash(policy.block_hash)),
             )
             .await
-            .map_err(|e| ApiError::InternalError(format!("Failed to fetch wallet policy version: {}", e)))?
-            .value
-            .as_u64()
-            .ok_or_else(|| {
-                ApiError::BadRequest(
-                    "this wallet's policy version could not be read from the chain, so nothing will \
-                     be signed. This is a schema mismatch between the contract and this build, not \
-                     a setting — it needs an operator, not a re-save"
-                        .to_string(),
-                )
-            })?;
+        {
+            Ok(version) => {
+                snapshot = Some((policy.value, Some(version.value)));
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let Some((view, version)) = snapshot else {
+        return Err(ApiError::InternalError(format!(
+            "Failed to read the wallet policy at a final block: {}",
+            last.map(|e| e.to_string()).unwrap_or_default()
+        )));
+    };
+    if let Some(version) = version {
+        let version = version.as_u64().ok_or_else(|| {
+            ApiError::BadRequest(
+                "this wallet's policy version could not be read from the chain, so nothing will \
+                 be signed. This is a schema mismatch between the contract and this build, not \
+                 a setting — it needs an operator, not a re-save"
+                    .to_string(),
+            )
+        })?;
         return Ok((None, PolicyMeta { version, ..PolicyMeta::default() }));
     }
-    let view = read.value;
 
     // Present but unreadable is a schema mismatch, not a value; absent is a
     // policy from before the field existed.

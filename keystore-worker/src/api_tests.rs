@@ -6825,6 +6825,10 @@ mod policy_lock_tests {
         resolve_to: Arc<Mutex<String>>,
         /// `get_wallet_policy_version`: the version of a deleted policy (0: none ever).
         deleted_version: Arc<Mutex<u64>>,
+        /// What `get_wallet_policy` answers at the final block, when it differs
+        /// from the newest one; and how many pinned version reads fail first.
+        final_view: Arc<Mutex<Option<String>>>,
+        version_read_failures: Arc<Mutex<u32>>,
     }
 
     /// A chain holding `current` for the wallet — `(policy, version, locked,
@@ -6851,11 +6855,15 @@ mod policy_lock_tests {
         let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let resolve_to: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let deleted_version: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+        let final_view: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let version_read_failures: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
         let (log, resolve, deleted) = (seen.clone(), resolve_to.clone(), deleted_version.clone());
+        let (at_final, failing) = (final_view.clone(), version_read_failures.clone());
         let app = axum::Router::new().route(
             "/",
             axum::routing::post(move |Json(body): Json<serde_json::Value>| {
                 let (view, log, resolve, deleted) = (view.clone(), log.clone(), resolve.clone(), deleted.clone());
+                let (at_final, failing) = (at_final.clone(), failing.clone());
                 async move {
                     let params = body["params"].clone();
                     log.lock().unwrap().push(params.clone());
@@ -6865,8 +6873,20 @@ mod policy_lock_tests {
                             "nonce": 1, "permission": "FullAccess", "block_height": 9, "block_hash": "11111111111111111111111111111111"}}));
                     }
                     let bytes = match params["method_name"].as_str().unwrap_or_default() {
+                        "get_wallet_policy" if params["finality"] == "final" && at_final.lock().unwrap().is_some() => {
+                            at_final.lock().unwrap().clone().unwrap()
+                        }
                         "get_wallet_policy" => view.unwrap_or_else(|| "null".to_string()),
-                        "get_wallet_policy_version" => deleted.lock().unwrap().to_string(),
+                        "get_wallet_policy_version" => {
+                            let mut left = failing.lock().unwrap();
+                            if *left > 0 {
+                                *left -= 1;
+                                return Json(json!({"jsonrpc": "2.0", "id": id, "error": {
+                                    "name": "HANDLER_ERROR", "cause": {"name": "UNKNOWN_BLOCK", "info": {}},
+                                    "code": -32000, "message": "Server error", "data": "block not found"}}));
+                            }
+                            deleted.lock().unwrap().to_string()
+                        }
                         "w_is_signature_allowed" => "true".to_string(),
                         "w_resolve_auth" => json!({"payload": resolve.lock().unwrap().clone()}).to_string(),
                         other => panic!("the chain was asked for {other}"),
@@ -6895,7 +6915,7 @@ mod policy_lock_tests {
             tee_allowed_key_types: shared_tee_helpers::AllowedKeyTypes { ed25519: true, ml_dsa_65: true },
         };
         let near_client = crate::near::NearClient::new(&url, "outlayer.test").unwrap();
-        (AppState::new(keystore, config, Some(near_client)), Chain { seen, resolve_to, deleted_version })
+        (AppState::new(keystore, config, Some(near_client)), Chain { seen, resolve_to, deleted_version, final_view, version_read_failures })
     }
 
     /// The new policy, encrypted under the wallet's policy seed as `encrypt-policy` does.
@@ -7009,21 +7029,63 @@ mod policy_lock_tests {
         assert_eq!(asked_for(&chain, "get_wallet_policy"), 1);
     }
 
-    /// A policy stored again after a delete continues its versions: the
-    /// version is read at the block the absent policy was read at.
+    /// A policy stored again after a delete continues its versions. The
+    /// version comes from one snapshot with the absence of the policy: read at
+    /// the final block the policy was read at, and read again when a node does
+    /// not know that block.
     #[tokio::test]
     async fn a_policy_stored_again_after_a_delete_continues_its_versions() {
         let (state, chain) = chain(None).await;
         *chain.deleted_version.lock().unwrap() = 4;
+        *chain.version_read_failures.lock().unwrap() = 1;
         let data = blob(&state, &new_open()).await;
         let resp = sign(&state, request(&data, None)).await.expect("nothing on chain: no lock");
         assert_signed_over(&resp, &data, 5, false);
         let seen = chain.seen.lock().unwrap();
-        let version_read = seen
+        let reads: Vec<(String, String)> = seen
             .iter()
-            .find(|p| p["method_name"] == "get_wallet_policy_version")
-            .expect("the deleted policy's version is read");
-        assert_eq!(version_read["block_id"], "11111111111111111111111111111111", "at the block of the policy read");
+            .filter(|p| p["request_type"] == "call_function")
+            .map(|p| {
+                let at = p["finality"].as_str().or(p["block_id"].as_str()).unwrap_or_default().to_string();
+                (p["method_name"].as_str().unwrap_or_default().to_string(), at)
+            })
+            .collect();
+        let block = "11111111111111111111111111111111";
+        let expected: Vec<(String, String)> = [
+            ("get_wallet_policy", "final"),
+            ("get_wallet_policy_version", block),
+            ("get_wallet_policy", "final"),
+            ("get_wallet_policy_version", block),
+        ]
+        .iter()
+        .map(|(m, at)| (m.to_string(), at.to_string()))
+        .collect();
+        assert_eq!(reads, expected, "the pair is read again after the failed pinned read");
+    }
+
+    /// The policy is the one a final block holds: a locked one there is judged
+    /// as locked, whatever the newest block shows, and nothing is signed
+    /// without its approvers' votes.
+    #[tokio::test]
+    async fn a_lock_the_newest_read_missed_is_not_signed_over() {
+        let (state, chain) = chain(None).await;
+        *chain.deleted_version.lock().unwrap() = 1;
+        let keystore = state.keystore.read().await;
+        let encrypted = keystore
+            .encrypt(None, &format!("wallet-policy:{WALLET_ID}"), current_locked().to_string().as_bytes())
+            .expect("encrypts");
+        drop(keystore);
+        *chain.final_view.lock().unwrap() = Some(
+            json!({
+                "owner": "owner.testnet", "frozen": false, "updated_at": 7,
+                "encrypted_data": base64::encode(encrypted), "version": 1, "locked": true,
+            })
+            .to_string(),
+        );
+        let data = blob(&state, &new_open()).await;
+        let err = sign(&state, request(&data, None)).await.expect_err("a locked policy at the final block");
+        assert!(matches!(&err, ApiError::Forbidden(m) if m.starts_with("policy is locked")), "{err:?}");
+        assert_eq!(asked_for(&chain, "get_wallet_policy_version"), 0, "the version of an absent policy is not asked");
     }
 
     #[tokio::test]
