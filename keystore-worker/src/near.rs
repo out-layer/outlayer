@@ -848,14 +848,16 @@ impl NearClient {
 
     /// Fetch the typed access-key list for an account.
     ///
-    /// Returns the full `AccessKeyInfoView` array — caller inspects
-    /// `permission` (FullAccess vs FunctionCall) and policy fields.
+    /// Returns the full `AccessKeyInfoView` array, as of the block `at`
+    /// names — caller inspects `permission` (FullAccess vs FunctionCall)
+    /// and policy fields.
     pub async fn view_access_key_list_typed(
         &self,
         account_id: &AccountId,
+        at: BlockReference,
     ) -> Result<Vec<near_primitives::views::AccessKeyInfoView>> {
         let query = methods::query::RpcQueryRequest {
-            block_reference: BlockReference::latest(),
+            block_reference: at,
             request: near_primitives::views::QueryRequest::ViewAccessKeyList {
                 account_id: account_id.clone(),
             },

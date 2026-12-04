@@ -1392,10 +1392,10 @@ pub(super) async fn admin_ban_vault_handler(
 /// `mark_vault_verified` on chain.
 ///
 /// Called by the public
-/// `outlayer.near/vault-checker` WASI agent after it has run the
-/// same 5 checks itself. The keystore-worker:
+/// `outlayer.near/vault-checker` WASI agent after it has run
+/// its own checks. The keystore-worker:
 ///
-/// 1. Re-runs all 5 checks via [`crate::vault_verifier::verify_vault_for_signing`]
+/// 1. Runs every check of [`crate::vault_verifier::verify_vault_for_signing`]
 ///    (defense in depth — independent code from the WASI agent).
 /// 2. If everything passes, submits `keystore_dao.mark_vault_verified(vault_id)`
 ///    using the worker's approved access key on the keystore-dao
@@ -1475,14 +1475,23 @@ pub(super) async fn sign_vault_verification_handler(
         }));
     }
 
-    // 1. Defense-in-depth re-verification of all 5 checks. If any
+    // 1. Defense-in-depth re-verification, held to the key this keystore
+    //    derives for the vault. If any check
     //    fails, classify caller-side vs worker-side and surface an
     //    appropriate status (see `map_verify_error`).
+    let expected_tee_key = {
+        let keystore = state.keystore.read().await;
+        crate::mpc_ckd::derive_vault_tee_keypair(&keystore, &vault_id)
+            .map_err(|e| ApiError::InternalError(format!("Layer-1 keypair derivation failed: {e}")))?
+            .0
+    };
     crate::vault_verifier::verify_vault_for_signing(
         near_client.as_ref(),
         &ctx.mpc_ckd_config.keystore_dao_id,
         &ctx.mpc_ckd_config.mpc_contract_id,
         &vault_id,
+        &expected_tee_key,
+        state.config.near_network == "mainnet",
     )
     .await
     .map_err(|e| {
@@ -1626,7 +1635,9 @@ pub(super) fn map_verify_error(
         | V::KeystoreDaoMismatch { .. }
         | V::MpcContractMismatch { .. }
         | V::VaultUnlocked
-        | V::VaultRecoveryInProgress => ApiError::BadRequest(msg),
+        | V::VaultRecoveryInProgress
+        | V::TeeKeyMismatch { .. }
+        | V::VaultStateOutOfBounds(_) => ApiError::BadRequest(msg),
         // AccountNotFound is ambiguous (vault doesn't exist OR rpc
         // flake) — bias toward "caller pointed at something invalid"
         // because that's the dominant case; the error message still
