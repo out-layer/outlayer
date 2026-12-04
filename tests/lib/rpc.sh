@@ -36,11 +36,16 @@ fi
 # `rpc_url_public` prints the scheme and host and whether a key is on it, which
 # is what a reader of a log needs and all they may have. A key can sit in the
 # query, in the path or before an `@`, so anything beyond the bare host counts
-# as one and none of it is printed.
+# as one and none of it is printed; a URL that is not `scheme://host[:port]`
+# followed by a path, a query or nothing is not printed at all.
 rpc_url_public() {
-  local host="${RPC_URL#*://}"; host="${host%%[/?#]*}"; host="${host##*@}"
-  local bare="${RPC_URL%%://*}://$host"
-  printf '%s %s\n' "$bare" "$([[ "$RPC_URL" == "$bare" || "$RPC_URL" == "$bare/" ]] && echo '(UNKEYED)' || echo '(keyed)')"
+  local url_re='^([A-Za-z][A-Za-z0-9+.-]*://)([^/?#@]*@)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]+)?([/?#].*)?$'
+  if [[ "${RPC_URL:-}" =~ $url_re ]]; then
+    local bare="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+    printf '%s %s\n' "$bare" "$([[ "$RPC_URL" == "$bare" || "$RPC_URL" == "$bare/" ]] && echo '(UNKEYED)' || echo '(keyed)')"
+  else
+    echo '(an endpoint this cannot read as scheme://host: withheld)'
+  fi
 }
 
 # Signing that survives an account with many access keys (see the file).

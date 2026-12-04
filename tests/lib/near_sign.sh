@@ -41,7 +41,9 @@ curl() {
     if [[ -n "${RPC_URL:-}" && "$a" == "$RPC_URL" ]]; then url=$a; else args+=("$a"); fi
   done
   if [[ -n "$url" ]]; then
-    command curl -K <(printf 'url = "%s"\n' "$url") "${args[@]}"
+    # in a quoted config value a backslash and a double quote are escaped
+    url=${url//\\/\\\\}; url=${url//\"/\\\"}
+    command curl -K <(printf 'url = "%s"\n' "$url") ${args[@]+"${args[@]}"}
   else
     command curl "$@"
   fi
