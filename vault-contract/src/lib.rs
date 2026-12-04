@@ -6,7 +6,7 @@
 //! `AddKey` action that installs the OutLayer TEE keystore worker's
 //! function-call key. After that atomic transaction the customer holds NO
 //! keys on the vault — the only access key is the TEE function-call key,
-//! restricted to calling `request_app_private_key` on the MPC contract.
+//! restricted to calling `request_master` on this contract.
 //!
 //! This contract enforces two recovery paths back to parent control:
 //!
@@ -26,11 +26,12 @@
 //! * `new()` does NOT add or manipulate keys.
 //! * No method calls `Promise::new(current).deploy_contract(...)` — vault
 //!   cannot self-upgrade.
-//! * The TEE function-call access key is bound to `mpc_contract` and
-//!   `request_app_private_key` only — it cannot trigger any vault method.
-//! * The only Promise actions that add access keys to the vault are
-//!   emitted from `callback_add_tee_key` (DAO-gated, function-call only)
-//!   and `unlocked_add_key` (parent-gated, only after a successful
+//! * The vault has one TEE key, the function-call key the deploy installs,
+//!   bound to this account and `request_master` only. No method adds
+//!   another while the vault is locked.
+//! * The only Promise actions that add access keys to the vault are the
+//!   recovery swap (the parent's key, in `finalize_recovery`) and
+//!   `unlocked_add_key` (parent-gated, only after a successful
 //!   `finalize_recovery`).
 //! * `finalize_recovery` re-checks `is_ceased()` only when
 //!   `trigger == Cessation`. If the DAO revoked cessation in the 7-day
@@ -43,18 +44,6 @@
 //! * Raising the exit window applies at once; lowering it applies only after
 //!   the window in force has elapsed. A stolen parent key therefore waits out
 //!   the window the customer chose, not the minimum.
-//! * `registered_tee_keys` is capped at [`MAX_REGISTERED_TEE_KEYS`] (32)
-//!   to bound state size against the permissionless `propose_tee_key`.
-//!
-//! ## Out of scope for v1
-//! * **TEE key revocation.** There is no `revoke_tee_key` method. When a
-//!   keystore-worker version is rotated the previous TEE key remains an
-//!   active access key on the vault account. Mitigation: deploy a new
-//!   vault-contract version (DAO-approved code hash) for any rotation
-//!   that needs to retire the old key. Operationally the old key can
-//!   only call `request_app_private_key` on the MPC contract, which is
-//!   itself DAO-gated, so a stale key on a vault is bounded in blast
-//!   radius.
 
 use near_sdk::borsh::{BorshDeserialize, BorshSerialize};
 use near_sdk::serde::{Deserialize, Serialize};
@@ -132,22 +121,13 @@ pub const MAX_UNILATERAL_EXIT_WINDOW_SECS: u64 = 30 * DAY_SECS;
 #[cfg(feature = "test-timing")]
 pub const MAX_UNILATERAL_EXIT_WINDOW_SECS: u64 = 7 * DAY_SECS;
 
-/// Hard cap on `registered_tee_keys` length. Prevents anyone from blowing
-/// up vault state size with repeated `propose_tee_key` calls (each call
-/// pays its own gas, but the on-chain access-key list and the borsh-
-/// serialised vault state are unbounded without a cap). 32 leaves room
-/// for many legitimate keystore-worker rotations across a vault's
-/// lifetime.
-pub const MAX_REGISTERED_TEE_KEYS: usize = 32;
-
 /// Default per-key allowance for the parent's post-recovery function-call
 /// keys when [`Vault::unlocked_add_key`] is called with `allowance: None`.
 /// 1 NEAR is enough for ~30000 routine vault calls; the parent can pass
 /// `Some(_)` for tighter or looser caps.
 pub const DEFAULT_PARENT_FCAK_ALLOWANCE_NEAR: u128 = 1;
 
-/// Gas reserved for view-style cross-contract calls (`is_ceased`,
-/// `is_keystore_approved`).
+/// Gas reserved for the view-style cross-contract call (`is_ceased`).
 const GAS_DAO_VIEW: Gas = Gas::from_tgas(10);
 
 /// Gas reserved for our own callbacks.
@@ -155,16 +135,6 @@ const GAS_CALLBACK: Gas = Gas::from_tgas(20);
 
 #[ext_contract(ext_keystore_dao)]
 pub trait ExtKeystoreDao {
-    /// Pinned to `String` to match keystore-dao's signature exactly
-    /// (`keystore-dao-contract/src/lib.rs::is_keystore_approved`). An
-    /// earlier version used `PublicKey` because near-sdk serialises
-    /// it to the same `"ed25519:base58…"` JSON shape that `String`
-    /// produces, so the wire bytes are identical. We pin to `String`
-    /// here to remove the implicit dependency on near-sdk's
-    /// `serde::Serialize for PublicKey` impl — the contract is
-    /// already deployed as immutable WASM, but new vault builds
-    /// should declare exactly what they put on the wire.
-    fn is_keystore_approved(&self, public_key: String) -> bool;
     fn is_ceased(&self) -> bool;
 }
 
@@ -238,11 +208,11 @@ pub struct VaultState {
     /// Initial TEE function-call public key — the one the customer
     /// installed via `AddKey` in the atomic deploy. The contract
     /// stashes this so it can `Promise::delete_key` it on a
-    /// successful `finalize_recovery` (along with any
-    /// `registered_tee_keys` added later via `propose_tee_key`).
-    /// `None` for legacy vaults deployed before the key-swap upgrade.
+    /// successful `finalize_recovery`. `None` once the vault is unlocked.
     #[schemars(with = "Option<String>")]
     pub initial_tee_key: Option<PublicKey>,
+    /// Always empty: a vault has no TEE key but `initial_tee_key`. The field
+    /// stays because clients of every vault version read it.
     #[schemars(with = "Vec<String>")]
     pub registered_tee_keys: Vec<PublicKey>,
     pub recovery: Option<RecoveryState>,
@@ -255,16 +225,8 @@ pub struct VaultState {
 
 /// On-chain vault state.
 ///
-/// **No migration path from the pre-key-swap WASM hash.** This
-/// struct gained `initial_tee_key: Option<PublicKey>` at position 4;
-/// borsh is positional, so the old layout (7 fields) deserialises
-/// into the new layout (8 fields) as garbage. Pre-launch decision:
-/// rather than maintain a `migrate()` function for a handful of
-/// throwaway testnet vaults, the operator deletes them and customers
-/// redeploy under the new hash. CLI/dashboard always deploy against
-/// `keystore-dao.list_approved_vault_versions()`'s newest entry, so
-/// once the new hash is whitelisted there's no path back to the
-/// stale layout.
+/// The layout belongs to this code hash alone: the contract has no deploy
+/// or `migrate()` method, so it never reads state another version wrote.
 #[near_bindgen]
 #[derive(BorshSerialize, BorshDeserialize, PanicOnDefault)]
 #[borsh(crate = "near_sdk::borsh")]
@@ -274,10 +236,10 @@ pub struct Vault {
     /// account that can call unilateral-recovery / `set_exit_window`.
     pub parent: AccountId,
     /// Account that runs the keystore-dao governance contract
-    /// (e.g. `keystore-dao.outlayer.near`). Used as the receiver of
-    /// `is_keystore_approved` and `is_ceased` cross-contract calls.
+    /// (e.g. `keystore-dao.outlayer.near`). Used as the receiver of the
+    /// `is_ceased` cross-contract call.
     pub keystore_dao: AccountId,
-    /// MPC contract that the TEE function-call keys are allowed to call
+    /// MPC contract `request_master` calls
     /// (e.g. `v1.signer-prod.testnet` on testnet, `v1.signer` on mainnet).
     /// Set at deploy time, immutable afterwards.
     pub mpc_contract: AccountId,
@@ -287,18 +249,11 @@ pub struct Vault {
     /// action in the same atomic-deploy tx as `new()`, and the
     /// pubkey passed here MUST match that AddKey's pubkey or the
     /// final delete-on-recovery would target a key the account
-    /// doesn't have. `None` is left as an escape hatch but is
-    /// effectively unreachable now: every code path that constructs
-    /// a vault (CLI `outlayer vault init`, dashboard's atomic-deploy
-    /// action builder) passes `Some(...)`, and there is no in-place
-    /// upgrade path from the pre-key-swap hash (see struct-level
-    /// comment).
+    /// doesn't have. The keystore verifies a vault only when this
+    /// field and the access key on the account are both the key it
+    /// derives for the vault, so a vault built with `None` or with
+    /// another key is never served.
     pub initial_tee_key: Option<PublicKey>,
-    /// TEE keystore-worker public keys that have been registered via
-    /// `propose_tee_key` after deploy. Authoritative — paired with
-    /// `initial_tee_key` they cover the full set of OutLayer-side
-    /// keys the contract knows how to remove on `finalize_recovery`.
-    pub registered_tee_keys: Vec<PublicKey>,
     /// Recovery timer state, if a recovery is currently in progress.
     pub recovery: Option<RecoveryState>,
     /// Set to true after a successful `finalize_recovery`. Until this is
@@ -326,10 +281,9 @@ impl Vault {
     /// function-call key scoped to `vault.request_master`. The
     /// contract stashes it so a future `finalize_recovery` can
     /// atomically `Promise::delete_key(initial_tee_pubkey)` as part
-    /// of the sovereignty handover. Pass `None` only for legacy
-    /// deploys reproduced from old WASM hashes — at runtime the
-    /// recovery path will then have nothing to delete and the
-    /// parent must clean up TEE keys manually after unlock.
+    /// of the sovereignty handover. With `None` the recovery path
+    /// has nothing to delete, and the keystore does not verify the
+    /// vault.
     ///
     /// `initial_exit_window` is the unilateral-recovery delay in
     /// seconds. `None` selects [`DEFAULT_UNILATERAL_EXIT_WINDOW_SECS`]
@@ -362,128 +316,11 @@ impl Vault {
             keystore_dao,
             mpc_contract,
             initial_tee_key: initial_tee_pubkey,
-            registered_tee_keys: Vec::new(),
             recovery: None,
             unlocked: false,
             unilateral_exit_window_secs: window,
             pending_exit_window: None,
         }
-    }
-
-    // ===== TEE key registration (used for keystore-worker upgrades) =====
-
-    /// Add a new TEE keystore-worker public key as a function-call access
-    /// key on this vault. Permissionless to call — the safety gate is the
-    /// cross-contract `is_keystore_approved` check inside
-    /// [`Vault::callback_add_tee_key`]. While the vault is unlocked the
-    /// parent should use `unlocked_add_key` instead.
-    ///
-    /// The vault enforces a hard cap of [`MAX_REGISTERED_TEE_KEYS`] to
-    /// prevent unbounded state growth from repeated calls.
-    ///
-    /// ## DoS surface
-    /// This method is permissionless, so a hostile actor can race
-    /// calls (each with a distinct already-DAO-approved keystore
-    /// pubkey) up to the cap. Mitigations: (a) attacker pays gas for
-    /// every call, (b) every accepted key is itself a DAO-approved
-    /// keystore worker with the same MPC scope — funds cannot be
-    /// exfiltrated, only future rotations blocked, and (c) the
-    /// parent can call [`Vault::clear_unused_tee_keys`] to free
-    /// slots and reject the spam.
-    pub fn propose_tee_key(&mut self, public_key: PublicKey) -> Promise {
-        require!(
-            !self.unlocked,
-            "vault is unlocked — use unlocked_add_key instead"
-        );
-        require!(
-            self.initial_tee_key.as_ref() != Some(&public_key),
-            "public key is already the initial TEE key — cannot re-register"
-        );
-        require!(
-            !self.registered_tee_keys.contains(&public_key),
-            "public key already registered"
-        );
-        require!(
-            self.registered_tee_keys.len() < MAX_REGISTERED_TEE_KEYS,
-            "TEE key limit reached (max 32) — deploy a fresh vault for further rotations"
-        );
-
-        ext_keystore_dao::ext(self.keystore_dao.clone())
-            .with_static_gas(GAS_DAO_VIEW)
-            .is_keystore_approved(String::from(&public_key))
-            .then(
-                Self::ext(env::current_account_id())
-                    .with_static_gas(GAS_CALLBACK)
-                    .callback_add_tee_key(public_key),
-            )
-    }
-
-    #[private]
-    pub fn callback_add_tee_key(
-        &mut self,
-        public_key: PublicKey,
-        #[callback_result] result: Result<bool, PromiseError>,
-    ) -> Promise {
-        let approved = match result {
-            Ok(v) => v,
-            Err(_) => env::panic_str(
-                "keystore-dao cross-contract call failed — verify keystore_dao address \
-                 and that the contract exposes is_keystore_approved(public_key: String)",
-            ),
-        };
-        require!(approved, "public key is not approved by the keystore DAO");
-        require!(
-            self.initial_tee_key.as_ref() != Some(&public_key),
-            "public key is already the initial TEE key (race)"
-        );
-        require!(
-            !self.registered_tee_keys.contains(&public_key),
-            "public key already registered (race)"
-        );
-        require!(
-            self.registered_tee_keys.len() < MAX_REGISTERED_TEE_KEYS,
-            "TEE key limit reached (max 32)"
-        );
-
-        self.registered_tee_keys.push(public_key.clone());
-        // The off-chain monitor (`outlayer-monitor::source::parse_vault_log`)
-        // parses this event and forwards it as a `vault_tee_key_added`
-        // webhook to the customer. We emit just the bare event name —
-        // the customer queries `vault.get_registered_keys()` after the
-        // webhook to read the new key. Including the pubkey directly
-        // would require borrowing `PublicKey`'s string form (no
-        // Display impl in near-sdk 5.9), and the log shape is an
-        // off-chain consumer contract — keep it simple.
-        env::log_str("vault_tee_key_added");
-
-        // The TEE function-call key is scoped to ONE method on THIS
-        // vault contract: `request_master`, which proxies the MPC CKD
-        // call. Direct calls to MPC's `request_app_private_key` would
-        // be impossible because that method `assert_one_yocto`s and
-        // function-call access keys cannot attach any deposit. The
-        // proxy adds the 1 yocto from the vault's own balance via a
-        // cross-contract call.
-        //
-        // CKD (Conditional Key Derivation) protocol the proxy invokes:
-        //   * Args:    `{ derivation_path, app_public_key, domain_id }`
-        //              — `app_public_key` is the CALLER's ephemeral
-        //              public key. No private key is ever passed.
-        //   * MPC nodes hold threshold shares of the master and never
-        //     see the derived private key in cleartext. They produce an
-        //     encrypted CKD payload (big_y, big_c) targeted at
-        //     `app_public_key`.
-        //   * The keystore-worker decrypts the payload locally inside
-        //     the TEE using its ephemeral app-private key, materialising
-        //     the per-vault master only inside the enclave.
-        // Granting the TEE key access to ONLY `request_master` bounds
-        // the blast radius of a TEE compromise — the key cannot transfer
-        // funds, deploy contracts, or call any other vault method.
-        Promise::new(env::current_account_id()).add_access_key_allowance(
-            public_key,
-            Allowance::Unlimited,
-            env::current_account_id(),
-            "request_master".to_string(),
-        )
     }
 
     /// MPC-CKD proxy for the per-vault master derivation. The TEE
@@ -527,86 +364,6 @@ impl Vault {
             NearToken::from_yoctonear(1),
             Gas::from_tgas(150),
         )
-    }
-
-    /// Parent-only cleanup of accepted TEE function-call access keys
-    /// that the vault no longer wants. Removes the entries from
-    /// `registered_tee_keys` AND drops the underlying access keys
-    /// from the account, freeing slots in the
-    /// [`MAX_REGISTERED_TEE_KEYS`] cap.
-    ///
-    /// The cap exists to bound state growth. Because
-    /// `propose_tee_key` is permissionless (gated only by DAO
-    /// approval of the proposed pubkey), a hostile actor can race
-    /// 32 calls with distinct DAO-approved keystore pubkeys and
-    /// brick all future legitimate keystore rotations. This method
-    /// is the parent-controlled escape hatch — without it, the
-    /// only recovery is "redeploy the vault on a fresh sub-account".
-    ///
-    /// **Parent-only** because a permissionless cleanup would
-    /// defeat the cap entirely (an attacker could just clear the
-    /// current legitimate worker's key and re-fill the cap).
-    ///
-    /// Works regardless of `unlocked` state: while locked it's the
-    /// DoS escape; while unlocked the parent already has FullAccess
-    /// and can drop keys directly, but this method continues to
-    /// work for convenience.
-    ///
-    /// Panics if any pubkey in `public_keys` is not currently in
-    /// `registered_tee_keys` — this is a typo guard, callers should
-    /// read `get_registered_keys()` first.
-    pub fn clear_unused_tee_keys(&mut self, public_keys: Vec<PublicKey>) -> Promise {
-        require!(
-            env::predecessor_account_id() == self.parent,
-            "only the parent account can clear TEE keys"
-        );
-        require!(!public_keys.is_empty(), "no keys to remove");
-
-        // Reject duplicates — a list with the same pubkey twice would
-        // succeed on the first iteration's swap_remove, then panic
-        // with a misleading "key not in registered_tee_keys" on the
-        // second. Deduping upfront gives a clear error.
-        for (i, pk) in public_keys.iter().enumerate() {
-            require!(
-                !public_keys[i + 1..].contains(pk),
-                "duplicate key in input — each pubkey must appear at most once"
-            );
-        }
-
-        // While locked, leaving the vault with zero TEE keys bricks
-        // it: no future request_master can be signed, AND parent
-        // can't add keys directly (`unlocked_add_key` requires
-        // `unlocked == true`). Force the parent to either keep at
-        // least one TEE key or finalize_recovery first.
-        if !self.unlocked {
-            require!(
-                public_keys.len() < self.registered_tee_keys.len(),
-                "refusing to remove ALL TEE keys while vault is locked — \
-                 would leave vault inoperable. Either keep one or \
-                 unlock first via recovery."
-            );
-        }
-
-        for pk in &public_keys {
-            let pos = self.registered_tee_keys.iter().position(|k| k == pk);
-            let Some(idx) = pos else {
-                env::panic_str(
-                    "key not in registered_tee_keys — read get_registered_keys() first",
-                );
-            };
-            self.registered_tee_keys.swap_remove(idx);
-        }
-
-        let mut promise = Promise::new(env::current_account_id());
-        for pk in &public_keys {
-            promise = promise.delete_key(pk.clone());
-        }
-
-        env::log_str(&format!(
-            "vault_tee_keys_cleared count={}",
-            public_keys.len()
-        ));
-        promise
     }
 
     // ===== Cessation-triggered recovery (DAO cessation escape hatch) =====
@@ -741,11 +498,10 @@ impl Vault {
     ///
     /// On the success path (after the post-swap callback resolves):
     ///   1. `self.unlocked = true` and `self.recovery = None`.
-    ///   2. `Promise::delete_key` for `initial_tee_key` and every entry
-    ///      in `registered_tee_keys` — physically removes the
-    ///      OutLayer-side TEE function-call keys so keystore-worker
-    ///      can no longer sign `vault.request_master`, ending the
-    ///      MPC-CKD re-derivation path.
+    ///   2. `Promise::delete_key` for `initial_tee_key` — physically
+    ///      removes the OutLayer-side TEE function-call key so
+    ///      keystore-worker can no longer sign `vault.request_master`,
+    ///      ending the MPC-CKD re-derivation path.
     ///   3. `Promise::add_full_access_key(new_parent_pubkey)` — the
     ///      customer's locally generated key now owns the vault and
     ///      can call `vault.request_master` themselves (or any other
@@ -865,6 +621,12 @@ impl Vault {
         };
         let now = env::block_timestamp();
 
+        // The callback holds the conditions of its entry point: a
+        // cessation recovery whose delay has elapsed.
+        if recovery.trigger != RecoveryTrigger::Cessation || now < recovery.finalize_after {
+            return PromiseOrValue::Value(false);
+        }
+
         // Window-expired check is done inside the callback so that the
         // state can be cleared (a panicking branch would roll back the
         // clearing). Customer is expected to read logs to learn what
@@ -906,18 +668,18 @@ impl Vault {
     ///
     /// Returning a Promise from `finalize_recovery` commits the
     /// parent receipt's state BEFORE the Promise's child receipt
-    /// runs — so if we mutated `unlocked`/`recovery`/the TEE vecs
+    /// runs — so if we mutated `unlocked`/`recovery`/`initial_tee_key`
     /// in the parent receipt and the swap's
     /// `delete_key`/`add_full_access_key` receipt then panicked
     /// (duplicate key, malformed pubkey, `AccessKeyAlreadyExists`,
     /// …), the parent's state mutation would persist while the
-    /// keys did not. Result: vault flagged unlocked + empty TEE
-    /// vecs, but on-chain access-key list still shows the TEE keys
+    /// keys did not. Result: vault flagged unlocked with no TEE
+    /// key recorded, but on-chain access-key list still shows the TEE key
     /// and not the customer's — a permanently bricked vault under
     /// TEE custody.
     ///
     /// To make the whole flow effectively atomic, all state mutation
-    /// (`unlocked = true`, clearing `recovery`, draining the TEE vecs)
+    /// (`unlocked = true`, clearing `recovery` and `initial_tee_key`)
     /// happens in [`Self::callback_after_swap`] AFTER the
     /// `delete_key`/`add_full_access_key` batch succeeds. If the swap
     /// batch fails the contract state is untouched and the customer
@@ -925,27 +687,9 @@ impl Vault {
     /// `finalize_after..=finalize_before` window) with a corrected
     /// pubkey.
     fn dispatch_swap(&self, new_parent_pubkey: PublicKey, cessation: bool) -> Promise {
-        // Dedupe TEE keys: `initial_tee_key` is tracked separately
-        // from `registered_tee_keys` but operators COULD (in
-        // principle) propose the initial pubkey via DAO rotation,
-        // ending up with the same key in both. A second `delete_key`
-        // on a key the first action just removed would panic the
-        // whole receipt with `AccessKeyNotFound`. Also dedupe inside
-        // `registered_tee_keys` itself for the same reason — the
-        // contract's own `propose_tee_key` rejects duplicates today
-        // but `dispatch_swap` should be self-contained.
-        let mut seen: std::collections::BTreeSet<PublicKey> =
-            std::collections::BTreeSet::new();
         let mut promise = Promise::new(env::current_account_id());
         if let Some(ref initial) = self.initial_tee_key {
-            if seen.insert(initial.clone()) {
-                promise = promise.delete_key(initial.clone());
-            }
-        }
-        for k in &self.registered_tee_keys {
-            if seen.insert(k.clone()) {
-                promise = promise.delete_key(k.clone());
-            }
+            promise = promise.delete_key(initial.clone());
         }
         promise = promise.add_full_access_key(new_parent_pubkey);
         promise.then(
@@ -976,7 +720,6 @@ impl Vault {
                 self.unlocked = true;
                 self.recovery = None;
                 self.initial_tee_key = None;
-                self.registered_tee_keys.clear();
                 env::log_str(if cessation {
                     "recovery_finalized_cessation"
                 } else {
@@ -1052,16 +795,12 @@ impl Vault {
             keystore_dao: self.keystore_dao.clone(),
             mpc_contract: self.mpc_contract.clone(),
             initial_tee_key: self.initial_tee_key.clone(),
-            registered_tee_keys: self.registered_tee_keys.clone(),
+            registered_tee_keys: Vec::new(),
             recovery: self.recovery.clone(),
             unlocked: self.unlocked,
             unilateral_exit_window_secs: self.exit_window_at(now),
             pending_exit_window: self.pending_exit_window.filter(|p| now < p.effective_at),
         }
-    }
-
-    pub fn get_registered_keys(&self) -> Vec<PublicKey> {
-        self.registered_tee_keys.clone()
     }
 
     /// Returns the in-flight recovery state, if any. **Note:** stale
@@ -1172,7 +911,6 @@ mod tests {
         assert_eq!(v.parent, alice());
         assert_eq!(v.keystore_dao, dao());
         assert_eq!(v.mpc_contract, mpc());
-        assert!(v.registered_tee_keys.is_empty());
         assert!(v.recovery.is_none());
         assert!(!v.unlocked);
     }
@@ -1215,101 +953,6 @@ mod tests {
             false,
             Some(near_sdk::NearToken::from_yoctonear(0)),
         );
-    }
-
-    // ===== clear_unused_tee_keys (DoS escape hatch) =====
-
-    #[test]
-    fn clear_unused_tee_keys_removes_entry() {
-        let mut v = fresh_vault();
-        v.registered_tee_keys.push(ed25519_key());
-        v.registered_tee_keys.push(ed25519_key_2());
-        testing_env!(ctx_for(alice()).build());
-        let _ = v.clear_unused_tee_keys(vec![ed25519_key()]);
-        assert_eq!(v.registered_tee_keys.len(), 1);
-        assert!(!v.registered_tee_keys.contains(&ed25519_key()));
-        assert!(v.registered_tee_keys.contains(&ed25519_key_2()));
-    }
-
-    #[test]
-    #[should_panic(expected = "only the parent account can clear TEE keys")]
-    fn clear_unused_tee_keys_rejects_non_parent() {
-        let mut v = fresh_vault();
-        v.registered_tee_keys.push(ed25519_key());
-        testing_env!(ctx_for("eve.near".parse().unwrap()).build());
-        let _ = v.clear_unused_tee_keys(vec![ed25519_key()]);
-    }
-
-    #[test]
-    #[should_panic(expected = "no keys to remove")]
-    fn clear_unused_tee_keys_rejects_empty_list() {
-        let mut v = fresh_vault();
-        testing_env!(ctx_for(alice()).build());
-        let _ = v.clear_unused_tee_keys(vec![]);
-    }
-
-    #[test]
-    #[should_panic(expected = "key not in registered_tee_keys")]
-    fn clear_unused_tee_keys_rejects_unknown_key() {
-        // Extra registered key so the "all-keys removed while locked"
-        // guard doesn't fire first — this test only cares about the
-        // typo branch.
-        let mut v = fresh_vault();
-        v.registered_tee_keys.push(ed25519_key());
-        v.registered_tee_keys.push(ed25519_key_2());
-        // Use a third pubkey not registered anywhere — should hit
-        // the "key not in registered_tee_keys" panic.
-        let unknown: PublicKey = "ed25519:11111111111111111111111111111111".parse().unwrap();
-        testing_env!(ctx_for(alice()).build());
-        let _ = v.clear_unused_tee_keys(vec![unknown]);
-    }
-
-    #[test]
-    fn clear_unused_tee_keys_works_when_unlocked() {
-        // Method works regardless of unlocked state — once unlocked
-        // the parent has FullAccess and could drop keys directly,
-        // but this method continues to function for convenience.
-        let mut v = fresh_vault();
-        v.unlocked = true;
-        v.registered_tee_keys.push(ed25519_key());
-        testing_env!(ctx_for(alice()).build());
-        let _ = v.clear_unused_tee_keys(vec![ed25519_key()]);
-        assert!(v.registered_tee_keys.is_empty());
-    }
-
-    #[test]
-    fn clear_unused_tee_keys_frees_cap_slot() {
-        // Fill near cap, clear one, verify a propose-style push fits.
-        let mut v = fresh_vault();
-        v.registered_tee_keys.push(ed25519_key());
-        v.registered_tee_keys.push(ed25519_key_2());
-        let initial_len = v.registered_tee_keys.len();
-        testing_env!(ctx_for(alice()).build());
-        let _ = v.clear_unused_tee_keys(vec![ed25519_key()]);
-        assert_eq!(v.registered_tee_keys.len(), initial_len - 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate key in input")]
-    fn clear_unused_tee_keys_rejects_duplicates() {
-        let mut v = fresh_vault();
-        v.registered_tee_keys.push(ed25519_key());
-        testing_env!(ctx_for(alice()).build());
-        let _ = v.clear_unused_tee_keys(vec![ed25519_key(), ed25519_key()]);
-    }
-
-    #[test]
-    #[should_panic(expected = "would leave vault inoperable")]
-    fn clear_unused_tee_keys_rejects_emptying_locked_vault() {
-        // While locked, removing the last TEE key would brick the
-        // vault — no further request_master can be signed and parent
-        // cannot use unlocked_add_key. Operator must keep at least
-        // one or recover first.
-        let mut v = fresh_vault();
-        v.registered_tee_keys.push(ed25519_key());
-        v.registered_tee_keys.push(ed25519_key_2());
-        testing_env!(ctx_for(alice()).build());
-        let _ = v.clear_unused_tee_keys(vec![ed25519_key(), ed25519_key_2()]);
     }
 
     // ===== request_master proxy security =====
@@ -1355,20 +998,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_unused_tee_keys_can_empty_when_unlocked() {
-        // Once unlocked, parent has FullAccess and can add keys
-        // directly via unlocked_add_key — clearing all TEE keys is
-        // safe in that state.
-        let mut v = fresh_vault();
-        v.unlocked = true;
-        v.registered_tee_keys.push(ed25519_key());
-        v.registered_tee_keys.push(ed25519_key_2());
-        testing_env!(ctx_for(alice()).build());
-        let _ = v.clear_unused_tee_keys(vec![ed25519_key(), ed25519_key_2()]);
-        assert!(v.registered_tee_keys.is_empty());
-    }
-
-    #[test]
     #[should_panic(expected = "no recovery in progress")]
     fn finalize_without_initiate_panics() {
         let mut v = fresh_vault();
@@ -1409,38 +1038,37 @@ mod tests {
         v.initiate_recovery();
     }
 
-    #[test]
-    #[should_panic(expected = "vault is unlocked")]
-    fn propose_tee_key_rejected_after_unlock() {
+    fn vault_in_recovery(trigger: RecoveryTrigger, finalize_after: u64) -> Vault {
         let mut v = fresh_vault();
-        v.unlocked = true;
-        testing_env!(ctx_for(alice()).build());
-        v.propose_tee_key(ed25519_key());
+        v.recovery = Some(RecoveryState {
+            initiated_at: 0,
+            finalize_after,
+            finalize_before: finalize_after + FINALIZE_WINDOW_NS,
+            trigger,
+        });
+        v
     }
 
-    #[test]
-    #[should_panic(expected = "public key already registered")]
-    fn propose_tee_key_rejects_duplicate() {
-        let mut v = fresh_vault();
-        v.registered_tee_keys.push(ed25519_key());
-        testing_env!(ctx_for(alice()).build());
-        v.propose_tee_key(ed25519_key());
-    }
-
-    #[test]
-    #[should_panic(expected = "public key is not approved by the keystore DAO")]
-    fn callback_add_tee_key_panics_when_dao_returns_false() {
-        // Drives the callback's `require!(approved, ...)` branch
-        // directly. Cannot be triggered through near-workspaces because
-        // there's no way to deterministically schedule the DAO state to
-        // flip *between* the cross-contract dispatch and the callback's
-        // resumption — only an in-process unit test can reach this line.
-        let mut v = fresh_vault();
-        let mut b = VMContextBuilder::new();
-        b.current_account_id(vault_account())
-            .predecessor_account_id(vault_account());
+    fn callback_at(v: &mut Vault, now: u64) -> bool {
+        let mut b = ctx_for(vault_account());
+        b.block_timestamp(now);
         testing_env!(b.build());
-        let _ = v.callback_add_tee_key(ed25519_key(), Ok(false));
+        matches!(v.callback_finalize(ed25519_key_2(), Ok(true)), PromiseOrValue::Promise(_))
+    }
+
+    #[test]
+    fn callback_finalize_swaps_nothing_before_the_delay_has_elapsed() {
+        let mut v = vault_in_recovery(RecoveryTrigger::Cessation, 1_000);
+        assert!(!callback_at(&mut v, 999));
+        assert!(v.recovery.is_some() && !v.unlocked);
+        assert!(callback_at(&mut v, 1_000));
+    }
+
+    #[test]
+    fn callback_finalize_swaps_nothing_for_a_unilateral_recovery() {
+        let mut v = vault_in_recovery(RecoveryTrigger::Unilateral, 1_000);
+        assert!(!callback_at(&mut v, 1_000));
+        assert!(v.recovery.is_some() && !v.unlocked);
     }
 
     // ===== Unilateral recovery + exit-window unit tests =====
@@ -1757,7 +1385,7 @@ mod tests {
         // so we can only verify the SYNCHRONOUS half of
         // `finalize_recovery`: the function returns the swap promise
         // but defers all state mutation (unlocked, recovery,
-        // initial_tee_key, registered_tee_keys) to
+        // initial_tee_key) to
         // `callback_after_swap`. Integration tests (near-workspaces
         // sandbox) cover the full async chain end-to-end and assert
         // the post-callback state.
@@ -1791,7 +1419,6 @@ mod tests {
             trigger: RecoveryTrigger::Unilateral,
         });
         v.initial_tee_key = Some(ed25519_key());
-        v.registered_tee_keys.push(ed25519_key_2());
         testing_env!(ctx_for(vault_account()).build());
         // Simulating callback_result = Ok(()) for the swap receipt.
         let unlocked_returned = v.callback_after_swap(false, Ok(()));
@@ -1799,7 +1426,7 @@ mod tests {
         assert!(v.unlocked);
         assert!(v.recovery.is_none());
         assert!(v.initial_tee_key.is_none());
-        assert!(v.registered_tee_keys.is_empty());
+        assert!(v.get_state().registered_tee_keys.is_empty());
     }
 
     #[test]
@@ -1812,7 +1439,6 @@ mod tests {
             trigger: RecoveryTrigger::Unilateral,
         });
         v.initial_tee_key = Some(ed25519_key());
-        v.registered_tee_keys.push(ed25519_key_2());
         testing_env!(ctx_for(vault_account()).build());
         // Simulate a failed swap receipt — the customer can re-call
         // finalize_recovery inside the same window with a fresh
@@ -1822,7 +1448,6 @@ mod tests {
         assert!(!v.unlocked);
         assert!(v.recovery.is_some());
         assert_eq!(v.initial_tee_key.as_ref(), Some(&ed25519_key()));
-        assert_eq!(v.registered_tee_keys, vec![ed25519_key_2()]);
     }
 
     #[test]

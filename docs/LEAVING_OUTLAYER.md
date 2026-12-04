@@ -215,8 +215,8 @@ What happens on chain (`vault-contract/src/lib.rs`):
 1. Parent-only check (`predecessor == self.parent`).
 2. Window check (`finalize_after <= now <= finalize_before`).
 3. One Promise batch on the vault account (`dispatch_swap`):
-   `DeleteKey(initial_tee_key)`, `DeleteKey(k)` for every entry in
-   `registered_tee_keys`, `AddFullAccessKey(new_pubkey)`.
+   `DeleteKey` for the TEE key the vault holds,
+   `AddFullAccessKey(new_pubkey)`.
 4. `callback_after_swap` sets `unlocked = true` and clears `recovery`
    only if the batch succeeded. If it failed (e.g. the pubkey is
    already a key on the account), state is unchanged and you can

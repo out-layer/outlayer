@@ -18,7 +18,6 @@
 #
 # Run:
 #   ./vault_recovery_e2e.sh unilateral [--apply]
-#   ./vault_recovery_e2e.sh propose-tee-key [--apply]
 #
 # Without --apply the script prints what it WOULD run.
 
@@ -216,7 +215,7 @@ scenario_unilateral() {
   # Parent-only entry — the contract checks
   # `env::predecessor_account_id() == self.parent` as its first
   # action, so any other signer is bounced. The atomic key-swap
-  # (DeleteKey(initial_tee_key + registered_tee_keys) +
+  # (DeleteKey(initial_tee_key) +
   # AddFullAccessKey(new_parent_pubkey)) happens in this same
   # transaction's receipt batch.
   run "near contract call-function as-transaction $vault_account finalize_recovery \\
@@ -244,31 +243,6 @@ scenario_unilateral() {
   warn "    network-config testnet sign-with-keychain send"
 }
 
-# ─── Scenario: propose_tee_key (Phase 10 S2 fragment) ──────────────
-
-scenario_propose_tee_key() {
-  log "Scenario: propose_tee_key happy path (vault accepts new approved keystore)"
-  require "$PARENT" "PARENT"
-  local vault_account="$VAULT_NAME.$PARENT"
-  warn "This scenario requires:"
-  warn "  1. A live vault deployed at $vault_account (run scenario_unilateral first or use existing)"
-  warn "  2. An approved keystore pubkey known to $KEYSTORE_DAO_ID"
-  warn "  3. Anyone (permissionless) calling propose_tee_key"
-
-  log "Calling propose_tee_key with sample pubkey"
-  run "near contract call-function as-transaction $vault_account propose_tee_key \\
-        json-args '{\"public_key\": \"ed25519:REPLACE_WITH_APPROVED_KEYSTORE_PUBKEY\"}' \\
-        prepaid-gas '100 TGas' attached-deposit '0 NEAR' \\
-        sign-as $PARENT \\
-        network-config testnet \\
-        sign-with-keychain send"
-
-  log "Verify: registered_tee_keys now contains the new pubkey"
-  run "near view $vault_account get_registered_keys '{}' --network-config testnet"
-
-  pass "Scenario propose_tee_key — done. Vault accepted the new approved keystore."
-}
-
 # ─── Driver ────────────────────────────────────────────────────────
 
 usage() {
@@ -277,7 +251,6 @@ Usage: $0 <scenario> [--apply]
 
 Scenarios:
   unilateral       — Full unilateral recovery cycle (deploy → initiate → wait → finalize → add_key)
-  propose-tee-key  — Propose a new approved-keystore pubkey via cross-contract DAO check
 
 Flags:
   --apply          — Execute the commands. Without this, dry-run.
@@ -301,7 +274,6 @@ EOF
 
 case "$SCENARIO" in
   unilateral)        scenario_unilateral ;;
-  propose-tee-key)   scenario_propose_tee_key ;;
   -h|--help|help)    usage; exit 0 ;;
   *)                 usage; exit 1 ;;
 esac
