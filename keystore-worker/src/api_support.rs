@@ -1417,10 +1417,9 @@ pub(super) async fn admin_ban_vault_handler(
 /// The auth boundary is intentionally permissive because the security
 /// guarantee is the in-process re-verification, not the auth.
 ///
-/// **Idempotent:** if `vault_id` is already verified on chain, the
-/// `mark_vault_verified` tx is still submitted — the contract is
-/// expected to no-op on re-mark. We don't short-circuit here because
-/// we want the canonical tx hash to return either way.
+/// **Idempotent:** a `vault_id` already verified on chain is answered
+/// with `already_verified: true` and no transaction: nothing is read
+/// from the vault and no nonce of the worker's key is spent.
 pub(super) async fn sign_vault_verification_handler(
     State(state): State<AppState>,
     Json(req): Json<SignVaultVerificationRequest>,
