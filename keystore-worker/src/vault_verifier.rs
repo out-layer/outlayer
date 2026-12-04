@@ -22,14 +22,27 @@
 //! 2. `view_account(vault_id)` → extract `code_hash`.
 //! 3. `keystore_dao.is_vault_code_approved(code_hash)` → must be true.
 //! 4. `view_access_key_list(vault_id)` → must contain exactly one key,
-//!    function-call-restricted to `mpc_contract` + method
-//!    `request_app_private_key`. **No FullAccess keys allowed**;
+//!    function-call-restricted to the vault itself + method
+//!    `request_master`. **No FullAccess keys allowed**;
 //!    scan-then-count ordering matches vault-checker exactly so a
 //!    `[FullAccess, FunctionCall]` vault surfaces the right error.
 //! 5. `vault.get_state()` → must report `unlocked == false`,
 //!    `recovery == None`, `keystore_dao` matching the configured DAO id.
+//! 6. The one access key AND `get_state().initial_tee_key` are the key this
+//!    keystore derives for the vault. A vault under any other key cannot be
+//!    served; a vault whose `initial_tee_key` names a key that is not on the
+//!    account cannot exit, because its recovery swap deletes that key.
+//!    Only the keystore runs this one: the vault-checker holds no master to
+//!    derive the key from.
+//!
+//! 7. `get_state()` is a state the vault's own `new()` accepts: `parent` is
+//!    the account the vault is a direct sub-account of, the exit window is
+//!    within the contract's bounds and no lowering of it is pending.
+//!
+//! Checks 2, 4, 5, 6 and 7 read the vault account at ONE final block: the
+//! code hash, the key list and `get_state` are one state of the account.
 
-use near_primitives::types::AccountId;
+use near_primitives::types::{AccountId, BlockId, BlockReference};
 use near_primitives::views::{AccessKeyInfoView, AccessKeyPermissionView};
 use serde_json::json;
 
@@ -76,6 +89,16 @@ pub enum VerifyError {
     },
     VaultUnlocked,
     VaultRecoveryInProgress,
+    /// The access key on the vault account (`field == "access key"`) or the
+    /// state's `initial_tee_key` is not the key this keystore derives for the
+    /// vault.
+    TeeKeyMismatch {
+        field: &'static str,
+        expected: String,
+        found: String,
+    },
+    /// `get_state()` holds a value the vault's `new()` does not accept.
+    VaultStateOutOfBounds(String),
 }
 
 impl std::fmt::Display for VerifyError {
@@ -125,13 +148,23 @@ impl std::fmt::Display for VerifyError {
                 f,
                 "vault has a recovery in progress; verification deferred"
             ),
+            VerifyError::VaultStateOutOfBounds(what) => write!(
+                f,
+                "vault state is outside what the vault's `new` accepts: {what}; deploy a new vault"
+            ),
+            VerifyError::TeeKeyMismatch { field, expected, found } => write!(
+                f,
+                "vault's {field} is {found}, not the keystore's key for this vault ({expected}); \
+                 deploy a new vault with the key /customer/derive-tee-key returns, as both \
+                 `initial_tee_pubkey` and the AddKey action"
+            ),
         }
     }
 }
 
 impl std::error::Error for VerifyError {}
 
-/// Run all five defense-in-depth checks. Returns `Ok(())` only if
+/// Run every check the module doc lists. Returns `Ok(())` only if
 /// every check passes; otherwise returns the first failure.
 ///
 /// The caller (`/sign-vault-verification` handler) MUST refuse to
@@ -141,6 +174,8 @@ pub async fn verify_vault_for_signing(
     keystore_dao: &AccountId,
     mpc_contract: &AccountId,
     vault_id: &AccountId,
+    expected_tee_key: &near_crypto::PublicKey,
+    mainnet: bool,
 ) -> Result<(), VerifyError> {
     // 0. Banned check — fast deny.
     let is_banned = view_call_bool(
@@ -155,11 +190,13 @@ pub async fn verify_vault_for_signing(
     }
 
     // 1. Account → code_hash.
-    let code_hash = near_client
+    //    Read at a final block; every later read of the vault is pinned to it.
+    let (code_hash, block_hash) = near_client
         .view_account_code_hash(vault_id)
         .await
-        .map_err(VerifyError::AccountNotFound)?
-        .ok_or(VerifyError::CodeHashMissing)?;
+        .map_err(VerifyError::AccountNotFound)?;
+    let code_hash = code_hash.ok_or(VerifyError::CodeHashMissing)?;
+    let at_block = || BlockReference::BlockId(BlockId::Hash(block_hash));
 
     // 1b. Code hash whitelist check on the DAO.
     let approved = view_call_bool(
@@ -178,7 +215,7 @@ pub async fn verify_vault_for_signing(
     //    pass a naive count check first and surface the wrong error.
     //    The security-critical signal is "any FullAccess at all".
     let keys = near_client
-        .view_access_key_list_typed(vault_id)
+        .view_access_key_list_typed(vault_id, at_block())
         .await
         .map_err(VerifyError::AccessKeyListUnreachable)?;
     if keys
@@ -209,9 +246,10 @@ pub async fn verify_vault_for_signing(
     // `state.mpc_contract` would otherwise be misled if those two
     // diverged.
     let state = near_client
-        .view_call_json(vault_id, "get_state", json!({}))
+        .view_call_json_at(vault_id, "get_state", json!({}), at_block())
         .await
-        .map_err(VerifyError::VaultStateUnreachable)?;
+        .map_err(VerifyError::VaultStateUnreachable)?
+        .value;
     let parsed = parse_vault_state(&state)?;
     if parsed.keystore_dao != keystore_dao.as_str() {
         return Err(VerifyError::KeystoreDaoMismatch {
@@ -231,6 +269,15 @@ pub async fn verify_vault_for_signing(
     if parsed.recovery_in_progress {
         return Err(VerifyError::VaultRecoveryInProgress);
     }
+
+    check_state_bounds(vault_id, &parsed, mainnet)?;
+
+    // 4. Both places that name the TEE key name the keystore's own.
+    check_tee_key(
+        &keys[0].public_key.to_string(),
+        parsed.initial_tee_key.as_deref(),
+        &expected_tee_key.to_string(),
+    )?;
 
     // Triage breadcrumb (debug-level) — surfaces the parent so an
     // operator looking at logs after a verification PASS can correlate
@@ -311,6 +358,63 @@ fn check_function_call_key(
     }
 }
 
+/// The shortest exit window the vault contract accepts: a day on mainnet, a
+/// minute in the build test networks run.
+fn min_exit_window_secs(mainnet: bool) -> u64 {
+    if mainnet { 24 * 60 * 60 } else { 60 }
+}
+
+/// The longest exit window the vault contract accepts.
+const MAX_EXIT_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// The state holds what the vault's `new()` would have accepted.
+fn check_state_bounds(vault_id: &AccountId, state: &ParsedVaultState, mainnet: bool) -> Result<(), VerifyError> {
+    let namespace_parent = vault_id.as_str().split_once('.').map(|(_, parent)| parent);
+    if namespace_parent != Some(state.parent.as_str()) {
+        return Err(VerifyError::VaultStateOutOfBounds(format!(
+            "parent is {}, and the vault is not its direct sub-account",
+            state.parent
+        )));
+    }
+    let min = min_exit_window_secs(mainnet);
+    if state.exit_window_secs < min || state.exit_window_secs > MAX_EXIT_WINDOW_SECS {
+        return Err(VerifyError::VaultStateOutOfBounds(format!(
+            "the exit window is {} s, outside {min}..={MAX_EXIT_WINDOW_SECS}",
+            state.exit_window_secs
+        )));
+    }
+    if state.pending_exit_window {
+        return Err(VerifyError::VaultStateOutOfBounds(
+            "a lowering of the exit window is pending".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The key on the vault account and the state's `initial_tee_key` are both
+/// `expected`, the key the keystore derives for this vault.
+fn check_tee_key(
+    access_key: &str,
+    initial_tee_key: Option<&str>,
+    expected: &str,
+) -> Result<(), VerifyError> {
+    if access_key != expected {
+        return Err(VerifyError::TeeKeyMismatch {
+            field: "access key",
+            expected: expected.to_string(),
+            found: access_key.to_string(),
+        });
+    }
+    if initial_tee_key != Some(expected) {
+        return Err(VerifyError::TeeKeyMismatch {
+            field: "initial_tee_key",
+            expected: expected.to_string(),
+            found: initial_tee_key.unwrap_or("absent").to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Parsed view of `vault.get_state()`.
 ///
 /// `parent` is informational — the verifier has no ground-truth for
@@ -326,6 +430,9 @@ struct ParsedVaultState {
     mpc_contract: String,
     unlocked: bool,
     recovery_in_progress: bool,
+    initial_tee_key: Option<String>,
+    exit_window_secs: u64,
+    pending_exit_window: bool,
 }
 
 fn parse_vault_state(payload: &serde_json::Value) -> Result<ParsedVaultState, VerifyError> {
@@ -352,12 +459,27 @@ fn parse_vault_state(payload: &serde_json::Value) -> Result<ParsedVaultState, Ve
         .get("recovery")
         .map(|r| !r.is_null())
         .unwrap_or(false);
+    let initial_tee_key = payload
+        .get("initial_tee_key")
+        .and_then(|x| x.as_str())
+        .map(str::to_string);
+    let exit_window_secs = payload
+        .get("unilateral_exit_window_secs")
+        .and_then(|x| x.as_u64())
+        .ok_or_else(|| VerifyError::VaultStateInvalid("missing unilateral_exit_window_secs".to_string()))?;
+    let pending_exit_window = payload
+        .get("pending_exit_window")
+        .map(|p| !p.is_null())
+        .unwrap_or(false);
     Ok(ParsedVaultState {
         parent,
         keystore_dao,
         mpc_contract,
         unlocked,
         recovery_in_progress,
+        initial_tee_key,
+        exit_window_secs,
+        pending_exit_window,
     })
 }
 
@@ -378,6 +500,177 @@ mod tests {
         AccountId::from_str("vault.alice.testnet").unwrap()
     }
 
+    const TEE_KEY: &str = "ed25519:FbGkzT6Q4pQcNmvGihsn8xeRJKKsG44Ssj9mCvFC4359";
+    const OTHER_KEY: &str = "ed25519:9ZrDj9Nwcay9FeQmarrWmJQSZNVCU5eDdQqvYAAcxEo5";
+
+    #[test]
+    fn tee_key_in_both_places_passes() {
+        assert!(check_tee_key(TEE_KEY, Some(TEE_KEY), TEE_KEY).is_ok());
+    }
+
+    #[test]
+    fn another_access_key_is_refused() {
+        let err = check_tee_key(OTHER_KEY, Some(TEE_KEY), TEE_KEY).unwrap_err();
+        assert!(matches!(err, VerifyError::TeeKeyMismatch { field: "access key", .. }));
+    }
+
+    #[test]
+    fn an_absent_initial_tee_key_is_refused() {
+        let err = check_tee_key(TEE_KEY, None, TEE_KEY).unwrap_err();
+        assert!(matches!(err, VerifyError::TeeKeyMismatch { field: "initial_tee_key", .. }));
+    }
+
+    #[test]
+    fn an_initial_tee_key_other_than_the_access_key_is_refused() {
+        let err = check_tee_key(TEE_KEY, Some(OTHER_KEY), TEE_KEY).unwrap_err();
+        assert!(matches!(err, VerifyError::TeeKeyMismatch { field: "initial_tee_key", .. }));
+    }
+
+    #[test]
+    fn parse_vault_state_reads_the_initial_tee_key() {
+        assert_eq!(parse_vault_state(&full_state(false, false)).unwrap().initial_tee_key.as_deref(), Some(TEE_KEY));
+        let mut state = full_state(false, false);
+        state["initial_tee_key"] = serde_json::Value::Null;
+        assert_eq!(parse_vault_state(&state).unwrap().initial_tee_key, None);
+    }
+
+    /// The final block the mock chain answers `view_account` at.
+    const PINNED_BLOCK: &str = "9ZrDj9Nwcay9FeQmarrWmJQSZNVCU5eDdQqvYAAcxEo5";
+    /// A block hash that is not `PINNED_BLOCK`.
+    const TEE_KEY_HASH: &str = "FbGkzT6Q4pQcNmvGihsn8xeRJKKsG44Ssj9mCvFC4359";
+
+    /// A chain with one well-formed vault whose access key is `key_on_account`,
+    /// recording the params of every `query`.
+    async fn chain(key_on_account: &'static str) -> (NearClient, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let log = log.clone();
+                async move {
+                    let params = body["params"].clone();
+                    log.lock().unwrap().push(params.clone());
+                    // The DAO's answers come from another block: only the account
+                    // view's hash may pin the reads of the vault.
+                    let call = |value: serde_json::Value| {
+                        let block = if params["account_id"] == "vault.alice.testnet" { PINNED_BLOCK } else { TEE_KEY_HASH };
+                        json!({"block_hash": block, "block_height": 9, "logs": [],
+                               "result": value.to_string().into_bytes()})
+                    };
+                    let result = match (params["request_type"].as_str().unwrap(), params["method_name"].as_str()) {
+                        ("view_account", _) => json!({
+                            "amount": "1", "locked": "0", "storage_usage": 1, "storage_paid_at": 0,
+                            "code_hash": "11111111111111111111111111111111",
+                            "global_contract_hash": "G7ktGSeAkG6Q8YKZY3S8AKEYUMk9msdZbuFEGn4qaFJZ",
+                            "block_hash": PINNED_BLOCK, "block_height": 9}),
+                        ("view_access_key_list", _) => json!({
+                            "block_hash": PINNED_BLOCK, "block_height": 9,
+                            "keys": [{"public_key": key_on_account, "access_key": {"nonce": 0, "permission": {
+                                "FunctionCall": {"allowance": null, "receiver_id": "vault.alice.testnet",
+                                                 "method_names": ["request_master"]}}}}]}),
+                        ("call_function", Some("is_vault_banned")) => call(json!(false)),
+                        ("call_function", Some("is_vault_code_approved")) => call(json!(true)),
+                        ("call_function", Some("get_state")) => call(full_state(false, false)),
+                        other => panic!("unexpected query {other:?}"),
+                    };
+                    axum::Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (NearClient::new(&url, "outlayer.testnet").unwrap(), seen)
+    }
+
+    /// The code hash, the key list and `get_state` are read at one final block.
+    #[tokio::test]
+    async fn the_vault_is_read_at_one_final_block() {
+        let (client, seen) = chain(TEE_KEY).await;
+        verify_vault_for_signing(&client, &dao(), &mpc(), &vault(), &TEE_KEY.parse().unwrap(), false)
+            .await
+            .expect("a well-formed vault passes");
+
+        let seen = seen.lock().unwrap();
+        let of = |request_type: &str, method: Option<&str>| {
+            seen.iter()
+                .find(|p| p["request_type"] == request_type && p["method_name"].as_str() == method)
+                .unwrap_or_else(|| panic!("no {request_type} {method:?} query"))
+                .clone()
+        };
+        assert_eq!(of("view_account", None)["finality"], "final");
+        assert_eq!(of("view_access_key_list", None)["block_id"], PINNED_BLOCK);
+        assert_eq!(of("call_function", Some("get_state"))["block_id"], PINNED_BLOCK);
+    }
+
+    /// A vault under a key that is not the keystore's is refused, whatever its state names.
+    #[tokio::test]
+    async fn a_vault_under_another_key_is_not_verified() {
+        let (client, _) = chain(OTHER_KEY).await;
+        let err = verify_vault_for_signing(&client, &dao(), &mpc(), &vault(), &TEE_KEY.parse().unwrap(), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VerifyError::TeeKeyMismatch { field: "access key", .. }), "{err}");
+    }
+
+    fn bounds_on(mainnet: bool, vault: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Result<(), VerifyError> {
+        let mut state = full_state(false, false);
+        edit(&mut state);
+        check_state_bounds(&AccountId::from_str(vault).unwrap(), &parse_vault_state(&state).unwrap(), mainnet)
+    }
+
+    fn bounds_of(vault: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Result<(), VerifyError> {
+        bounds_on(false, vault, edit)
+    }
+
+    #[test]
+    fn a_state_new_would_write_is_within_bounds() {
+        assert!(bounds_of("vault.alice.testnet", |_| {}).is_ok());
+        assert!(bounds_of("vault.alice.testnet", |s| s["unilateral_exit_window_secs"] = json!(60)).is_ok());
+    }
+
+    #[test]
+    fn an_exit_window_outside_the_contracts_bounds_is_refused() {
+        for secs in [0u64, 59, 30 * 24 * 60 * 60 + 1] {
+            let err = bounds_of("vault.alice.testnet", |s| s["unilateral_exit_window_secs"] = json!(secs)).unwrap_err();
+            assert!(matches!(err, VerifyError::VaultStateOutOfBounds(_)), "{secs}: {err}");
+        }
+        // On mainnet no vault takes a window under a day, whatever its account is named.
+        for (vault, parent) in [("vault.alice.near", "alice.near"), ("vault.alice.tg", "alice.tg")] {
+            let short = |s: &mut serde_json::Value| {
+                s["parent"] = json!(parent);
+                s["unilateral_exit_window_secs"] = json!(24 * 60 * 60 - 1);
+            };
+            let err = bounds_on(true, vault, short).unwrap_err();
+            assert!(matches!(err, VerifyError::VaultStateOutOfBounds(_)), "{vault}: {err}");
+            assert!(bounds_on(true, vault, |s| {
+                s["parent"] = json!(parent);
+                s["unilateral_exit_window_secs"] = json!(24 * 60 * 60);
+            })
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn a_pending_lowering_is_refused() {
+        let err = bounds_of("vault.alice.testnet", |s| {
+            s["pending_exit_window"] = json!({"secs": 60, "effective_at": 1});
+        })
+        .unwrap_err();
+        assert!(matches!(err, VerifyError::VaultStateOutOfBounds(_)), "{err}");
+    }
+
+    #[test]
+    fn a_parent_the_vault_is_not_a_sub_account_of_is_refused() {
+        for parent in ["bob.testnet", "testnet", "vault.alice.testnet"] {
+            let err = bounds_of("vault.alice.testnet", |s| s["parent"] = json!(parent)).unwrap_err();
+            assert!(matches!(err, VerifyError::VaultStateOutOfBounds(_)), "{parent}: {err}");
+        }
+    }
+
     // Pure parsers — testable without a NearClient.
 
     fn full_state(unlocked: bool, recovery_present: bool) -> serde_json::Value {
@@ -385,6 +678,7 @@ mod tests {
             "parent": "alice.testnet",
             "keystore_dao": "keystore-dao.testnet",
             "mpc_contract": "v1.signer.testnet",
+            "initial_tee_key": TEE_KEY,
             "registered_tee_keys": [],
             "unlocked": unlocked,
             "recovery": if recovery_present {
@@ -393,6 +687,7 @@ mod tests {
                 serde_json::Value::Null
             },
             "unilateral_exit_window_secs": 86400,
+            "pending_exit_window": serde_json::Value::Null,
         })
     }
 

@@ -784,15 +784,17 @@ impl NearClient {
     /// Returns `None` when the account has neither — typically a
     /// not-deployed account.
     ///
-    /// Implementation note: `near-primitives 0.26` predates NEP-591, so
-    /// its `AccountView` doesn't carry the `global_contract_hash` field.
-    /// We hit JSON-RPC directly with `reqwest` and parse both fields
-    /// from the raw response instead of bumping the toolchain just for
-    /// this one read.
+    /// The read is made at a FINAL block, and that block's hash comes back
+    /// with the answer: a caller that reads more of the same account pins
+    /// those reads to it, so that all of them see one state.
+    ///
+    /// Implementation note: the answer is read from the raw JSON-RPC
+    /// response, which carries `code_hash`, `global_contract_hash` and
+    /// `block_hash` side by side.
     pub async fn view_account_code_hash(
         &self,
         account_id: &AccountId,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, near_primitives::hash::CryptoHash)> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": "view_account",
@@ -842,19 +844,27 @@ impl NearClient {
             (None, g) => g,
         };
 
-        Ok(chosen)
+        let block_hash = result
+            .get("block_hash")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .with_context(|| format!("view_account({account_id}): no block_hash in the answer"))?;
+
+        Ok((chosen, block_hash))
     }
 
     /// Fetch the typed access-key list for an account.
     ///
-    /// Returns the full `AccessKeyInfoView` array — caller inspects
-    /// `permission` (FullAccess vs FunctionCall) and policy fields.
+    /// Returns the full `AccessKeyInfoView` array, as of the block `at`
+    /// names — caller inspects `permission` (FullAccess vs FunctionCall)
+    /// and policy fields.
     pub async fn view_access_key_list_typed(
         &self,
         account_id: &AccountId,
+        at: BlockReference,
     ) -> Result<Vec<near_primitives::views::AccessKeyInfoView>> {
         let query = methods::query::RpcQueryRequest {
-            block_reference: BlockReference::latest(),
+            block_reference: at,
             request: near_primitives::views::QueryRequest::ViewAccessKeyList {
                 account_id: account_id.clone(),
             },

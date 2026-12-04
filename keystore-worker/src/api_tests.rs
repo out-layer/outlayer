@@ -2151,6 +2151,18 @@ mod tests {
         ));
         assert_bad_request(map_verify_error(
             &vault(),
+            VerifyError::TeeKeyMismatch {
+                field: "access key",
+                expected: "ed25519:a".into(),
+                found: "ed25519:b".into(),
+            },
+        ));
+        assert_bad_request(map_verify_error(
+            &vault(),
+            VerifyError::VaultStateOutOfBounds("the exit window is 0 s".into()),
+        ));
+        assert_bad_request(map_verify_error(
+            &vault(),
             VerifyError::KeystoreDaoMismatch {
                 configured: "x".into(),
                 on_chain: "y".into(),
