@@ -1491,7 +1491,6 @@ pub(super) async fn sign_vault_verification_handler(
         &ctx.mpc_ckd_config.mpc_contract_id,
         &vault_id,
         &expected_tee_key,
-        state.config.near_network == "mainnet",
     )
     .await
     .map_err(|e| {
