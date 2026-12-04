@@ -38,8 +38,7 @@ pub struct Vault {
     parent:                       AccountId,        // customer (immutable post-deploy)
     keystore_dao:                 AccountId,        // DAO governance (immutable)
     mpc_contract:                 AccountId,        // MPC contract for CKD (immutable)
-    initial_tee_key:              Option<PublicKey>,// TEE FCAK installed at deploy
-    registered_tee_keys:          Vec<PublicKey>,   // DAO-rotated TEE keys (≤32)
+    initial_tee_key:              Option<PublicKey>,// the one TEE FCAK, installed at deploy
     recovery:                     Option<RecoveryState>, // in-flight recovery (if any)
     unlocked:                     bool,             // true after finalize_recovery
     unilateral_exit_window_secs:  u64,              // configurable delay
@@ -59,7 +58,7 @@ Key invariants enforced at runtime:
    deploying a vault that names `victim.near` as parent.
 2. **Parent-only mutations**: `set_exit_window`,
    `unilateral_initiate_recovery`, `finalize_recovery`,
-   `unlocked_add_key`, `clear_unused_tee_keys` all require
+   `unlocked_add_key` all require
    `predecessor_account_id() == self.parent`.
 3. **No in-place upgrade**: no method deploys code and there is no
    `migrate()`. Each customer's vault is bound to the WASM hash of
@@ -80,14 +79,6 @@ Key invariants enforced at runtime:
 |---|---|---|
 | `new(parent, keystore_dao, mpc_contract, initial_tee_pubkey, initial_exit_window)` | `#[init]` — called once by the atomic-deploy tx | Initialise immutable identity fields; pin the TEE function-call pubkey that the same tx installs via `AddKey`. `initial_exit_window: Option<u64>` defaults to `DEFAULT_UNILATERAL_EXIT_WINDOW_SECS` and must be within `[MIN, MAX]_UNILATERAL_EXIT_WINDOW_SECS`. |
 
-### TEE keystore-worker key management
-
-| Method | Caller | Purpose |
-|---|---|---|
-| `propose_tee_key(public_key) -> Promise` | **permissionless** (DAO gate inside the callback) | Add a DAO-approved keystore-worker pubkey as a function-call AccessKey scoped to `(receiver=vault, methods=["request_master"])`. Hard cap of `MAX_REGISTERED_TEE_KEYS = 32`. Hostile race-add attacker pays gas, can only enqueue *already* DAO-approved keys — no funds exfiltration, only future-rotation blocking; mitigated by `clear_unused_tee_keys`. |
-| `clear_unused_tee_keys(public_keys) -> Promise` | parent only | Delete a list of registered TEE keys (typo-guarded — panics on unknown key). Useful for unwinding noisy `propose_tee_key` races. |
-| `callback_add_tee_key(public_key)` + DAO result | `#[private]` self-callback | Records the key and emits the AddKey promise iff the DAO view-call returned `is_keystore_approved == true`. Otherwise panics; nothing changes. |
-
 ### MPC proxy
 
 | Method | Caller | Purpose |
@@ -106,7 +97,7 @@ Key invariants enforced at runtime:
 
 | Method | Caller | Purpose |
 |---|---|---|
-| `finalize_recovery(new_parent_pubkey) -> PromiseOrValue<bool>` | **parent only** (closes the front-running window) | Dispatch the atomic key-swap. For both `Cessation` and `Unilateral` triggers: deletes `initial_tee_key` + all `registered_tee_keys`, then adds `new_parent_pubkey` as FullAccess. The state mutation (`unlocked = true`, `recovery = None`) is deferred to `callback_after_swap` and gated on the Promise batch succeeding — a failed swap leaves the vault locked and the recovery state intact so the parent can retry within `finalize_before`. |
+| `finalize_recovery(new_parent_pubkey) -> PromiseOrValue<bool>` | **parent only** (closes the front-running window) | Dispatch the atomic key-swap. For both `Cessation` and `Unilateral` triggers: deletes `initial_tee_key`, then adds `new_parent_pubkey` as FullAccess. The state mutation (`unlocked = true`, `recovery = None`) is deferred to `callback_after_swap` and gated on the Promise batch succeeding — a failed swap leaves the vault locked and the recovery state intact so the parent can retry within `finalize_before`. |
 | `callback_finalize(new_parent_pubkey, dao_result)` | `#[private]` self-callback (Cessation only) | Re-checks `is_ceased()` to catch DAO revocation that landed during the delay. If revoked → cancel recovery, clear state, return `false`. If still ceased → dispatch the swap. |
 | `callback_after_swap(cessation, swap_result)` | `#[private]` self-callback | Commits `unlocked = true` and clears `recovery` iff the swap receipt succeeded. Emits `recovery_finalized_unilateral` / `recovery_finalized_cessation` log on success; `recovery_finalize_swap_failed` on rollback. |
 
@@ -120,8 +111,7 @@ Key invariants enforced at runtime:
 
 | Method | Returns |
 |---|---|
-| `get_state()` | `VaultState` — full snapshot for off-chain verifiers |
-| `get_registered_keys()` | `Vec<PublicKey>` — registered TEE keys (excluding `initial_tee_key`) |
+| `get_state()` | `VaultState` — full snapshot for off-chain verifiers. Its `registered_tee_keys` is always `[]`: a vault has no TEE key but `initial_tee_key` |
 | `get_recovery_state()` | `Option<RecoveryState>` — in-flight recovery; **may be stale**, callers must compare `finalize_before` to current block timestamp |
 | `get_exit_window()` | `u64` — the exit window in force at the block the view runs at (a lowering whose time has come included) |
 | `is_unlocked()` | `bool` |
@@ -154,9 +144,8 @@ Key invariants enforced at runtime:
         ┌──────────────────────┐        ┌─────────────────────────────────────────┐
         │ locked,              │        │ atomic Promise batch dispatches:        │
         │ recovery = None      │        │  delete_key(initial_tee_key)            │
-        │ (state cleared)      │        │  delete_key(k) for k in registered_tee_keys
-        └──────────────────────┘        │  add_full_access_key(new_parent_pubkey) │
-                                        │ → callback_after_swap                   │
+        │ (state cleared)      │        │  add_full_access_key(new_parent_pubkey) │
+        └──────────────────────┘        │ → callback_after_swap                   │
                                         └──────────────────┬──────────────────────┘
                                                            │
                               swap failed                  │  swap succeeded
@@ -198,8 +187,6 @@ parses to drive keystore eviction and operator alerts:
 | `recovery_finalize_failed_dao_call` | `callback_finalize` error | Cessation DAO view-call failed |
 | `recovery_window_expired` | `finalize_recovery` past `finalize_before` | Auto-cancellation |
 | `recovery_cancelled_dao_revoked` | `callback_finalize` (DAO revoked cessation) | Cessation cancelled during delay |
-| `vault_tee_key_added` | `callback_add_tee_key` success | Indexer tracks rotations |
-| `vault_tee_keys_cleared count=<n>` | `clear_unused_tee_keys` Promise | Suffix is dynamic |
 | `exit_window_set_to_<n>_secs` | `set_exit_window`, a window that applies at once | Suffix is dynamic |
 | `exit_window_lowering_to_<n>_secs_effective_at_<ns>` | `set_exit_window`, a shorter window | `<ns>` is the block timestamp from which it is in force |
 
@@ -262,7 +249,7 @@ rustc than the contract's pinned `1.85.0`, so run the tests with
 | Suite | Run | Coverage |
 |---|---|---|
 | `cargo +stable test --lib` | unit tests, under a second | Range checks, panic conditions, parent-only enforcement, deferred-state-commit invariants, with mocked block timestamps. |
-| `cargo +stable test --features test-timing --test integration` | near-workspaces sandbox | Multi-tx flows: atomic deploy, cessation + unilateral paths, DAO revocation mid-recovery, window expiry, `propose_tee_key` races, key-swap atomicity, post-unlock `unlocked_add_key`. |
+| `cargo +stable test --features test-timing --test integration` | near-workspaces sandbox | Multi-tx flows: atomic deploy, cessation + unilateral paths, DAO revocation mid-recovery, window expiry, key-swap atomicity, the swap removing the TEE key, post-unlock `unlocked_add_key`. |
 | `tests/vault_recovery_e2e.sh` (repo root) | testnet | Contract recovery state machine against a `test-timing` build deployed with `near` CLI. |
 | `tests/vault_e2e.sh` | testnet | CLI-driven vault deploy. |
 | `tests/unified_vault_e2e.sh` | testnet | V1 multi-customer isolation, V2 N wallets per vault, V3/V5 sovereign exit with offline re-derivation and a transfer signed by the recovered key, V4 secret decryption after recovery, V6 secrets created for an agent under a vault. |

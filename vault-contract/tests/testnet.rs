@@ -37,10 +37,9 @@
 //!      TEE pubkey as a function-call key — all in a single
 //!      multi-action transaction. After this the parent has NO key on
 //!      the vault account.
-//!   4. `propose_tee_key` happy path with a freshly-DAO-approved key.
-//!   5. Unilateral recovery (initiate → wait 35 s → finalize → unlocked).
-//!   6. `unlocked_add_key` adds a parent-controlled full-access key.
-//!   7. Print final access-key list and state for visual inspection.
+//!   4. Unilateral recovery (initiate → wait 35 s → finalize → unlocked).
+//!   5. `unlocked_add_key` adds a parent-controlled full-access key, then
+//!      the final access-key list and state are printed for inspection.
 //!
 //! Cleanup: the test creates a fresh `vault-<rand>.<parent>` each run
 //! (random suffix from system time). Old runs leave defunct vault
@@ -116,7 +115,7 @@ async fn testnet_full_lifecycle() -> Result<()> {
     let dao_account = Account::from_secret_key(dao_id.clone(), dao_sk, &worker);
 
     // === STEP 1: redeploy mock keystore-dao ===
-    println!("\n[1/6] redeploying mock keystore-dao to {}", dao_id);
+    println!("\n[1/5] redeploying mock keystore-dao to {}", dao_id);
     dao_account
         .deploy(&dao_wasm)
         .await?
@@ -142,13 +141,13 @@ async fn testnet_full_lifecycle() -> Result<()> {
     let tee_seed = format!("vault-testnet-tee-{}", suffix);
     let tee_sk = SecretKey::from_seed(KeyType::ED25519, &tee_seed);
     let tee_pk = tee_sk.public_key();
-    println!("\n[2/6] derived TEE keypair (seed = {})", tee_seed);
+    println!("\n[2/5] derived TEE keypair (seed = {})", tee_seed);
     println!("  pubkey: {}", tee_pk.to_string());
 
     // === STEP 3: atomic deploy ===
     let vault_subname = format!("vault-{}", suffix);
     let vault_id: near_workspaces::AccountId = format!("{}.{}", vault_subname, parent_id).parse()?;
-    println!("\n[3/6] atomic deploy of {}", vault_id);
+    println!("\n[3/5] atomic deploy of {}", vault_id);
 
     // near-workspaces does create+deploy+init sequentially, but each
     // chunk is itself a single transaction signed by the parent. The
@@ -187,45 +186,11 @@ async fn testnet_full_lifecycle() -> Result<()> {
 
     let state: Value = worker.view(&vault_id, "get_state").await?.json()?;
     print_state("vault state after deploy", &state);
-    let registered = state["registered_tee_keys"].as_array().unwrap();
-    assert_eq!(registered.len(), 0, "fresh vault has no registered TEE keys yet");
     assert_eq!(state["unlocked"], false);
     assert!(state["recovery"].is_null());
 
-    // === STEP 4: propose_tee_key happy path ===
-    println!("\n[4/6] propose_tee_key happy path");
-    let extra_seed = format!("vault-testnet-extra-{}", suffix);
-    let extra_sk = SecretKey::from_seed(KeyType::ED25519, &extra_seed);
-    let extra_pk = extra_sk.public_key();
-    println!("  approving {} in DAO...", extra_pk.to_string());
-
-    parent
-        .call(&dao_id, "approve_keystore")
-        .args_json(json!({ "public_key": extra_pk.to_string() }))
-        .max_gas()
-        .transact()
-        .await?
-        .into_result()
-        .context("dao.approve_keystore")?;
-
-    parent
-        .call(&vault_id, "propose_tee_key")
-        .args_json(json!({ "public_key": extra_pk.to_string() }))
-        .max_gas()
-        .transact()
-        .await?
-        .into_result()
-        .context("vault.propose_tee_key")?;
-
-    let state: Value = worker.view(&vault_id, "get_state").await?.json()?;
-    print_state("vault state after propose_tee_key", &state);
-    assert_eq!(state["registered_tee_keys"].as_array().unwrap().len(), 1);
-    let pk_on_vault: PublicKey = extra_pk.to_string().parse()?;
-    let view = vault.as_account().view_access_key(&pk_on_vault).await?;
-    println!("  ✓ extra TEE key is on-chain, permission: {:?}", view.permission);
-
-    // === STEP 5: unilateral recovery ===
-    println!("\n[5/6] unilateral recovery (initiate → wait {} s → finalize)", RECOVERY_DELAY_WAIT_SECS);
+    // === STEP 4: unilateral recovery ===
+    println!("\n[4/5] unilateral recovery (initiate → wait {} s → finalize)", RECOVERY_DELAY_WAIT_SECS);
     parent
         .call(&vault_id, "unilateral_initiate_recovery")
         .args_json(json!({}))
@@ -259,8 +224,8 @@ async fn testnet_full_lifecycle() -> Result<()> {
     assert_eq!(state["unlocked"], true);
     assert!(state["recovery"].is_null());
 
-    // === STEP 6: parent regains control ===
-    println!("\n[6/6] unlocked_add_key with parent's full-access key");
+    // === STEP 5: parent regains control ===
+    println!("\n[5/5] unlocked_add_key with parent's full-access key");
     let parent_seed = format!("vault-testnet-parent-fa-{}", suffix);
     let parent_sk_new = SecretKey::from_seed(KeyType::ED25519, &parent_seed);
     let parent_pk_new = parent_sk_new.public_key();

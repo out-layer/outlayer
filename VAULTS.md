@@ -85,7 +85,11 @@ The CLI calls two coordinator endpoints around the deploy:
    The keystore re-runs its vault checks (`vault_verifier.rs`: not
    banned, code hash approved, exactly one access key and it is the
    `request_master` function-call key, `unlocked == false`, no
-   recovery in flight, expected `keystore_dao`) and submits
+   recovery in flight, expected `keystore_dao`, both that access
+   key and `initial_tee_key` are the key the keystore derives for the
+   vault, `parent` is the account the vault is a sub-account of, and the
+   exit window is within the contract's bounds with no lowering pending;
+   the vault account is read at one final block) and submits
    `mark_vault_verified` on the DAO contract.
 
 `outlayer vault resume <vault>` re-runs step 2 idempotently. Custody
@@ -178,10 +182,10 @@ comes only from the vault's recovery
   cannot add keys, deploy code, transfer funds, or call any other
   method. The parent holds **no key on the vault account**.
 - The approved contract has no method that deploys code, and adds
-  keys only in `callback_add_tee_key` (DAO-approved keystore keys,
-  function-call on `request_master` only, max 32) and in the
-  recovery swap / `unlocked_add_key` (parent, after unlock). Audit
-  checklist: `vault-contract/src/lib.rs` module doc.
+  keys only in the recovery swap and `unlocked_add_key` (parent, after
+  unlock): while the vault is locked its one TEE key is the one the
+  deploy installed. Audit checklist: `vault-contract/src/lib.rs`
+  module doc.
 - Every derivation of the per-vault master is a transaction on the
   customer's own vault account, visible in its history.
 - The only paths from "deployed, verified" to "parent-controlled" are
@@ -269,7 +273,7 @@ the keystore's `/admin/ban-vault` (which submits
 and is refused by the serving gate; `unban_vault` is DAO-member-only.
 
 The same monitor forwards vault log events (`recovery_*`,
-`exit_window_set_*`, `vault_tee_key_added`, …), each re-checked against
+`exit_window_set_*`, …), each re-checked against
 RPC, to the coordinator's `/internal/vault-event`, and on
 `recovery_finalized_*` asks the keystore to evict that vault's master.
 The serving gate refuses an unlocked vault on its own; eviction only
@@ -298,8 +302,7 @@ Parent     → vault.finalize_recovery(new_parent_pubkey)
               ↓ is_ceased() re-checked; if the DAO revoked cessation,
               ↓ the recovery is cleared and the vault stays locked
               ↓ else: atomic batch on the vault account —
-              ↓   DeleteKey(initial_tee_key), DeleteKey(each registered TEE key),
-              ↓   AddFullAccessKey(new_parent_pubkey)
+              ↓   DeleteKey(initial_tee_key), AddFullAccessKey(new_parent_pubkey)
               ↓ callback_after_swap: unlocked = true, recovery = None
 ```
 
@@ -340,6 +343,17 @@ Common rules (both triggers):
 
 `unlocked_add_key` adds further keys after unlock (parent only).
 
+## Vault versions
+
+A vault runs the code hash it was deployed with, for good, and this
+document describes the newest approved one. Some approved hashes — `v1.1`
+on mainnet — also carry `propose_tee_key`: anyone may add a keystore key
+the DAO approves at that moment as a further function-call key on
+`request_master` (at most 32; the parent removes all but the last with
+`clear_unused_tee_keys`). Such a vault logs `vault_tee_key_added`, and its
+recovery swap deletes those keys together with `initial_tee_key`. The
+keystore signs with none of them.
+
 ## Governance
 
 The DAO's vault-version registry is quorum-gated:
@@ -367,9 +381,6 @@ contract itself.
   refunded), and the keystore re-derives the master after every
   keystore restart, because the cache lives in enclave memory. A vault
   that cannot cover the prepayment cannot derive its master; top it up.
-- **TEE key cap:** `MAX_REGISTERED_TEE_KEYS = 32`. `propose_tee_key` is
-  permissionless but accepts only DAO-approved keystore keys; the
-  parent can free slots with `clear_unused_tee_keys`.
 - **Webhooks:** `POST /customer/register` takes `webhook_url`. The
   coordinator sends `vault_registered` and `vault_verified` itself;
   on-chain transitions (`recovery_initiated_*`, `recovery_finalized_*`,

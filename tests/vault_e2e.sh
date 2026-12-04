@@ -235,12 +235,10 @@ S2 — Code update simulation
       itself on boot.
    3. DAO members vote `vote(proposal_id, true, public_key)`, naming the
       keystore's key, until the threshold passes.
-   4. For each existing vault: `outlayer vault status <account>` then
-      anyone calls `propose_tee_key` on the vault with the v2 pubkey.
-   5. The vault contract verifies the new key against
-      `is_keystore_approved` and adds it as a function-call key.
-   6. `outlayer vault verify <account>` should pass with both the v1
-      and v2 TEE keys present in the access-key list.
+   4. Nothing is done on any vault: the v2 keystore derives the same
+      TEE key for each vault from the default master and serves it on
+      the first request. `outlayer vault verify <account>` shows the
+      same single access key as before.
 
 S3 — Recovery happy path (cessation)
    1. DAO members call `keystore-dao.declare_cessation()`.

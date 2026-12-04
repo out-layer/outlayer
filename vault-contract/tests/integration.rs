@@ -4,9 +4,8 @@
 //!
 //! Each test spins up a fresh sandbox, deploys the vault contract and a
 //! mock keystore-dao that exposes the cross-contract surface vault talks
-//! to (`is_keystore_approved`, `is_ceased`). The mock has additional
-//! test-only setters (`set_ceased`, `approve_keystore`, ...) so each
-//! scenario can flip the gates between calls.
+//! to (`is_ceased`). The mock has a test-only setter (`set_ceased`) so each
+//! scenario can flip the gate between calls.
 //!
 //! WASMs are built once at test startup (via `near_workspaces::compile_project`)
 //! and shared across sub-tests through a `tokio::sync::OnceCell`.
@@ -268,17 +267,6 @@ impl Setup {
         Ok(())
     }
 
-    async fn dao_approve_keystore(&self, public_key: &PublicKey) -> Result<()> {
-        self.dao
-            .call("approve_keystore")
-            .args_json(json!({ "public_key": public_key.to_string() }))
-            .max_gas()
-            .transact()
-            .await?
-            .into_result()?;
-        Ok(())
-    }
-
     async fn vault_state(&self) -> Result<Value> {
         let v: Value = self.vault.view("get_state").await?.json()?;
         Ok(v)
@@ -341,189 +329,6 @@ async fn probe_block_timestamp_delta() -> Result<()> {
     eprintln!(
         "PROBE: per-block delta ≈ {:.3}s (avg over 1000-block fast_forward)",
         (d1000 as f64 / 1e9) / 1000.0
-    );
-    Ok(())
-}
-
-// ============================================================
-// propose_tee_key
-// ============================================================
-
-#[tokio::test]
-async fn propose_tee_key_happy_path_adds_function_call_key() -> Result<()> {
-    let s = Setup::new(None).await?;
-    let (_sk, pk) = seeded_key("tee_v1");
-    s.dao_approve_keystore(&pk).await?;
-
-    let outcome = s
-        .vault
-        .call("propose_tee_key")
-        .args_json(json!({ "public_key": pk.to_string() }))
-        .max_gas()
-        .transact()
-        .await?;
-    expect_success(outcome)?;
-
-    // Recorded in vault state...
-    let state = s.vault_state().await?;
-    let registered = state["registered_tee_keys"]
-        .as_array()
-        .expect("registered_tee_keys is array");
-    assert_eq!(registered.len(), 1);
-    assert_eq!(registered[0].as_str().unwrap(), pk.to_string());
-
-    // ...and actually present in the on-chain access-key list.
-    assert!(
-        s.vault_has_access_key(&pk).await?,
-        "TEE function-call key was not added to the vault account"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn propose_tee_key_rejected_when_not_dao_approved() -> Result<()> {
-    let s = Setup::new(None).await?;
-    let (_sk, pk) = seeded_key("not_approved_v1");
-    // Note: DAO does NOT approve this pubkey.
-
-    let outcome = s
-        .vault
-        .call("propose_tee_key")
-        .args_json(json!({ "public_key": pk.to_string() }))
-        .max_gas()
-        .transact()
-        .await?;
-    assert!(
-        outcome.is_failure(),
-        "expected propose_tee_key to fail when key not approved"
-    );
-
-    let state = s.vault_state().await?;
-    assert!(state["registered_tee_keys"].as_array().unwrap().is_empty());
-    assert!(!s.vault_has_access_key(&pk).await?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn propose_tee_key_rejects_duplicate_after_first_success() -> Result<()> {
-    let s = Setup::new(None).await?;
-    let (_sk, pk) = seeded_key("tee_dup");
-    s.dao_approve_keystore(&pk).await?;
-
-    expect_success(
-        s.vault
-            .call("propose_tee_key")
-            .args_json(json!({ "public_key": pk.to_string() }))
-            .max_gas()
-            .transact()
-            .await?,
-    )?;
-
-    let outcome = s
-        .vault
-        .call("propose_tee_key")
-        .args_json(json!({ "public_key": pk.to_string() }))
-        .max_gas()
-        .transact()
-        .await?;
-    assert!(outcome.is_failure(), "duplicate should be rejected");
-    Ok(())
-}
-
-#[tokio::test]
-async fn propose_tee_key_after_dao_revokes_old_key_rejects_new_unapproved_attempt() -> Result<()> {
-    // Scenario: DAO approves pk_a, vault registers it, then DAO revokes
-    // pk_a. A subsequent propose for an unrelated unapproved pk_b must
-    // fail at the cross-contract callback. This is the tightest test of
-    // the callback-side `require!(approved, ...)` branch we can write
-    // without inducing an in-block race that near-sandbox cannot
-    // reproduce. The synchronous "never approved" path is covered by
-    // `propose_tee_key_rejected_when_not_dao_approved`; the *unit* test
-    // `callback_add_tee_key_panics_when_dao_returns_false` in lib.rs
-    // exercises the callback branch directly.
-    let s = Setup::new(None).await?;
-    let (_sk, pk_a) = seeded_key("approved_then_revoked");
-    s.dao_approve_keystore(&pk_a).await?;
-
-    expect_success(
-        s.vault
-            .call("propose_tee_key")
-            .args_json(json!({ "public_key": pk_a.to_string() }))
-            .max_gas()
-            .transact()
-            .await?,
-    )?;
-    assert!(s.vault_has_access_key(&pk_a).await?);
-
-    s.dao
-        .call("revoke_keystore")
-        .args_json(json!({ "public_key": pk_a.to_string() }))
-        .max_gas()
-        .transact()
-        .await?
-        .into_result()?;
-
-    let (_sk, pk_b) = seeded_key("attacker_after_revoke");
-    let outcome = s
-        .vault
-        .call("propose_tee_key")
-        .args_json(json!({ "public_key": pk_b.to_string() }))
-        .max_gas()
-        .transact()
-        .await?;
-    assert!(
-        outcome.is_failure(),
-        "propose for unapproved key after a revoke must fail"
-    );
-    assert!(!s.vault_has_access_key(&pk_b).await?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn propose_tee_key_enforces_max_registered_cap() -> Result<()> {
-    // I-8 coverage: vault refuses TEE-key registration past
-    // MAX_REGISTERED_TEE_KEYS (32). We exercise the cap by stubbing the
-    // vault state directly via `near_workspaces::patch_state` would be
-    // invasive, so we drive the cap via a smaller fixture: deploy with
-    // MAX-1 keys already registered (impossible in current API) — instead
-    // we just verify that the synchronous require! check fires by
-    // submitting 33 distinct approved keys and inspecting the last
-    // outcome. Costs ~30 sandbox tx but proves the cap.
-    //
-    // Performance note: this test does ~32 cross-contract round-trips,
-    // so it's slower than the rest. The cap value (32) is small enough
-    // to do this in real time.
-    let s = Setup::new(None).await?;
-
-    for i in 0..32u32 {
-        let (_sk, pk) = seeded_key(&format!("cap_test_{}", i));
-        s.dao_approve_keystore(&pk).await?;
-        expect_success(
-            s.vault
-                .call("propose_tee_key")
-                .args_json(json!({ "public_key": pk.to_string() }))
-                .max_gas()
-                .transact()
-                .await?,
-        )?;
-    }
-
-    // 33rd key: approve, propose, expect failure with cap message.
-    let (_sk, pk_33) = seeded_key("cap_test_33");
-    s.dao_approve_keystore(&pk_33).await?;
-    let outcome = s
-        .vault
-        .call("propose_tee_key")
-        .args_json(json!({ "public_key": pk_33.to_string() }))
-        .max_gas()
-        .transact()
-        .await?;
-    assert!(outcome.is_failure(), "33rd propose_tee_key must fail at cap");
-    let stderr = format!("{:?}", outcome.failures());
-    assert!(
-        stderr.contains("TEE key limit reached") || stderr.contains("max 32"),
-        "expected cap error message, got: {}",
-        stderr
     );
     Ok(())
 }
@@ -805,6 +610,101 @@ async fn unilateral_full_happy_path_24h_window() -> Result<()> {
     let state_after = s.vault_state().await?;
     assert!(state_after["unlocked"].as_bool().unwrap());
     assert!(state_after["recovery"].is_null());
+    Ok(())
+}
+
+/// The swap takes the TEE key off the account and leaves the parent's key as
+/// the only one that came from the vault's own code.
+#[tokio::test]
+async fn the_recovery_swap_removes_the_tee_key() -> Result<()> {
+    use near_workspaces::types::AccessKey;
+
+    let worker = near_workspaces::sandbox().await?;
+    let root = worker.root_account()?;
+    let dao = root
+        .create_subaccount("dao")
+        .initial_balance(NearToken::from_near(20))
+        .transact()
+        .await?
+        .into_result()?
+        .deploy(mock_dao_wasm().await)
+        .await?
+        .into_result()?;
+    dao.call("new").max_gas().transact().await?.into_result()?;
+    let parent = root
+        .create_subaccount("alice")
+        .initial_balance(NearToken::from_near(50))
+        .transact()
+        .await?
+        .into_result()?;
+    let vault = parent
+        .create_subaccount("vault")
+        .initial_balance(NearToken::from_near(20))
+        .transact()
+        .await?
+        .into_result()?
+        .deploy(vault_wasm().await)
+        .await?
+        .into_result()?;
+
+    let (_, tee_pk) = seeded_key("tee-key");
+    vault
+        .call("new")
+        .args_json(json!({
+            "parent": parent.id(),
+            "keystore_dao": dao.id(),
+            "mpc_contract": "mpc.test.near",
+            "initial_tee_pubkey": tee_pk.to_string(),
+            "initial_exit_window": TEST_UNILATERAL_WINDOW_SECS,
+        }))
+        .max_gas()
+        .transact()
+        .await?
+        .into_result()?;
+    // As a deployed vault stands: the TEE key is the account's only key.
+    vault
+        .as_account()
+        .batch(vault.id())
+        .add_key(
+            tee_pk.clone(),
+            AccessKey::function_call_access(vault.id(), &["request_master"], None),
+        )
+        .delete_key(vault.as_account().secret_key().public_key())
+        .transact()
+        .await?
+        .into_result()?;
+    let keys_of = || async {
+        let keys = vault.as_account().view_access_keys().await?;
+        Ok::<_, anyhow::Error>(keys.into_iter().map(|k| k.public_key.to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(keys_of().await?, vec![tee_pk.to_string()]);
+    let state: Value = vault.view("get_state").await?.json()?;
+    assert_eq!(state["initial_tee_key"], tee_pk.to_string());
+    assert!(state["registered_tee_keys"].as_array().unwrap().is_empty());
+
+    expect_success(
+        parent
+            .call(vault.id(), "unilateral_initiate_recovery")
+            .max_gas()
+            .transact()
+            .await?,
+    )?;
+    fast_forward_secs(&worker, TEST_UNILATERAL_WINDOW_SECS + 30).await?;
+    let parent_pk = test_recovery_pubkey();
+    expect_success(
+        parent
+            .call(vault.id(), "finalize_recovery")
+            .args_json(json!({"new_parent_pubkey": parent_pk.to_string()}))
+            .max_gas()
+            .transact()
+            .await?,
+    )?;
+
+    let state: Value = vault.view("get_state").await?.json()?;
+    assert!(state["unlocked"].as_bool().unwrap());
+    assert!(state["initial_tee_key"].is_null());
+    assert!(state["registered_tee_keys"].as_array().unwrap().is_empty());
+    assert_eq!(keys_of().await?, vec![parent_pk.to_string()], "the parent's key is the only one left");
     Ok(())
 }
 
