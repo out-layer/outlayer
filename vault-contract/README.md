@@ -208,8 +208,9 @@ hex; `approve_vault_version` takes the same hash in base58
 (`Base58CryptoHash`). Default build settings produce mainnet semantics
 (7-day delays, 1-day MIN exit window, 30-day MAX). The committed
 `res/vault_contract.wasm` hashes to
-`G7ktGSeAkG6Q8YKZY3S8AKEYUMk9msdZbuFEGn4qaFJZ`, the version approved on
-`dao.outlayer.near`.
+`48QczRXpNNb4qErdNWAKFyH796JDdY5MApn88FQZFERN` (`v1.2`), the version
+approved on `dao.outlayer.testnet`; `dao.outlayer.near` has `v1.1`,
+`G7ktGSeAkG6Q8YKZY3S8AKEYUMk9msdZbuFEGn4qaFJZ`.
 
 ### Sandbox / testnet QA build
 
