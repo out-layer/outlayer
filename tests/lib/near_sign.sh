@@ -31,14 +31,14 @@ near() {
   command near "${args[@]}"
 }
 
-# A suite that writes `curl … "$RPC_URL" …` would put the keyed URL on curl's
+# A suite that writes `curl … "$RPC_URL" …` would put the URL, key and all, on curl's
 # command line, which `ps` shows to every process on the box. This wrapper
 # takes that argument out and hands the URL to curl as a config line on a
 # file descriptor instead; every other curl call passes through untouched.
 curl() {
   local args=() a url=""
   for a in "$@"; do
-    if [[ -n "${RPC_URL:-}" && "$a" == "$RPC_URL" && "$a" == *apiKey=* ]]; then url=$a; else args+=("$a"); fi
+    if [[ -n "${RPC_URL:-}" && "$a" == "$RPC_URL" ]]; then url=$a; else args+=("$a"); fi
   done
   if [[ -n "$url" ]]; then
     command curl -K <(printf 'url = "%s"\n' "$url") "${args[@]}"
