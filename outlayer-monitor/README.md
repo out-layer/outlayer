@@ -73,7 +73,8 @@ Every flag can be set through its environment variable (`src/main.rs`). Contract
 | `--checkpoint-path` | `OUTLAYER_MONITOR_CHECKPOINT_PATH` | File for last-block persistence (tmp + rename after every block); unset = replay from `--start-block` on restart. **Set this for production** |
 | `--window-blocks` | `OUTLAYER_MONITOR_WINDOW_BLOCKS` | Dedup window. Default 600 (≈10 min) |
 | `--keystore-url` | `OUTLAYER_MONITOR_KEYSTORE_URL` | **Required.** One keystore-worker base URL (one of the coordinator's `KEYSTORE_BASE_URLS`) |
-| `--worker-token` | `OUTLAYER_MONITOR_WORKER_TOKEN` | **Required.** Worker token (its hash in the keystore's `ALLOWED_WORKER_TOKEN_HASHES`); sent as Bearer to the keystore's `/admin/ban-vault`, `/admin/evict-customer` and to the coordinator's `/internal/vault-event` |
+| `--keystore-ops-token` | `OUTLAYER_MONITOR_KEYSTORE_OPS_TOKEN` | **Required.** Ops token (its hash in the keystore's `ALLOWED_OPS_TOKEN_HASHES`); sent as Bearer to the keystore's `/admin/ban-vault` and `/admin/evict-customer` |
+| `--worker-token` | `OUTLAYER_MONITOR_WORKER_TOKEN` | **Required.** Worker token, sent to the coordinator's `/internal/vault-event`. It opens nothing at the keystore |
 | `--auto-ban-enabled` | `OUTLAYER_MONITOR_AUTO_BAN` | Default `false` (alert-only) |
 | `--coordinator-url` | `OUTLAYER_MONITOR_COORDINATOR_URL` | Optional; enables vault-event forwarding when set |
 | `--near-rpc-url` | `OUTLAYER_MONITOR_RPC_URL` | RPC for the cross-check. Default `https://rpc.mainnet.fastnear.com` / `https://rpc.testnet.fastnear.com` — the same provider as neardata, so set a different one for real isolation |
@@ -101,6 +102,7 @@ Once confirmed, pass `--auto-ban-enabled` (or `OUTLAYER_MONITOR_AUTO_BAN=true`):
 OUTLAYER_MONITOR_START_BLOCK=190000000 \
 OUTLAYER_MONITOR_CHECKPOINT_PATH=/var/lib/outlayer-monitor/checkpoint \
 OUTLAYER_MONITOR_KEYSTORE_URL=<keystore base URL> \
+OUTLAYER_MONITOR_KEYSTORE_OPS_TOKEN="$OPS_TOKEN" \
 OUTLAYER_MONITOR_WORKER_TOKEN="$WORKER_TOKEN" \
 OUTLAYER_MONITOR_COORDINATOR_URL=https://api.outlayer.ai \
 OUTLAYER_MONITOR_SLACK_WEBHOOK="$SLACK_URL" \

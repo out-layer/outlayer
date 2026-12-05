@@ -74,7 +74,7 @@ pub trait VaultEventForwarder: Send + Sync {
 pub struct KeystoreActionSink {
     client: Client,
     keystore_base_url: String,
-    worker_token: String,
+    ops_token: String,
     /// Launch posture: alert-only by default, no ban/evict actions
     /// taken. Flip via config once real-world data confirms the
     /// detector's false-positive rate is acceptable.
@@ -82,7 +82,7 @@ pub struct KeystoreActionSink {
 }
 
 impl KeystoreActionSink {
-    pub fn new(keystore_base_url: String, worker_token: String, auto_ban_enabled: bool) -> Self {
+    pub fn new(keystore_base_url: String, ops_token: String, auto_ban_enabled: bool) -> Self {
         Self {
             client: Client::builder()
                 // 90s timeout (was 30s, too tight). The keystore's
@@ -98,7 +98,7 @@ impl KeystoreActionSink {
                 .build()
                 .expect("reqwest client"),
             keystore_base_url,
-            worker_token,
+            ops_token,
             auto_ban_enabled,
         }
     }
@@ -137,7 +137,7 @@ impl ActionSink for KeystoreActionSink {
         let resp = self
             .client
             .post(format!("{}/admin/ban-vault", self.keystore_base_url))
-            .bearer_auth(&self.worker_token)
+            .bearer_auth(&self.ops_token)
             .json(&ban_body)
             .send()
             .await
@@ -182,7 +182,7 @@ impl ActionSink for KeystoreActionSink {
         let resp = self
             .client
             .post(format!("{}/admin/evict-customer", self.keystore_base_url))
-            .bearer_auth(&self.worker_token)
+            .bearer_auth(&self.ops_token)
             .json(&evict_body)
             .send()
             .await
@@ -214,7 +214,7 @@ impl ActionSink for KeystoreActionSink {
         let resp = self
             .client
             .post(format!("{}/admin/evict-customer", self.keystore_base_url))
-            .bearer_auth(&self.worker_token)
+            .bearer_auth(&self.ops_token)
             .json(&body)
             .send()
             .await
@@ -827,6 +827,67 @@ mod tests {
         handle_verdict(v, &sink, &alerter).await.unwrap();
         assert_eq!(bans.load(Ordering::SeqCst), 1);
         assert_eq!(alerts.load(Ordering::SeqCst), 1);
+    }
+
+    /// A keystore that answers 200 to everything and records each request's
+    /// path and bearer.
+    fn recording_keystore() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                // The head and the body: read until the declared length is in.
+                loop {
+                    let Ok(n) = stream.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&data);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if data.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&data).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let bearer = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("authorization: Bearer ").or_else(|| l.strip_prefix("Authorization: Bearer ")))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                recorded.lock().unwrap().push((path, bearer));
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            }
+        });
+        (url, seen)
+    }
+
+    /// The keystore's admin routes are opened by the ops token the sink was
+    /// given: that token, and no other, goes with a ban and with each evict.
+    #[tokio::test]
+    async fn the_keystore_is_sent_the_ops_token() {
+        let (url, seen) = recording_keystore();
+        let sink = KeystoreActionSink::new(url, "ops-token".into(), true);
+        sink.ban_and_evict(&rcpt("v.alice.near", "near", 1, "t1"), &rcpt("v.alice.near", "near", 5, "t2")).await.unwrap();
+        sink.evict_on_recovery_finalize("v.alice.near", "unilateral").await.unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        let paths: Vec<&str> = seen.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["/admin/ban-vault", "/admin/evict-customer", "/admin/evict-customer"]);
+        assert!(seen.iter().all(|(_, bearer)| bearer == "ops-token"), "{seen:?}");
     }
 
     #[tokio::test]

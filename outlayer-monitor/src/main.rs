@@ -76,12 +76,16 @@ struct Cli {
     #[arg(long, env = "OUTLAYER_MONITOR_KEYSTORE_URL")]
     keystore_url: String,
 
-    /// Worker token authorised to call `/admin/ban-vault` and
-    /// `/admin/evict-customer`. Same shape as
-    /// `KEYSTORE_AUTH_TOKEN` on a worker (worker-side hash must be
-    /// in `ALLOWED_WORKER_TOKEN_HASHES`).
+    /// Worker token sent to the coordinator's `/internal/vault-event`
+    /// (an active worker token there). It opens nothing at the keystore.
     #[arg(long, env = "OUTLAYER_MONITOR_WORKER_TOKEN")]
     worker_token: String,
+
+    /// The keystore's ops token (its hash in the keystore's
+    /// `ALLOWED_OPS_TOKEN_HASHES`): what opens `/admin/ban-vault` and
+    /// `/admin/evict-customer`. A worker's token does not.
+    #[arg(long, env = "OUTLAYER_MONITOR_KEYSTORE_OPS_TOKEN")]
+    keystore_ops_token: String,
 
     /// Launch posture: alert-only by default. Pass
     /// `--auto-ban-enabled` once real-world data confirms the
@@ -233,7 +237,7 @@ async fn main() -> Result<()> {
             checkpoint_path: cli.checkpoint_path.clone(),
         });
         let actions =
-            KeystoreActionSink::new(cli.keystore_url, cli.worker_token.clone(), cli.auto_ban_enabled);
+            KeystoreActionSink::new(cli.keystore_url, cli.keystore_ops_token.clone(), cli.auto_ban_enabled);
         let forwarder = cli.coordinator_url.clone().map(|url| {
             CoordinatorVaultEventForwarder::new(
                 url,
