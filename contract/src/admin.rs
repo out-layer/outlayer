@@ -281,7 +281,7 @@ impl Contract {
     pub fn emergency_cancel_execution(&mut self, request_id: u64) {
         self.assert_owner();
 
-        if let Some(request) = self.pending_requests.remove(&request_id) {
+        if let Some(request) = self.take_pending_request(request_id) {
             // Refund payment to payer
             near_sdk::Promise::new(request.payer_account_id.clone())
                 .transfer(NearToken::from_yoctonear(request.payment));
@@ -343,7 +343,7 @@ impl Contract {
         let mut cancelled = 0;
 
         for request_id in request_ids {
-            if let Some(request) = self.pending_requests.remove(&request_id) {
+            if let Some(request) = self.take_pending_request(request_id) {
                 near_sdk::Promise::new(request.payer_account_id.clone())
                     .transfer(NearToken::from_yoctonear(request.payment));
 
@@ -380,7 +380,7 @@ impl Contract {
         let mut cleared = 0;
 
         for request_id in ids {
-            if let Some(request) = self.pending_requests.remove(&request_id) {
+            if let Some(request) = self.take_pending_request(request_id) {
                 // Refund payment to payer
                 near_sdk::Promise::new(request.payer_account_id.clone())
                     .transfer(NearToken::from_yoctonear(request.payment));

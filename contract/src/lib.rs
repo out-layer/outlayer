@@ -16,6 +16,7 @@ mod governance;
 mod migration;
 mod payment;
 mod projects;
+mod purchases;
 mod refunds;
 mod secrets;
 mod top_ups;
@@ -235,6 +236,10 @@ enum StorageKey {
     TopUpSeq,
     // The oldest top-up sequence number whose record may still be held.
     TopUpPruneCursor,
+    // The subscriptions sold on each payment key (PaymentKeyId -> records).
+    SubscriptionPurchases,
+    // The next subscription sale's sequence number.
+    SubscriptionPurchaseSeq,
 }
 
 /// What the sweep and the stale checks need of a pending request, kept apart
@@ -262,6 +267,17 @@ pub(crate) fn request_meta() -> LookupMap<u64, RequestMeta> {
 /// the sweep with the request's `RequestMeta`.
 pub(crate) fn request_signer() -> LookupMap<u64, AccountId> {
     LookupMap::new(StorageKey::RequestSigner)
+}
+
+impl Contract {
+    /// Ends a pending request: removes it, and its `RequestMeta` and signer
+    /// with it, whichever path ends it. `None` when it was not pending.
+    pub(crate) fn take_pending_request(&mut self, request_id: u64) -> Option<ExecutionRequest> {
+        let request = self.pending_requests.remove(&request_id)?;
+        request_meta().remove(&request_id);
+        request_signer().remove(&request_id);
+        Some(request)
+    }
 }
 
 /// Execution source - GitHub repo, pre-compiled WASM URL, or project reference

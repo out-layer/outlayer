@@ -1224,6 +1224,9 @@ impl Contract {
             nonce
         );
 
+        // What the coordinator grants this sale by (`get_subscription_purchases`).
+        crate::purchases::record_purchase(&owner, nonce, plan.index, amount.0, &payer);
+
         self.emit_system_event(SystemEvent::SubscriptionPurchased {
             owner: owner.clone(),
             nonce,

@@ -298,6 +298,7 @@ near call outlayer.testnet set_pricing '{"base_fee": "1000000000000000000000"}' 
 | `is_paused()` | `bool` |
 | `get_payment_token_contract()` | The configured stablecoin, or `null` |
 | `get_subscription_plans()` | The whole plan list, withdrawn plans included |
+| `get_subscription_purchases(owner, nonce)` | `[{seq, plan, paid_usd, payer, sold_at}]` — the subscriptions sold on the payment key in the last 30 days (older ones go at the key's next sale). The coordinator grants a sale only as recorded here, once per `seq` |
 | `get_project_pricing(project_id)` | The project's price list, or `null` |
 | `get_project_max_price(project_id)` | The most one call can cost; `"0"` when unpriced |
 | `get_priced_projects(from_index?, limit?)` / `get_priced_project_count()` | Priced project ids (default 100, at most 500 per page) |

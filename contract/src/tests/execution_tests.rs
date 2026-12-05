@@ -938,16 +938,38 @@ mod input_storage_and_callback_tests {
         assert_eq!((status.project_id, status.code_wasm_hash), (None, None));
         assert!(c.get_request_status(1).is_none(), "no such request");
 
-        // Settled: the view stops answering at once, and the sweep drops the row.
+        // Settled: the view stops answering, and the rows kept beside the
+        // request go with it.
         let mut ctx = get_context(accounts(4), NearToken::from_yoctonear(0));
         ctx.block_height(STALE_AFTER_BLOCKS + 1);
         testing_env!(ctx.build());
         assert_eq!(c.cancel_stale_executions(vec![0]), 1);
         assert!(c.get_request_status(0).is_none());
-        assert!(request_signer().get(&0).is_some(), "the row waits for the sweep");
-        c.sweep_stale();
         assert!(request_signer().get(&0).is_none());
         assert!(request_meta().get(&0).is_none());
+    }
+
+    /// Every admin path that ends a request takes its meta and its signer
+    /// with it, as the callback and the stale cancel do.
+    #[test]
+    fn every_end_of_a_request_takes_its_rows_with_it() {
+        let mut c = setup_contract();
+        let estimate = c.estimate_execution_cost(None, None, None).0;
+        for _ in 0..3 {
+            request_with(&mut c, estimate * 2, None);
+        }
+        let rows_of = |id: u64| (request_meta().get(&id).is_some(), request_signer().get(&id).is_some());
+        assert_eq!(rows_of(0), (true, true));
+
+        testing_env!(get_context(accounts(0), NearToken::from_yoctonear(0)).build());
+        c.emergency_cancel_execution(0);
+        assert_eq!(rows_of(0), (false, false));
+        testing_env!(get_context(accounts(0), NearToken::from_yoctonear(0)).build());
+        c.cancel_pending_requests(vec![1]);
+        assert_eq!(rows_of(1), (false, false));
+        testing_env!(get_context(accounts(0), NearToken::from_yoctonear(0)).build());
+        c.clear_all_pending_requests(None, None);
+        assert_eq!(rows_of(2), (false, false));
     }
 
     /// What the coordinator holds a relayed request to, for each kind of
@@ -1281,9 +1303,12 @@ mod input_storage_and_callback_tests {
         let expected = c.calculate_cost(&burned);
         assert!(expected > c.base_fee && expected < quoted, "a meaningful middle: {expected}");
 
+        assert!(request_meta().get(&0).is_some() && request_signer().get(&0).is_some());
         settle_with(&mut c, 0, failed(burned));
         assert_eq!(transfers(), vec![(accounts(1), quoted - expected)]);
         assert_eq!(c.total_fees_collected, expected);
+        // Settled by its callback: the rows kept beside it go with it.
+        assert!(request_meta().get(&0).is_none() && request_signer().get(&0).is_none());
     }
 
     /// A failure before the guest ran arrives with nothing burned and costs

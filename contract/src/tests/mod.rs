@@ -1155,6 +1155,59 @@ mod subscription_purchase_path_tests {
         c.ft_on_transfer(accounts(2), U128(amount), msg);
     }
 
+    /// Each sale is recorded under its key with its own number, the plan and
+    /// what was kept; a refused sale records nothing; a key's records older
+    /// than the window go at its next sale.
+    #[test]
+    fn a_sale_is_recorded_under_its_key() {
+        use crate::purchases::PURCHASE_RECORD_TTL_NS;
+        let mut c = shop(true);
+        buy(&mut c, 10_000_000, 0);
+        buy(&mut c, 25_000_000, 0);
+        let sold = c.get_subscription_purchases(accounts(1), 1);
+        let seen: Vec<_> = sold.iter().map(|r| (r.seq, r.plan, r.paid_usd.0, r.payer.clone())).collect();
+        assert_eq!(seen, vec![(0, 0, 10_000_000, accounts(2)), (1, 0, 25_000_000, accounts(2))]);
+        assert!(c.get_subscription_purchases(accounts(1), 2).is_empty(), "another key sold nothing");
+
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buy(&mut c, 1, 0)));
+        assert!(refused.is_err(), "too little for the plan");
+        assert_eq!(c.get_subscription_purchases(accounts(1), 1).len(), 2);
+
+        // A sale inside the window keeps the key's records; one past it drops
+        // those older than the window, and keeps the younger.
+        let buy_at = |c: &mut Contract, at: u64| {
+            testing_env!(ctx(token()).block_timestamp(at).build());
+            let msg = serde_json::to_string(&FtTransferAction::BuySubscription { nonce: 1, owner: Some(accounts(1)), plan: 0 }).unwrap();
+            c.ft_on_transfer(accounts(2), U128(10_000_000), msg);
+        };
+        let seqs = |c: &Contract| c.get_subscription_purchases(accounts(1), 1).iter().map(|r| r.seq).collect::<Vec<_>>();
+        let first = sold[0].sold_at;
+        buy_at(&mut c, first + PURCHASE_RECORD_TTL_NS - 1);
+        assert_eq!(seqs(&c), vec![0, 1, 2]);
+        buy_at(&mut c, first + PURCHASE_RECORD_TTL_NS);
+        assert_eq!(seqs(&c), vec![2, 3]);
+    }
+
+    /// A key takes at most `MAX_PURCHASES_PER_KEY` sales within the window;
+    /// one more is refused, and is taken again once the window has passed.
+    #[test]
+    fn a_key_takes_a_bounded_number_of_sales_per_window() {
+        use crate::purchases::{MAX_PURCHASES_PER_KEY, PURCHASE_RECORD_TTL_NS};
+        let mut c = shop(true);
+        for _ in 0..MAX_PURCHASES_PER_KEY {
+            buy(&mut c, 10_000_000, 0);
+        }
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buy(&mut c, 10_000_000, 0)));
+        assert!(refused.is_err());
+        assert_eq!(c.get_subscription_purchases(accounts(1), 1).len(), MAX_PURCHASES_PER_KEY);
+
+        let later = c.get_subscription_purchases(accounts(1), 1)[0].sold_at + PURCHASE_RECORD_TTL_NS;
+        testing_env!(ctx(token()).block_timestamp(later).build());
+        let msg = serde_json::to_string(&FtTransferAction::BuySubscription { nonce: 1, owner: Some(accounts(1)), plan: 0 }).unwrap();
+        c.ft_on_transfer(accounts(2), U128(10_000_000), msg);
+        assert_eq!(c.get_subscription_purchases(accounts(1), 1).len(), 1);
+    }
+
     /// The whole point of the on-chain path: a purchase emits an EVENT and
     /// touches no encrypted blob. No yield, no worker, no keystore — which is
     /// why this is simpler than a top-up rather than a variation on it.

@@ -501,7 +501,7 @@ impl Contract {
         #[callback_result] response: Result<ExecutionResponse, PromiseError>,
     ) {
         // Remove the pending request and check if output was submitted separately
-        if let Some(request) = self.pending_requests.remove(&request_id) {
+        if let Some(request) = self.take_pending_request(request_id) {
             self.total_executions += 1;
 
             match response {
@@ -915,7 +915,8 @@ impl Contract {
         while cursor < self.next_request_id && looks < SWEEP_MAX_LOOKS && settled < SWEEP_MAX_SETTLED {
             looks += 1;
             if !self.pending_requests.contains_key(&cursor) {
-                // Settled already: its meta and its signer go with the cursor.
+                // Settled already: whatever is still kept beside it goes with
+                // the cursor.
                 metas.remove(&cursor);
                 signers.remove(&cursor);
                 cursor += 1;
@@ -954,7 +955,7 @@ impl Contract {
         // Removal is what makes this safe to pay out. It is the same single
         // token `on_execution_response` claims, so a request is settled here or
         // there, never in both.
-        if let Some(stale_request) = self.pending_requests.remove(&request_id) {
+        if let Some(stale_request) = self.take_pending_request(request_id) {
             let charge = if stale_request.output_submitted {
                 self.estimate_cost(&stale_request.resource_limits)
             } else {
@@ -1043,7 +1044,7 @@ impl Contract {
     /// That count said five when this was written, and it was wrong: the two
     /// BULK admin paths were missed, and each destroyed a caller's stablecoin
     /// while dutifully returning their NEAR. An enumeration in a comment is not
-    /// a guard. What to check when adding a caller is `pending_requests.remove`
+    /// a guard. What to check when adding a caller is `take_pending_request`
     /// — the operation that ends a request is the one that owes the money back. A path that forgets is
     /// invisible from the outside: the tokens stay on the contract with no
     /// ledger row pointing at them, so no balance anyone can read ever says
