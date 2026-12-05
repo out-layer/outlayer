@@ -16,6 +16,8 @@ pub struct Seen {
     pub body: serde_json::Value,
     /// The `X-TEE-Session` header, if the request carried one.
     pub tee_session: Option<String>,
+    /// The `X-Job-Ticket` header, if the request carried one.
+    pub job_ticket: Option<String>,
 }
 
 /// A running fake server.
@@ -44,8 +46,8 @@ where
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let Some((path, body, tee_session)) = read_request(&mut stream) else { continue };
-            recorded.lock().expect("seen lock").push(Seen { path: path.clone(), body: body.clone(), tee_session });
+            let Some((path, body, tee_session, job_ticket)) = read_request(&mut stream) else { continue };
+            recorded.lock().expect("seen lock").push(Seen { path: path.clone(), body: body.clone(), tee_session, job_ticket });
             let (code, reply) = respond(&path, &body);
             let response = format!(
                 "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -58,8 +60,8 @@ where
 }
 
 /// Read one request: the request line's path, the JSON body sized by
-/// `Content-Length`, and the `X-TEE-Session` header.
-fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, serde_json::Value, Option<String>)> {
+/// `Content-Length`, and the `X-TEE-Session` and `X-Job-Ticket` headers.
+fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, serde_json::Value, Option<String>, Option<String>)> {
     let mut data = Vec::new();
     let mut buf = [0u8; 8192];
     let header_end = loop {
@@ -82,6 +84,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, serde_json:
     };
     let content_length = header("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let tee_session = header("x-tee-session");
+    let job_ticket = header("x-job-ticket");
     while data.len() < header_end + content_length {
         let n = stream.read(&mut buf).ok()?;
         if n == 0 {
@@ -95,7 +98,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, serde_json:
     } else {
         serde_json::from_slice(body_bytes).ok()?
     };
-    Some((path, body, tee_session))
+    Some((path, body, tee_session, job_ticket))
 }
 
 /// A storage config for account `agent.near` in project `p-test`, talking to
@@ -111,6 +114,7 @@ pub fn config(coordinator: &FakeServer, keystore: &FakeServer) -> StorageConfig 
         account_id: "agent.near".to_string(),
         keystore_tee_session_id: None,
         coordinator_tee_session_id: Some("coordinator-test-session".to_string()),
+        job_ticket: None,
     }
 }
 

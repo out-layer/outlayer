@@ -241,8 +241,11 @@ pub struct TasksRun {
     /// The manifest says `"tasks": true`.
     pub declared: bool,
     /// The task key; present when the run named a row of its own project and
-    /// the row opened.
+    /// the row opened for its owner or for an account it names.
     pub grant: Option<TaskGrant>,
+    /// The row the run named exists and opened. With no task key beside it,
+    /// the row admitted the run by a rule that names no account.
+    pub row_opened: bool,
     /// This run: the call's id over HTTPS, `req-{request id}` on chain.
     pub run: String,
     pub project_id: Option<String>,
@@ -254,10 +257,14 @@ pub struct TasksRun {
     /// when it named several.
     pub owner: Option<String>,
     pub profile: Option<String>,
-    /// The other rows the run named and the keystore opened, in order, each
-    /// with its own task key: a task may be opened for any of their owners
-    /// (`open-for`).
+    /// The other rows the run named and the keystore opened with a task key,
+    /// in order: a task may be opened for any of their owners (`open-for`).
     pub other_rows: Vec<RowGrant>,
+    /// Every row the run named beyond the first, `(owner, profile)` in the
+    /// call's order, whether or not it came with a task key: what a task's
+    /// voucher names as the call's rows, which the coordinator compares with
+    /// the call's own list.
+    pub other_named: Vec<(String, String)>,
     /// The operation the call names in its input, read by the host from the
     /// same bytes the contract priced; none when the input names none. A
     /// task is answered in the operation it names, and this is the host's
@@ -358,6 +365,8 @@ mod tests {
         let run = TasksRun {
             declared: true,
             grant: Some(TaskGrant::new(Zeroizing::new([7u8; 32]), true)),
+            row_opened: true,
+            other_named: Vec::new(),
             run: "run-a".to_string(),
             project_id: Some("a.testnet/app".to_string()),
             project_uuid: Some("p0000000000000001".to_string()),

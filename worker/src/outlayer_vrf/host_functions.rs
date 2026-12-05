@@ -34,6 +34,8 @@ pub struct VrfHostState {
     auth_token: String,
     /// TEE session ID (provides actual auth via X-TEE-Session header)
     tee_session_id: Option<String>,
+    /// The job's ticket: what tells the keystore whose alpha this is.
+    job_ticket: Option<String>,
     /// Call counter for rate limiting
     call_count: u32,
     /// Max VRF calls per execution
@@ -51,6 +53,7 @@ impl VrfHostState {
         keystore_url: &str,
         auth_token: &str,
         tee_session_id: Option<String>,
+        job_ticket: Option<String>,
     ) -> Self {
         let http_client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -65,6 +68,7 @@ impl VrfHostState {
             keystore_url: keystore_url.to_string(),
             auth_token: auth_token.to_string(),
             tee_session_id,
+            job_ticket,
             call_count: 0,
             max_calls: 10,
         }
@@ -118,6 +122,9 @@ impl near::vrf::api::Host for VrfHostState {
 
         if let Some(ref session_id) = self.tee_session_id {
             request = request.header("X-TEE-Session", session_id.as_str());
+        }
+        if let Some(ref ticket) = self.job_ticket {
+            request = request.header(crate::keystore_client::JOB_TICKET_HEADER, ticket.as_str());
         }
 
         match request.send() {
@@ -208,6 +215,7 @@ mod tests {
             keystore_url: "http://localhost:0".to_string(),
             auth_token: String::new(),
             tee_session_id: None,
+            job_ticket: None,
             call_count: 0,
             max_calls: 10,
         }
@@ -236,5 +244,30 @@ mod tests {
         state.max_calls = 0;
         let (_, _, _, error) = near::vrf::api::Host::generate(&mut state, "seed".to_string());
         assert!(error.contains("rate limit"), "expected rate limit error, got: {}", error);
+    }
+
+    /// What the keystore is sent for one draw: the alpha it will hold to the
+    /// job's ticket — `vrf:{request_id}:{sender}:{seed}` — and the ticket itself.
+    #[test]
+    fn a_draw_sends_the_jobs_alpha_and_ticket_to_the_keystore() {
+        use crate::outlayer_storage::fake_http::serve;
+        use super::near::vrf::api::Host;
+        let keystore = serve(|_, _| (200, r#"{"output_hex":"aa","signature_hex":"bb"}"#.to_string()));
+        let mut host = VrfHostState::new(42, "alice.near", &keystore.url, "token", Some("session".to_string()), Some("payload.signature".to_string()));
+        let (output, signature, alpha, error) = host.generate("seed".to_string());
+        assert_eq!((output.as_str(), signature.as_str(), error.as_str()), ("aa", "bb", ""));
+        assert_eq!(alpha, "vrf:42:alice.near:seed");
+
+        let seen = keystore.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, "/vrf/generate");
+        assert_eq!(seen[0].body["alpha"], "vrf:42:alice.near:seed");
+        assert_eq!(seen[0].job_ticket.as_deref(), Some("payload.signature"));
+        assert_eq!(seen[0].tee_session.as_deref(), Some("session"));
+
+        // A host built for a run with no ticket sends none.
+        let mut bare = VrfHostState::new(42, "alice.near", &keystore.url, "token", None, None);
+        bare.generate("seed".to_string());
+        assert_eq!(keystore.seen()[1].job_ticket, None);
     }
 }

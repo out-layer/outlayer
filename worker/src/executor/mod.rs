@@ -55,6 +55,8 @@ pub struct VrfConfig {
     pub request_id: u64,
     /// Signer account ID (included in alpha for per-user VRF binding)
     pub sender_id: String,
+    /// The job's ticket, sent to the keystore with every VRF request.
+    pub job_ticket: Option<String>,
 }
 
 /// Outbound-network configuration for one execution (§C3).

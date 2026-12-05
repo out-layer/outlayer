@@ -49,7 +49,7 @@
 pub mod client;
 pub mod host_functions;
 #[cfg(test)]
-mod fake_http;
+pub(crate) mod fake_http;
 
 pub use client::{StorageClient, StorageConfig};
 pub use host_functions::{add_storage_to_linker, StorageHostState};

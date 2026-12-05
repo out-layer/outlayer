@@ -36,6 +36,8 @@ pub struct StorageConfig {
     pub keystore_tee_session_id: Option<String>,
     /// The worker's TEE session with the coordinator
     pub coordinator_tee_session_id: Option<String>,
+    /// The job's ticket, sent to the keystore with every storage request.
+    pub job_ticket: Option<String>,
 }
 
 /// The mode a record is stored in.
@@ -136,6 +138,9 @@ impl StorageClient {
             .header("Content-Type", "application/json");
         if let Some(ref session_id) = self.config.keystore_tee_session_id {
             req = req.header("X-TEE-Session", session_id.as_str());
+        }
+        if let Some(ref ticket) = self.config.job_ticket {
+            req = req.header(crate::keystore_client::JOB_TICKET_HEADER, ticket.as_str());
         }
         req
     }
@@ -1156,6 +1161,27 @@ mod tests {
     use super::*;
     use crate::outlayer_storage::fake_http::{bytes_json, config, key_hash, mode_mismatch, serve, untouched_keystore};
     use serde_json::json;
+
+    /// The job's ticket goes to the keystore with every storage request, and
+    /// not to the coordinator, which looks the job up itself.
+    #[test]
+    fn a_keystore_request_carries_the_jobs_ticket_and_a_coordinator_request_does_not() {
+        let coordinator = serve(|_, _| (404, String::new()));
+        let keystore = untouched_keystore();
+        let header = crate::keystore_client::JOB_TICKET_HEADER;
+
+        let mut with_ticket = config(&coordinator, &keystore);
+        with_ticket.job_ticket = Some("payload.signature".to_string());
+        let client = StorageClient::new(with_ticket).unwrap();
+        let to_keystore = client.keystore_request(reqwest::Method::POST, "/storage/decrypt").build().unwrap();
+        assert_eq!(to_keystore.headers().get(header).unwrap(), "payload.signature");
+        let to_coordinator = client.coordinator_request(reqwest::Method::POST, "/storage/get").build().unwrap();
+        assert!(to_coordinator.headers().get(header).is_none());
+
+        let client = StorageClient::new(config(&coordinator, &keystore)).unwrap();
+        let to_keystore = client.keystore_request(reqwest::Method::POST, "/storage/decrypt").build().unwrap();
+        assert!(to_keystore.headers().get(header).is_none());
+    }
 
     fn exists(value: &[u8], stored_key: &[u8], is_encrypted: bool) -> (u16, String) {
         (

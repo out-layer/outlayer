@@ -163,7 +163,8 @@ pub struct RunSecrets {
     pub secrets: Option<std::collections::HashMap<String, String>>,
     /// The run's declared keys, when it asked for any.
     pub keys: Option<crate::executor::RunKeys>,
-    /// The run's task key, when it asked for it and its row opened.
+    /// The run's task key, when it asked for it and its row opened for the
+    /// row's owner or for an account the row names.
     pub task_grant: Option<crate::tasks::TaskGrant>,
 }
 
@@ -429,6 +430,48 @@ impl Reply {
     }
 }
 
+/// Marks a keystore answer of 503: a condition that passes — the contract was
+/// not read this time, or does not hold the row yet at the keystore's final
+/// block, which can be a block behind the event that named it. The same
+/// request is repeated.
+#[derive(Debug)]
+pub struct TryAgainShortly;
+
+impl std::fmt::Display for TryAgainShortly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the keystore could not answer yet")
+    }
+}
+
+impl std::error::Error for TryAgainShortly {}
+
+/// What the keystore answers a payment key's top-up with.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PaymentKeyTopUp {
+    /// The row's blob with the new balance, base64; absent when nothing was added.
+    pub new_encrypted_data: Option<String>,
+    pub new_balance: String,
+    /// SHA-256 of the key, hex: the name the coordinator keeps the key under.
+    pub key_hash: String,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    pub max_per_call: Option<String>,
+    /// The keystore's signed statement of the name and the limits: what the
+    /// coordinator records a key by. Carried to it as it came.
+    #[serde(default)]
+    pub statement: Option<PaymentKeyStatement>,
+}
+
+/// The signer and the signature of a keystore's statement about a payment key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentKeyStatement {
+    pub keystore_public_key: String,
+    pub signature: String,
+}
+
+/// The header a job's ticket travels in, to the keystore.
+pub const JOB_TICKET_HEADER: &str = "X-Job-Ticket";
+
 /// Client for keystore worker API
 ///
 /// Holds every keystore instance the worker may use, in preference order. Requests go to the
@@ -446,6 +489,10 @@ pub struct KeystoreClient {
     /// TEE signing key: with it the worker establishes a session on an instance it has not
     /// talked to yet, and re-establishes one the keystore has forgotten.
     tee_signing_info: Option<Arc<near_crypto::SecretKey>>,
+    /// The ticket of the job this client serves ([`KeystoreClient::for_job`]):
+    /// sent as `X-Job-Ticket` with every request. `None` on the process's own
+    /// client, whose requests (a top-up, a session) belong to no job.
+    job_ticket: Option<Arc<str>>,
 }
 
 /// What a keystore said when it refused: its `error` text, or the body as it
@@ -491,7 +538,20 @@ impl KeystoreClient {
             auth_token,
             http_client: Self::http_client(Duration::from_secs(30)),
             tee_signing_info: None,
+            job_ticket: None,
         })
+    }
+
+    /// This client for one job: its requests carry the job's ticket, which is
+    /// what tells the keystore whose secrets, keys and storage they are for.
+    pub fn for_job(&self, ticket: &str) -> Self {
+        Self { job_ticket: Some(Arc::from(ticket)), ..self.clone() }
+    }
+
+    /// The ticket this client's requests carry, for the run's storage and VRF
+    /// hosts, which call the keystore themselves.
+    pub fn job_ticket(&self) -> Option<&str> {
+        self.job_ticket.as_deref()
     }
 
     fn http_client(timeout: Duration) -> reqwest::Client {
@@ -1016,6 +1076,10 @@ impl KeystoreClient {
     /// Add auth headers: Bearer token + the session held on instance `i`, if any
     fn add_auth_headers(&self, i: usize, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let builder = builder.header("Authorization", format!("Bearer {}", self.auth_token));
+        let builder = match self.job_ticket.as_deref() {
+            Some(ticket) => builder.header(JOB_TICKET_HEADER, ticket),
+            None => builder,
+        };
         match self.instances[i].session() {
             Some(session_id) => builder.header("X-TEE-Session", session_id),
             None => builder,
@@ -1467,17 +1531,12 @@ impl KeystoreClient {
             }
         };
         // The task key comes beside a row that opened, and only there. Asked
-        // for and not answered beside such a row, the keystore predates it.
+        // for and not answered beside such a row, the row admitted this run by
+        // a rule that names no account: the run goes on, and uses no tasks.
         let task_grant = match (keys.task_key, secrets.is_some(), parsed_task_key) {
             (false, _, None) => None,
             (false, _, Some(_)) => anyhow::bail!("The keystore answered with a task key to a request that asked for none"),
-            (true, false, _) => None,
-            (true, true, None) => {
-                return Err(anyhow::Error::new(SigningKeysUnserved).context(
-                    "The keystore answered without the task key this component's tasks need: it predates tasks. \
-                     The run was refused rather than started without them.",
-                ))
-            }
+            (true, false, _) | (true, true, None) => None,
             (true, true, Some(part)) => {
                 let key = part.key.decode32().ok_or_else(|| {
                     anyhow::Error::new(SigningKeysUnserved).context("The keystore's task key is not 32 bytes of hex")
@@ -1486,71 +1545,6 @@ impl KeystoreClient {
             }
         };
         Ok(RunSecrets { secrets, keys: Some(run_keys), task_grant })
-    }
-
-    /// Encrypt data using keystore's derived key
-    ///
-    /// Used for TopUp flow to re-encrypt Payment Key data with updated balance.
-    ///
-    /// # Arguments
-    /// * `seed` - Seed for key derivation (format: "system:payment_key:{owner}:{nonce}")
-    /// * `plaintext` - Raw bytes to encrypt
-    ///
-    /// # Returns
-    /// * `Ok(encrypted_base64)` - Base64 encoded encrypted data
-    pub async fn encrypt(
-        &self,
-        seed: &str,
-        plaintext: &[u8],
-        vault_id: Option<&str>,
-    ) -> Result<String> {
-        tracing::info!(
-            seed = %seed,
-            plaintext_len = plaintext.len(),
-            "🔐 Encrypting data via keystore"
-        );
-
-        // Prepare request
-        #[derive(Debug, Serialize)]
-        struct EncryptRequest {
-            seed: String,
-            plaintext_base64: String,
-        }
-
-        #[derive(Debug, Deserialize)]
-        struct EncryptResponse {
-            encrypted_base64: String,
-        }
-
-        let plaintext_base64 = base64::encode(plaintext);
-
-        let reply = self
-            .post_json(
-                "/encrypt",
-                || {
-                    Ok(EncryptRequest {
-                        seed: seed.to_string(),
-                        plaintext_base64: plaintext_base64.clone(),
-                    })
-                },
-                "Encrypt",
-                vault_id,
-            )
-            .await?;
-        if !reply.status.is_success() {
-            anyhow::bail!("Encrypt request failed ({}): {}", reply.status, reply.text());
-        }
-
-        let encrypt_response: EncryptResponse = serde_json::from_slice(&reply.body)
-            .context("Failed to parse encrypt response")?;
-
-        tracing::info!(
-            seed = %seed,
-            encrypted_len = encrypt_response.encrypted_base64.len(),
-            "Successfully encrypted data"
-        );
-
-        Ok(encrypt_response.encrypted_base64)
     }
 
     /// Ask the keystore whether `caller` is the NEAR account of the wallet
@@ -1585,75 +1579,32 @@ impl KeystoreClient {
         Ok(())
     }
 
-    /// Decrypt raw encrypted data using keystore's derived key
+    /// Top up a payment key in the keystore: it reads the key's row from the
+    /// contract, and the blob with the new balance comes back, with the key's
+    /// name, its limits and the keystore's statement of them for the
+    /// coordinator. The key itself stays in the keystore.
     ///
-    /// Used for TopUp flow to decrypt Payment Key data.
-    ///
-    /// # Arguments
-    /// * `seed` - Seed for key derivation (format: "system:payment_key:{owner}:{nonce}")
-    /// * `encrypted_base64` - Base64 encoded encrypted data
-    ///
-    /// # Returns
-    /// * `Ok(plaintext)` - Decrypted bytes
-    pub async fn decrypt_raw(
-        &self,
-        seed: &str,
-        encrypted_base64: &str,
-        vault_id: Option<&str>,
-    ) -> Result<Vec<u8>> {
-        tracing::info!(
-            seed = %seed,
-            encrypted_len = encrypted_base64.len(),
-            "🔓 Decrypting raw data via keystore"
-        );
-
-        // For raw decryption, we need a different approach
-        // The keystore's /decrypt endpoint expects accessor/profile/owner
-        // For Payment Keys, we need to use the System accessor
-
-        // For TopUp, we pass encrypted data directly (from the event)
-        // and keystore decrypts using the seed
+    /// `amount` zero is a key's creation: the answer names the key and carries
+    /// no new blob.
+    pub async fn payment_key_top_up(&self, owner: &str, nonce: u32, amount: &str) -> Result<PaymentKeyTopUp> {
         #[derive(Debug, Serialize)]
-        struct DecryptRawRequest {
-            seed: String,
-            encrypted_base64: String,
-        }
-
-        #[derive(Debug, Deserialize)]
-        struct DecryptRawResponse {
-            plaintext_base64: String,
+        struct TopUpRequest<'a> {
+            owner: &'a str,
+            nonce: u32,
+            amount: &'a str,
         }
 
         let reply = self
-            .post_json(
-                "/decrypt-raw",
-                || {
-                    Ok(DecryptRawRequest {
-                        seed: seed.to_string(),
-                        encrypted_base64: encrypted_base64.to_string(),
-                    })
-                },
-                "Decrypt-raw",
-                vault_id,
-            )
+            .post_json("/payment-key/top-up", || Ok(TopUpRequest { owner, nonce, amount }), "Payment key top-up", None)
             .await?;
-        if !reply.status.is_success() {
-            anyhow::bail!("Decrypt-raw request failed ({}): {}", reply.status, reply.text());
+        if reply.status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(anyhow::Error::new(TryAgainShortly)
+                .context(format!("Payment key top-up failed ({}): {}", reply.status, keystore_reason(&reply))));
         }
-
-        let decrypt_response: DecryptRawResponse = serde_json::from_slice(&reply.body)
-            .context("Failed to parse decrypt-raw response")?;
-
-        let plaintext = base64::decode(&decrypt_response.plaintext_base64)
-            .context("Failed to decode plaintext from base64")?;
-
-        tracing::info!(
-            seed = %seed,
-            plaintext_len = plaintext.len(),
-            "Successfully decrypted raw data"
-        );
-
-        Ok(plaintext)
+        if !reply.status.is_success() {
+            anyhow::bail!("Payment key top-up failed ({}): {}", reply.status, keystore_reason(&reply));
+        }
+        serde_json::from_slice(&reply.body).context("Failed to parse the payment key top-up answer")
     }
 }
 
@@ -1661,10 +1612,6 @@ impl KeystoreClient {
 mod base64 {
     use ::base64::Engine;
     use ::base64::engine::general_purpose::STANDARD;
-
-    pub fn encode<T: AsRef<[u8]>>(input: T) -> String {
-        STANDARD.encode(input)
-    }
 
     pub fn decode<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, ::base64::DecodeError> {
         STANDARD.decode(input)
@@ -1723,7 +1670,7 @@ mod tests {
                         if reject_first && business_calls == 1 {
                             (403, r#"{"error":"TEE session not found"}"#.to_string())
                         } else {
-                            (200, r#"{"encrypted_base64":"Y2lwaGVy"}"#.to_string())
+                            (200, r#"{"new_encrypted_data":"Y2lwaGVy","new_balance":"1","key_hash":"00","project_ids":[],"max_per_call":null}"#.to_string())
                         }
                     }
                 };
@@ -1757,6 +1704,27 @@ mod tests {
         client
     }
 
+    /// A job's client sends the job's ticket with every request; the process's
+    /// own client, whose requests belong to no job, sends none.
+    #[test]
+    fn a_jobs_client_carries_its_ticket_and_the_process_client_none() {
+        let client = client_over(vec!["http://keystore.invalid".to_string()]);
+        let headers = |c: &KeystoreClient| {
+            c.add_auth_headers(0, c.http_client.post("http://keystore.invalid/decrypt")).build().unwrap().headers().clone()
+        };
+
+        assert!(headers(&client).get(JOB_TICKET_HEADER).is_none());
+        assert_eq!(client.job_ticket(), None);
+
+        let job = client.for_job("payload.signature");
+        assert_eq!(headers(&job).get(JOB_TICKET_HEADER).unwrap(), "payload.signature");
+        assert_eq!(job.job_ticket(), Some("payload.signature"));
+        // The job's client is the same client otherwise: the same token, the same instances.
+        assert_eq!(headers(&job).get("Authorization"), headers(&client).get("Authorization"));
+        // And the client it was made from is unchanged.
+        assert!(headers(&client).get(JOB_TICKET_HEADER).is_none());
+    }
+
     /// A URL nothing listens on: bound, then released.
     fn dead_url() -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1776,21 +1744,21 @@ mod tests {
     /// the original call on its own — before this existed, only `/decrypt` recovered and every
     /// other endpoint stayed broken until someone restarted the worker.
     #[tokio::test]
-    async fn encrypt_reestablishes_a_dropped_tee_session_and_succeeds() {
+    async fn a_top_up_reestablishes_a_dropped_tee_session_and_succeeds() {
         let (url, server) = fake_keystore(true);
         let client = client_with_signing_key(url);
 
-        let out = client.encrypt("seed", b"plaintext", None).await;
+        let out = client.payment_key_top_up("a.near", 0, "1").await;
 
         let seen = server.join().expect("server thread");
         assert!(out.is_ok(), "expected recovery, got {out:?}");
         assert_eq!(
             seen,
             vec![
-                "/encrypt".to_string(),
+                "/payment-key/top-up".to_string(),
                 "/tee-challenge".to_string(),
                 "/register-tee".to_string(),
-                "/encrypt".to_string(),
+                "/payment-key/top-up".to_string(),
             ],
             "expected: rejected call, handshake, then the same call again"
         );
@@ -1804,11 +1772,11 @@ mod tests {
         let client = client_with_signing_key(url);
         client.set_aged_session_for_test(0, "old-session", SESSION_RENEW_AFTER);
 
-        let out = client.encrypt("seed", b"plaintext", None).await;
+        let out = client.payment_key_top_up("a.near", 0, "1").await;
 
         let seen = server.join().expect("server thread");
         assert!(out.is_ok(), "got {out:?}");
-        assert_eq!(seen, vec!["/tee-challenge", "/register-tee", "/encrypt"]);
+        assert_eq!(seen, vec!["/tee-challenge", "/register-tee", "/payment-key/top-up"]);
         assert_ne!(client.current_endpoint().1.as_deref(), Some("old-session"));
     }
 
@@ -1820,13 +1788,13 @@ mod tests {
         client.set_aged_session_for_test(0, "old-session", SESSION_RENEW_AFTER);
 
         let (a, b) = tokio::join!(
-            client.encrypt("seed", b"one", None),
-            client.encrypt("seed", b"two", None)
+            client.payment_key_top_up("a.near", 0, "1"),
+            client.payment_key_top_up("a.near", 0, "1")
         );
 
         let seen = server.join().expect("server thread");
         assert!(a.is_ok() && b.is_ok(), "got {a:?} / {b:?}");
-        assert_eq!(seen, vec!["/tee-challenge", "/register-tee", "/encrypt", "/encrypt"]);
+        assert_eq!(seen, vec!["/tee-challenge", "/register-tee", "/payment-key/top-up", "/payment-key/top-up"]);
     }
 
     /// At job start an old session is replaced, a fresh one is left alone: the job is handed a
@@ -1861,7 +1829,7 @@ mod tests {
         client.set_session_for_test(0, "stale-session");
 
         let err = client
-            .encrypt("seed", b"plaintext", None)
+            .payment_key_top_up("a.near", 0, "1")
             .await
             .expect_err("must fail without a way to re-handshake");
         let chain = format!("{err:#}");
@@ -1895,6 +1863,25 @@ mod tests {
             }
         });
         format!("http://{}", addr)
+    }
+
+    /// A keystore's 503 on a top-up is "not yet" — the row is not at its
+    /// final block, or the contract was not read — and is marked so the task
+    /// repeats it; a 400 is its answer.
+    #[tokio::test]
+    async fn a_top_ups_503_is_not_yet_and_its_400_is_an_answer() {
+        let ask = |code: u16| async move {
+            let url = fake_keystore_answering(code, r#"{"error":"the contract holds no payment key a.near:0 at its final block; try again shortly"}"#);
+            KeystoreClient::new(vec![url], "t".to_string())
+                .expect("one url")
+                .payment_key_top_up("a.near", 0, "0")
+                .await
+                .expect_err("a refusal")
+        };
+        let not_yet = ask(503).await;
+        assert!(not_yet.downcast_ref::<TryAgainShortly>().is_some(), "{not_yet:#}");
+        assert!(format!("{not_yet:#}").contains("try again shortly"), "the keystore's reason is kept: {not_yet:#}");
+        assert!(ask(400).await.downcast_ref::<TryAgainShortly>().is_none());
     }
 
     async fn decrypt_against(code: u16, body: &'static str) -> anyhow::Error {
@@ -1955,7 +1942,7 @@ mod tests {
         let (live, server) = fake_keystore_serving(false, 3);
         let client = client_over(vec![dead.clone(), live.clone()]);
 
-        let out = client.encrypt("seed", b"plaintext", None).await;
+        let out = client.payment_key_top_up("a.near", 0, "1").await;
 
         let seen = server.join().expect("server thread");
         assert!(out.is_ok(), "expected the second instance to serve, got {out:?}");
@@ -1964,7 +1951,7 @@ mod tests {
             vec![
                 "/tee-challenge".to_string(),
                 "/register-tee".to_string(),
-                "/encrypt".to_string(),
+                "/payment-key/top-up".to_string(),
             ],
             "expected a handshake on the new instance, then the call"
         );
@@ -1997,7 +1984,7 @@ mod tests {
         let client = client_over(vec!["http://192.0.2.1:8081".to_string(), live.clone()])
             .with_connect_timeout(Duration::from_millis(300));
 
-        let out = client.encrypt("seed", b"plaintext", None).await;
+        let out = client.payment_key_top_up("a.near", 0, "1").await;
 
         let seen = server.join().expect("server thread");
         assert!(out.is_ok(), "expected the live instance to serve, got {out:?}");
@@ -2006,7 +1993,7 @@ mod tests {
             vec![
                 "/tee-challenge".to_string(),
                 "/register-tee".to_string(),
-                "/encrypt".to_string(),
+                "/payment-key/top-up".to_string(),
             ]
         );
         assert_eq!(client.current_endpoint().0, live);
@@ -2024,7 +2011,7 @@ mod tests {
         client.set_session_for_test(0, "session-on-silent");
 
         let err = client
-            .encrypt("seed", b"plaintext", None)
+            .payment_key_top_up("a.near", 0, "1")
             .await
             .expect_err("a silent instance must fail the call");
         let chain = format!("{err:#}");
@@ -2037,7 +2024,7 @@ mod tests {
             "the silent instance must be marked down so the next request goes elsewhere"
         );
 
-        let out = client.encrypt("seed", b"plaintext", None).await;
+        let out = client.payment_key_top_up("a.near", 0, "1").await;
         assert!(out.is_ok(), "the next request must be served by the live instance, got {out:?}");
         assert_eq!(client.current_endpoint().0, live);
 
@@ -2049,7 +2036,7 @@ mod tests {
             vec![
                 "/tee-challenge".to_string(),
                 "/register-tee".to_string(),
-                "/encrypt".to_string(),
+                "/payment-key/top-up".to_string(),
             ]
         );
     }
@@ -2079,11 +2066,11 @@ mod tests {
         let client = client_over(vec![a.clone(), b.clone()]);
 
         let err = client
-            .encrypt("seed", b"plaintext", None)
+            .payment_key_top_up("a.near", 0, "1")
             .await
             .expect_err("nothing to talk to");
         let chain = format!("{err:#}");
-        assert!(chain.contains("Encrypt failed: every keystore instance is unreachable (2 tried"), "{chain}");
+        assert!(chain.contains("Payment key top-up failed: every keystore instance is unreachable (2 tried"), "{chain}");
         // Hostnames stay in the worker log; a job error that reaches the user must not carry them.
         assert!(!chain.contains(&a) && !chain.contains(&b), "instance URLs must not leak: {chain}");
     }
@@ -2097,17 +2084,17 @@ mod tests {
         let client = client_over(vec![first.clone(), dead]);
         client.set_session_for_test(0, "stale-session");
 
-        let out = client.encrypt("seed", b"plaintext", None).await;
+        let out = client.payment_key_top_up("a.near", 0, "1").await;
 
         let seen = server.join().expect("server thread");
         assert!(out.is_ok(), "{out:?}");
         assert_eq!(
             seen,
             vec![
-                "/encrypt".to_string(),
+                "/payment-key/top-up".to_string(),
                 "/tee-challenge".to_string(),
                 "/register-tee".to_string(),
-                "/encrypt".to_string(),
+                "/payment-key/top-up".to_string(),
             ]
         );
         assert_eq!(client.current_endpoint().0, first);
@@ -2465,11 +2452,12 @@ mod signing_key_requests {
     }
 
     #[tokio::test]
-    async fn a_task_key_that_is_missing_malformed_or_unasked_fails_the_run() {
+    async fn a_task_key_that_is_malformed_or_unasked_fails_the_run_and_a_withheld_one_does_not() {
         let opened = format!(r#""secrets":{{"status":"decrypted","plaintext_secrets":"{PLAIN}"}}"#);
-        // A keystore that predates tasks answers the row and nothing else.
-        let e = task_call(200, format!("{{{opened}}}")).await.0.err().expect("unserved");
-        assert!(SigningKeysUnserved::is_unserved(&e) && format!("{e:#}").contains("predates tasks"), "{e:#}");
+        // A row that admitted the run by a rule naming no account comes with
+        // no task key: the run is served its secrets and goes on.
+        let run = task_call(200, format!("{{{opened}}}")).await.0.expect("served");
+        assert!(run.secrets.is_some() && run.task_grant.is_none());
         let short = format!(r#"{{{opened},"task_key":{{"key":"abcd","admitted_by_name":true}}}}"#);
         let e = task_call(200, short).await.0.err().expect("unserved");
         assert!(SigningKeysUnserved::is_unserved(&e), "{e:#}");

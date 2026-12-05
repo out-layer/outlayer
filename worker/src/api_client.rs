@@ -400,6 +400,14 @@ pub struct JobInfo {
     /// Job creation timestamp (unix seconds) - used for attestation V1 format
     #[serde(default)]
     pub created_at: i64,
+    /// The job's ticket for the keystore: sent as `X-Job-Ticket` with every
+    /// keystore request made for this job.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// Why the coordinator issued no ticket. Such a job asks the keystore
+    /// nothing.
+    #[serde(default)]
+    pub ticket_refused: Option<String>,
 }
 
 /// Pricing configuration from coordinator (fetched from NEAR contract)
@@ -1601,6 +1609,7 @@ impl ApiClient {
         key_hash: &str,
         project_ids: &[String],
         max_per_call: Option<&str>,
+        statement: Option<&crate::keystore_client::PaymentKeyStatement>,
     ) -> Result<()> {
         let url = format!("{}/payment-keys/init", self.base_url);
 
@@ -1620,6 +1629,9 @@ impl ApiClient {
             key_hash: String,
             project_ids: Vec<String>,
             max_per_call: Option<String>,
+            /// The keystore's statement of the three fields above: the
+            /// coordinator registers the key by it, not by this worker's word.
+            statement: Option<crate::keystore_client::PaymentKeyStatement>,
         }
 
         let request = InitPaymentKeyRequest {
@@ -1628,6 +1640,7 @@ impl ApiClient {
             key_hash: key_hash.to_string(),
             project_ids: project_ids.to_vec(),
             max_per_call: max_per_call.map(String::from),
+            statement: statement.cloned(),
         };
 
         let response = self.add_auth_headers(self.client.post(&url))
@@ -1857,6 +1870,7 @@ impl ApiClient {
         key_hash: &str,
         project_ids: &[String],
         max_per_call: Option<&str>,
+        statement: Option<&crate::keystore_client::PaymentKeyStatement>,
         data_id: Option<&str>,
     ) -> Result<()> {
         let url = format!("{}/topup/complete", self.base_url);
@@ -1874,6 +1888,8 @@ impl ApiClient {
             key_hash: String,
             project_ids: Vec<String>,
             max_per_call: Option<String>,
+            /// The keystore's statement of the key's name and limits.
+            statement: Option<crate::keystore_client::PaymentKeyStatement>,
             data_id: Option<String>,
         }
 
@@ -1885,6 +1901,7 @@ impl ApiClient {
             key_hash: key_hash.to_string(),
             project_ids: project_ids.to_vec(),
             max_per_call: max_per_call.map(String::from),
+            statement: statement.cloned(),
             data_id: data_id.map(String::from),
         };
 
@@ -3374,7 +3391,7 @@ mod tests {
         let credit = |base_url: String| async move {
             ApiClient::new(base_url, "t".to_string())
                 .unwrap()
-                .complete_topup("a.near", 1, "50000", "50000", "abcdef01", &[], None, Some("d1"))
+                .complete_topup("a.near", 1, "50000", "50000", "abcdef01", &[], None, None, Some("d1"))
                 .await
         };
         credit(coordinator_answering(200, r#"{"success":true,"repeated":false}"#)).await.unwrap();
@@ -3408,5 +3425,23 @@ mod tests {
         assert!(pauses >= Duration::from_secs(90) && pauses <= Duration::from_secs(100), "{pauses:?}");
         let worst = RELAY_ATTEMPT_TIMEOUT * (RELAY_RETRY_DELAYS.len() as u32 + 1) + pauses;
         assert!(worst <= Duration::from_secs(180), "{worst:?}");
+    }
+
+    /// The claim answer's ticket, as the coordinator writes it: present on an
+    /// execute job it could vouch for, absent with a reason on one it could
+    /// not, and absent on a job from a coordinator that names neither.
+    #[test]
+    fn a_claimed_job_carries_its_ticket_or_the_reason_it_has_none() {
+        let job = |extra: serde_json::Value| -> JobInfo {
+            let mut body = serde_json::json!({ "job_id": 7, "job_type": "execute", "allowed": true, "created_at": 1 });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(body).expect("a claimed job")
+        };
+        let ticketed = job(serde_json::json!({ "ticket": "payload.signature" }));
+        assert_eq!((ticketed.ticket.as_deref(), ticketed.ticket_refused.as_deref()), (Some("payload.signature"), None));
+        let refused = job(serde_json::json!({ "ticket_refused": "request_not_pending" }));
+        assert_eq!((refused.ticket.as_deref(), refused.ticket_refused.as_deref()), (None, Some("request_not_pending")));
+        let neither = job(serde_json::json!({}));
+        assert_eq!((neither.ticket, neither.ticket_refused), (None, None));
     }
 }

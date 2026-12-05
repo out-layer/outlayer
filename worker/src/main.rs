@@ -2061,6 +2061,31 @@ async fn handle_compile_job(
     }
 }
 
+/// What a job may ask of the keystore.
+#[derive(Debug, PartialEq, Eq)]
+enum KeystoreUse<'a> {
+    /// The job has a ticket: its keystore client carries it on every request.
+    Ticketed(&'a str),
+    /// The run has no keystore: this worker has none, or the job has no
+    /// ticket and names nothing that needs one.
+    None,
+    /// The job has no ticket and its call names a secret row: the run is
+    /// refused with the coordinator's reason.
+    Refused,
+}
+
+/// The keystore serves a job by its ticket, so a job without one asks it
+/// nothing: a call that names a secret row cannot be served and is refused,
+/// and any other runs with no keystore, storage, VRF or wallet.
+fn keystore_use(keystore_configured: bool, ticket: Option<&str>, names_secret_rows: bool) -> KeystoreUse<'_> {
+    match (keystore_configured, ticket) {
+        (false, _) => KeystoreUse::None,
+        (true, Some(ticket)) => KeystoreUse::Ticketed(ticket),
+        (true, None) if names_secret_rows => KeystoreUse::Refused,
+        (true, None) => KeystoreUse::None,
+    }
+}
+
 /// Handle an execute job
 #[allow(clippy::too_many_arguments)]
 async fn handle_execute_job(
@@ -2099,6 +2124,34 @@ async fn handle_execute_job(
     wasm_cache: Option<&Arc<Mutex<WasmCache>>>, // Local raw-bytes LRU cache (both targets)
 ) -> Result<()> {
     info!("⚙️ Starting execution job_id={}", job.job_id);
+
+    // The keystore serves a job by its ticket: the coordinator's signed word on
+    // whose run this is. This job's client carries it on every request, and so
+    // do the run's storage and VRF hosts. A job the coordinator gave no ticket
+    // (a request from the chain it could not hold to the contract) asks the
+    // keystore nothing: a run that names a secret row is refused here with the
+    // reason, and any other runs with no keystore.
+    let job_keystore = match keystore_use(keystore_client.is_some(), job.ticket.as_deref(), secrets_ref.is_some() || !extra_rows.is_empty()) {
+        KeystoreUse::Ticketed(ticket) => keystore_client.map(|keystore| keystore.for_job(ticket)),
+        KeystoreUse::None => {
+            if keystore_client.is_some() {
+                warn!(
+                    "Job {} has no ticket ({}): it asks the keystore nothing",
+                    job.job_id,
+                    job.ticket_refused.as_deref().unwrap_or("no_ticket")
+                );
+            }
+            None
+        }
+        KeystoreUse::Refused => {
+            let reason = job.ticket_refused.as_deref().unwrap_or("no_ticket");
+            warn!("Job {} has no ticket ({}) and names a secret row: refused", job.job_id, reason);
+            let msg = format!("No secret is opened for this request: the coordinator issued no job ticket for it ({reason}).");
+            report_refusal(api_client, near_client, job, request_id, is_https_call, call_id.map(|s| s.as_str()), msg, Some(api_client::JobStatus::AccessDenied)).await?;
+            return Ok(());
+        }
+    };
+    let keystore_client = job_keystore.as_ref();
 
     // Extract published_url from compile_result (if set by compiler)
     // For compile_only=true: send as result, for compile_only=false: use in compilation_note
@@ -2971,6 +3024,7 @@ async fn handle_execute_job(
     // exist refuses the run, and so does a name set differently by two rows
     // — named by its name and never by a value — so no row shadows another.
     let mut other_rows: Vec<tasks::RowGrant> = Vec::new();
+    let mut other_named: Vec<(String, String)> = Vec::new();
     let user_secrets = if extra_rows.is_empty() {
         user_secrets
     } else {
@@ -2992,6 +3046,7 @@ async fn handle_execute_job(
             let secrets = match result {
                 Ok(run) => match run.secrets {
                     Some(secrets) => {
+                        other_named.push((row.account_id.clone(), row.profile.clone()));
                         if let Some(grant) = run.task_grant {
                             other_rows.push(tasks::RowGrant { owner: row.account_id.clone(), profile: row.profile.clone(), grant });
                         }
@@ -3097,6 +3152,7 @@ async fn handle_execute_job(
     declared_run_keys.tasks = tasks::declared_in(declared_manifest.as_ref()).then(|| tasks::TasksRun {
         declared: true,
         grant: task_grant.take(),
+        row_opened: first_row_opened,
         run: task_run_id.clone(),
         project_id: job.project_id.clone(),
         project_uuid: project_uuid.clone(),
@@ -3105,6 +3161,7 @@ async fn handle_execute_job(
         owner: secrets_ref.map(|r| r.account_id.clone()),
         profile: secrets_ref.map(|r| r.profile.clone()),
         other_rows: std::mem::take(&mut other_rows),
+        other_named: std::mem::take(&mut other_named),
         caller: user_account_id.cloned(),
         predecessor: predecessor_id.map(str::to_string),
         payment_key_nonce: payment_key_nonce.and_then(|nonce| u32::try_from(nonce).ok()),
@@ -3209,6 +3266,7 @@ async fn handle_execute_job(
                 account_id: storage_account_id,
                 keystore_tee_session_id,
                 coordinator_tee_session_id: api_client.tee_session_id(),
+                job_ticket: kc.job_ticket().map(str::to_string),
             })
         }
         (None, _, _) | (_, None, _) => {
@@ -3239,6 +3297,7 @@ async fn handle_execute_job(
                 tee_session_id,
                 request_id,
                 sender_id,
+                job_ticket: kc.job_ticket().map(str::to_string),
             })
         }
         _ => None,
@@ -3305,7 +3364,9 @@ async fn handle_execute_job(
         job.project_id.as_deref(),
         declared_manifest.as_ref(),
     );
-    let wallet_config = wallet_id.map(|wid| {
+    // A job with no ticket has no scope on the coordinator either, which
+    // would refuse every wallet call of its run: such a run gets no wallet.
+    let wallet_config = wallet_id.filter(|_| job.ticket.is_some()).map(|wid| {
         debug!("Wallet enabled for execution: wallet_id={}", wid);
         executor::WalletConfig {
             wallet_id: wid.to_string(),
@@ -4188,6 +4249,7 @@ async fn run_contract_system_callbacks_handler(
                                                 &result.key_hash,
                                                 &result.project_ids,
                                                 result.max_per_call.as_deref(),
+                                                result.statement.as_ref(),
                                                 data_id,
                                             )
                                         },
@@ -4869,268 +4931,110 @@ struct TopUpResult {
     key_hash: String,
     project_ids: Vec<String>,
     max_per_call: Option<String>,
+    /// The keystore's statement of the three fields above.
+    statement: Option<keystore_client::PaymentKeyStatement>,
 }
 
-/// The public name of a payment key, as `payment_keys.key_hash` holds it.
-///
-/// A key's name is the HASH of its key string. Publishing the string itself
-/// would hand out an oracle for guessing it, so the hash is what the row carries
-/// and what every later rule compares against.
-///
-/// `None` when the blob carries no usable `key`. That used to mean an AGENT key
-/// — a key with no string, named after the wallet's account instead — and the
-/// account was substituted here. Those keys are not issued any more: a wallet
-/// pays with a key it owns and presents, like every other caller. So a blob
-/// without a key is not a second kind of key, it is a blob this worker cannot
-/// name, and the caller refuses it rather than inventing a name for a row that
-/// decides who may spend what.
-///
-/// A blob may not claim the answer either way: it is written by the key's owner,
-/// and the only thing it can do here is omit a field.
-fn public_key_name(blob: &serde_json::Value) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    blob.get("key")
-        .and_then(|v| v.as_str())
-        .map(|key| hex::encode(Sha256::digest(key.as_bytes())))
+/// Ask the keystore until it answers: its "not yet" (`TryAgainShortly`, a 503)
+/// is repeated after `pauses[i]`, the `i`-th time; any other failure, and a
+/// "not yet" once the pauses are spent, is the answer.
+async fn ask_until_answered<T, F, Fut>(pauses: &[std::time::Duration], mut ask: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut pauses = pauses.iter();
+    loop {
+        match ask().await {
+            Ok(answer) => return Ok(answer),
+            Err(e) if e.downcast_ref::<keystore_client::TryAgainShortly>().is_some() => match pauses.next() {
+                Some(pause) => {
+                    warn!("The keystore has not answered yet, repeating in {:?}: {:#}", pause, e);
+                    tokio::time::sleep(*pause).await;
+                }
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Process a single TopUp task
 ///
-/// 1. Decrypt current Payment Key data via keystore
-/// 2. Parse JSON and update initial_balance
-/// 3. Re-encrypt via keystore
-/// 4. Call resume_topup on contract
+/// 1. Have the keystore read the key's row from the contract and add the
+///    amount to its sealed blob
+/// 2. Call resume_topup on the contract with the new blob
+///
+/// The key's plaintext never reaches the worker: the keystore answers the new
+/// blob and the key's name and limits, which the coordinator records.
 ///
 /// Returns: tx_hash and new_balance for coordinator notification
 ///
 /// Special case: amount=0 means PaymentKey was just created (store_secrets).
-/// In this case we only decrypt to get key_hash and init the key in coordinator.
-/// No re-encrypt or resume_topup (there's no yield promise to resume).
+/// The key is registered in the coordinator and nothing is resumed (there is
+/// no yield promise to resume).
 async fn process_topup_task(
     keystore_client: &KeystoreClient,
     near_client: &NearClient,
     api_client: &ApiClient,
     task: &api_client::TopUpTaskData,
 ) -> Result<TopUpResult> {
-    // 1. Decrypt current Payment Key data
-    // Seed format: "system:payment_key:{owner}:{nonce}"
-    let seed = format!("system:payment_key:{}:{}", task.owner, task.nonce);
-
-    // Which master this blob was written under, read from the CHAIN.
+    // The keystore reads the key's row from the contract, adds the amount and
+    // seals the blob again: what comes back is the new blob, the key's name and
+    // limits and the keystore's signed statement of them, never the key. The whole payment becomes spendable balance — a top-up converts
+    // nothing into an allowance, which is granted and accounted for by the
+    // coordinator.
     //
-    // A key created by a wallet with a per-customer vault lives under that
-    // vault's master; every other key lives under the default. Taking the
-    // answer from the task instead would let whoever queued it choose the
-    // key-space — and the whole point of a vault is that we cannot.
-    //
-    // A failure here is NOT treated as "no vault": guessing the default for a
-    // vault-bound key would fail to decrypt anyway, but reporting it as a
-    // missing RPC rather than as corrupt data is the difference between an
-    // operator retrying and an operator debugging the wrong thing.
-    let vault_id = near_client
-        .fetch_payment_key_vault(&task.owner, task.nonce)
-        .await
-        .context("Failed to read the payment key's vault binding from the contract")?;
+    // The keystore reads the row at its final block, which may be a block
+    // behind the event that brought this task: a key's creation is relayed the
+    // moment it is final. Its 503 is repeated over the pauses the top-up's
+    // other pre-check uses (`CREDITABLE_RETRY_DELAYS`, about a minute: inside
+    // the contract's yield window); any other failure is an answer.
+    let topped = ask_until_answered(&api_client::CREDITABLE_RETRY_DELAYS, || {
+        keystore_client.payment_key_top_up(&task.owner, task.nonce, &task.amount)
+    })
+    .await
+    .context("Failed to top up the Payment Key in the keystore")?;
+    let crate::keystore_client::PaymentKeyTopUp { new_encrypted_data, new_balance, key_hash, project_ids, max_per_call, statement } = topped;
 
-    let decrypted_bytes = keystore_client
-        .decrypt_raw(&seed, &task.encrypted_data, vault_id.as_deref())
-        .await
-        .context("Failed to decrypt Payment Key data")?;
-
-    let decrypted_str = String::from_utf8(decrypted_bytes)
-        .context("Payment Key data is not valid UTF-8")?;
-
-    // 2. Parse JSON and extract fields
-    // Payment Key format: {"key":"base64_key","initial_balance":"123","project_ids":[],"max_per_call":"1000"}
-    let mut payment_key_data: serde_json::Value = serde_json::from_str(&decrypted_str)
-        .context("Failed to parse Payment Key JSON")?;
-
-    // Refused, not renamed. A blob with no `key` was an agent key, and those are
-    // gone; naming the row after the account would resurrect the second kind of
-    // key inside a top-up, where nobody would look for it.
-    let key_hash = public_key_name(&payment_key_data).with_context(|| {
-        format!(
-            "payment key {}:{} has no `key` in its blob — keyless (agent) payment keys are no \
-             longer issued, and this worker will not name a key row after an account",
+    // The coordinator records a key's name only by the keystore's statement of
+    // it. A keystore that states nothing (no ed25519 registration key in the
+    // DAO) would have this top-up resumed on chain and then refused its credit:
+    // the money kept by the contract and credited nowhere. Stopped here, before
+    // the resume, the top-up fails and the contract returns the transfer.
+    if statement.is_none() {
+        anyhow::bail!(
+            "the keystore stated no name for payment key {}:{} (it has no ed25519 registration key in the keystore DAO), \
+             so the top-up is not resumed",
             task.owner, task.nonce
-        )
-    })?;
-
-    // Extract project_ids
-    let project_ids: Vec<String> = payment_key_data
-        .get("project_ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Extract max_per_call
-    let max_per_call = payment_key_data
-        .get("max_per_call")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    let current_balance = payment_key_data
-        .get("initial_balance")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Missing initial_balance field"))?;
-
-    let current_balance_u128: u128 = current_balance
-        .parse()
-        .context("Failed to parse initial_balance as u128")?;
-
-    let topup_amount: u128 = task.amount.parse()
-        .context("Failed to parse topup amount as u128")?;
-
-    // Special case: amount=0 means PaymentKey creation (store_secrets emitted this)
-    // Only initialize key in coordinator, no re-encrypt or resume
-    if topup_amount == 0 {
-        info!(
-            "🔑 PaymentKey creation (amount=0): owner={} nonce={}, initializing with key_hash={}...",
-            task.owner, task.nonce, &key_hash[..8]
         );
-
-        // Call POST /payment-keys/init with key_hash
-        api_client.init_payment_key(
-            &task.owner,
-            task.nonce,
-            &key_hash,
-            &project_ids,
-            max_per_call.as_deref(),
-        ).await.context("Failed to init payment key in coordinator")?;
-
-        // Return dummy result (no tx_hash since no resume)
-        return Ok(TopUpResult {
-            tx_hash: "init_only".to_string(),
-            new_balance: "0".to_string(),
-            key_hash: key_hash.clone(),
-            project_ids,
-            max_per_call,
-        });
     }
 
-    // Normal TopUp flow.
-    //
-    // A top-up is a top-up: the whole payment becomes spendable balance, on an
-    // agent's key exactly as on any other. The payment key's job is to pay for
-    // execution, and a transfer to it must not quietly turn the customer's
-    // money into subscription allowance — an allowance burns at `expires_at`
-    // and money does not.
-    //
-    // An allowance is GRANTED (the trial, a purchase, an admin gift) and is
-    // accounted for by the coordinator; nothing here converts one into the
-    // other. That is also why this function asks for no price at all: buying an
-    // allowance is a separate, explicit act, and a payment path that could
-    // convert would eventually convert by accident — a whole payment turned
-    // into something that expires, from a customer who only meant to fund their
-    // key.
-    let new_balance = current_balance_u128 + topup_amount;
+    // An amount of zero is a key's creation (`store_secrets` emitted the
+    // event): the key is registered in the coordinator, and there is nothing
+    // to resume.
+    let Some(new_encrypted_data) = new_encrypted_data else {
+        info!(
+            "🔑 PaymentKey creation (amount=0): owner={} nonce={}, initializing with key_hash={}...",
+            task.owner, task.nonce, &key_hash[..8.min(key_hash.len())]
+        );
+        api_client
+            .init_payment_key(&task.owner, task.nonce, &key_hash, &project_ids, max_per_call.as_deref(), statement.as_ref())
+            .await
+            .context("Failed to init payment key in coordinator")?;
+        return Ok(TopUpResult { tx_hash: "init_only".to_string(), new_balance: "0".to_string(), key_hash, project_ids, max_per_call, statement });
+    };
+    info!("💰 Payment key topped up: new balance {} (key_hash={}...)", new_balance, &key_hash[..8.min(key_hash.len())]);
 
-    info!(
-        "💰 Updating balance: {} + {} = {} (key_hash={}...)",
-        current_balance_u128, topup_amount, new_balance, &key_hash[..8]
-    );
-
-    payment_key_data["initial_balance"] = serde_json::json!(new_balance.to_string());
-
-    // 3. Re-encrypt via keystore
-    let updated_json = serde_json::to_string(&payment_key_data)
-        .context("Failed to serialize updated Payment Key")?;
-
-    let new_encrypted_data = keystore_client
-        .encrypt(&seed, updated_json.as_bytes(), vault_id.as_deref())
-        .await
-        .context("Failed to encrypt updated Payment Key data")?;
-
-    // 4. Call resume_topup on contract
+    // Resume the top-up on the contract with the new blob.
     let tx_hash = near_client
         .resume_topup(&task.data_id, &new_encrypted_data)
         .await
         .context("Failed to resume TopUp on contract")?;
 
-    Ok(TopUpResult {
-        tx_hash,
-        new_balance: new_balance.to_string(),
-        key_hash,
-        project_ids,
-        max_per_call,
-    })
+    Ok(TopUpResult { tx_hash, new_balance, key_hash, project_ids, max_per_call, statement })
 }
 
-
-#[cfg(test)]
-mod payment_key_name_tests {
-    use super::public_key_name;
-    use serde_json::json;
-
-    const OWNER: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-
-    /// A key is named by the hash of its string, and a blob without one has no
-    /// name at all — the caller refuses it rather than naming the row after an
-    /// account, which is what the removed agent keys did.
-    #[test]
-    fn a_key_is_named_by_its_hash_and_a_keyless_blob_has_no_name() {
-        assert_eq!(
-            public_key_name(&json!({"initial_balance": "0"})),
-            None,
-            "no key means no name: keyless keys are not issued and must not be invented"
-        );
-
-        let ordinary = public_key_name(&json!({"key": "aa", "initial_balance": "0"}))
-            .expect("a blob with a key has a name");
-        assert_ne!(
-            ordinary, OWNER,
-            "a key that HAS a key string is named by its hash, never by an account"
-        );
-        assert_eq!(
-            ordinary,
-            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"aa")),
-            "and an ordinary key's name is the hash of its key, unchanged"
-        );
-    }
-
-    /// An old blob predates agent keys, has a `key`, and must keep reading as
-    /// the ordinary key it is. Migration is silent by construction — there is no
-    /// field to add and nothing rewrites anything.
-    #[test]
-    fn an_old_blob_still_reads_as_an_ordinary_key() {
-        let old = json!({
-            "key": "deadbeef",
-            "initial_balance": "1000",
-            "project_ids": [],
-            "max_per_call": "0"
-        });
-        assert!(public_key_name(&old).is_some());
-    }
-
-    /// A blob cannot CLAIM a name, only carry a key or fail to. Written by the
-    /// key's owner, so anything it asserts about itself is unverified input.
-    #[test]
-    fn a_blob_cannot_declare_its_own_name() {
-        let forged = json!({
-            "key": "aa",
-            "target": OWNER,
-            "is_agent": true,
-            "allowance_usd": 999_999_999u64,
-        });
-        assert_eq!(
-            public_key_name(&forged),
-            public_key_name(&json!({"key": "aa"})),
-            "the extra fields change nothing — only `key` is read"
-        );
-    }
-
-    /// A non-string `key` is not a key, and a blob this malformed did not come
-    /// from us. It gets no name, so the caller refuses it — the same answer as
-    /// any blob without a key, and the one that cannot be mistaken for a row.
-    #[test]
-    fn a_key_that_is_not_a_string_has_no_name() {
-        assert_eq!(public_key_name(&json!({"key": 42})), None);
-    }
-}
 
 #[cfg(test)]
 mod verified_sender_tests {
@@ -6372,5 +6276,201 @@ mod https_output_tests {
         assert!(why.contains("bytes once encoded") && why.contains(&HTTPS_OUTPUT_MAX_BYTES.to_string()), "{why}");
         let text = "\u{1}".repeat(HTTPS_OUTPUT_MAX_BYTES / 6 + 1);
         assert!(https_output(Some(&ExecutionOutput::Text(text))).is_err(), "a text escaped past the limit");
+    }
+}
+
+#[cfg(test)]
+mod job_ticket_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_job_without_a_ticket_asks_the_keystore_nothing() {
+        assert_eq!(keystore_use(true, Some("t"), true), KeystoreUse::Ticketed("t"));
+        assert_eq!(keystore_use(true, Some("t"), false), KeystoreUse::Ticketed("t"));
+        // No ticket: a call that names a secret row is refused, any other runs without a keystore.
+        assert_eq!(keystore_use(true, None, true), KeystoreUse::Refused);
+        assert_eq!(keystore_use(true, None, false), KeystoreUse::None);
+        // A worker with no keystore has nothing to refuse for.
+        assert_eq!(keystore_use(false, None, true), KeystoreUse::None);
+        assert_eq!(keystore_use(false, Some("t"), true), KeystoreUse::None);
+    }
+
+    fn code() -> &'static str {
+        include_str!("main.rs")
+    }
+
+    fn body_of(name: &str) -> &'static str {
+        let src = code();
+        let from = src.find(name).unwrap_or_else(|| panic!("`{name}` exists"));
+        &src[from..from + src[from..].find("\n}\n").expect("it ends")]
+    }
+
+    /// The job's own keystore client is the only one its run uses, and the
+    /// run's storage, VRF and wallet hosts follow the ticket.
+    #[test]
+    fn a_runs_hosts_follow_its_ticket() {
+        let job = body_of("async fn handle_execute_job(");
+        let decided = job.find("let job_keystore = match keystore_use(").expect("the ticket decides the keystore");
+        let shadowed = job.find("let keystore_client = job_keystore.as_ref();").expect("the job's client replaces the process's");
+        assert!(decided < shadowed);
+        let first_use = job.find("keystore_client.").or_else(|| job.find("(keystore_client,")).expect("the keystore is used");
+        assert!(job[..shadowed].matches("decrypt_secrets").count() == 0, "no secret is asked for before the job's client is in place");
+        assert!(shadowed < first_use || job[first_use..shadowed].contains("keystore_client.is_some()"));
+        assert_eq!(job.matches("job_ticket: kc.job_ticket().map(str::to_string),").count(), 2, "the storage and the VRF hosts carry the ticket");
+        assert!(job.contains("wallet_id.filter(|_| job.ticket.is_some())"), "a run with no ticket gets no wallet host");
+    }
+
+    /// A top-up is resumed on chain, or its key registered, only with the
+    /// keystore's statement in hand.
+    #[test]
+    fn a_top_up_is_resumed_only_with_the_keystores_statement() {
+        let task = body_of("async fn process_topup_task(");
+        let guard = task.find("if statement.is_none() {").expect("a top-up with no statement stops");
+        let init = task.find(".init_payment_key(").expect("a creation is registered");
+        let resume = task.find(".resume_topup(").expect("a top-up is resumed");
+        assert!(guard < init && guard < resume, "the statement is checked before anything is sent");
+        assert!(task[guard..init].contains("anyhow::bail!"), "and its absence ends the task");
+        assert!(task.contains("ask_until_answered(&api_client::CREDITABLE_RETRY_DELAYS"), "a keystore that is not ready yet is asked again");
+    }
+
+    #[tokio::test]
+    async fn a_keystore_that_is_not_ready_is_asked_again_and_a_refusal_is_final() {
+        let pauses = [std::time::Duration::ZERO; 3];
+        let not_yet = || anyhow::Error::new(keystore_client::TryAgainShortly).context("503");
+
+        // Ready on the third ask.
+        let asked = AtomicUsize::new(0);
+        let answer = ask_until_answered(&pauses, || async {
+            match asked.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(not_yet()),
+                _ => Ok("answered"),
+            }
+        })
+        .await;
+        assert_eq!((answer.unwrap(), asked.load(Ordering::SeqCst)), ("answered", 3));
+
+        // Never ready: one ask, and one more per pause.
+        let asked = AtomicUsize::new(0);
+        let answer: Result<()> = ask_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(not_yet())
+        })
+        .await;
+        assert!(answer.unwrap_err().downcast_ref::<keystore_client::TryAgainShortly>().is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), pauses.len() + 1);
+
+        // Any other failure is an answer: asked once.
+        let asked = AtomicUsize::new(0);
+        let answer: Result<()> = ask_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("Payment key top-up failed (400): this is not the payment key's blob"))
+        })
+        .await;
+        assert!(answer.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod the_top_up_task_as_a_whole {
+    use super::*;
+    use crate::outlayer_storage::fake_http::{serve, FakeServer};
+    use serde_json::json;
+
+    const STATEMENT: &str = r#"{"keystore_public_key":"ed25519:11111111111111111111111111111111","signature":"sig"}"#;
+
+    /// A keystore that answers every top-up with `answer`, a coordinator that
+    /// accepts whatever it is sent, and a chain nothing listens on: a task
+    /// that reaches the contract fails there, and the test sees how far it got.
+    fn stand(answer: (u16, String)) -> (KeystoreClient, NearClient, ApiClient, FakeServer, FakeServer) {
+        let keystore = serve(move |_, _| answer.clone());
+        let coordinator = serve(|_, _| (200, "{}".to_string()));
+        let secret_key = near_crypto::SecretKey::from_random(near_crypto::KeyType::ED25519);
+        let signer = near_crypto::InMemorySigner { account_id: "operator.test".parse().unwrap(), public_key: secret_key.public_key(), secret_key };
+        let near = NearClient::new("http://127.0.0.1:1".to_string(), signer, "outlayer.test".parse().unwrap()).unwrap();
+        (
+            KeystoreClient::new(vec![keystore.url.clone()], "worker-token".to_string()).unwrap(),
+            near,
+            ApiClient::new(coordinator.url.clone(), "worker-token".to_string()).unwrap(),
+            keystore,
+            coordinator,
+        )
+    }
+
+    fn task(amount: &str) -> api_client::TopUpTaskData {
+        api_client::TopUpTaskData {
+            data_id: "00".repeat(32),
+            owner: "alice.near".to_string(),
+            nonce: 3,
+            amount: amount.to_string(),
+            encrypted_data: "the event's blob".to_string(),
+        }
+    }
+
+    fn named(new_blob: Option<&str>, statement: bool) -> (u16, String) {
+        let statement: serde_json::Value = if statement { serde_json::from_str(STATEMENT).unwrap() } else { serde_json::Value::Null };
+        (200, json!({
+            "new_encrypted_data": new_blob, "new_balance": if new_blob.is_some() { "1250" } else { "0" },
+            "key_hash": "ab".repeat(32), "project_ids": ["a.near/p"], "max_per_call": "500", "statement": statement,
+        }).to_string())
+    }
+
+    /// The keystore is asked by the key's owner, nonce and amount — never with
+    /// the blob the event carried — and a key's creation is registered in the
+    /// coordinator with the keystore's statement as it came.
+    #[tokio::test]
+    async fn a_creation_is_registered_by_the_keystores_statement() {
+        let (keystore_client, near, api, keystore, coordinator) = stand(named(None, true));
+        let done = process_topup_task(&keystore_client, &near, &api, &task("0")).await.expect("registered");
+        assert_eq!(done.tx_hash, "init_only");
+
+        let asked = keystore.seen();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].path, "/payment-key/top-up");
+        assert_eq!(asked[0].body, json!({ "owner": "alice.near", "nonce": 3, "amount": "0" }));
+        assert_eq!(asked[0].job_ticket, None, "a top-up is no job's");
+
+        let sent = coordinator.seen();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].path, "/payment-keys/init");
+        assert_eq!(sent[0].body["key_hash"], "ab".repeat(32));
+        assert_eq!(sent[0].body["statement"], serde_json::from_str::<serde_json::Value>(STATEMENT).unwrap());
+    }
+
+    /// With no statement the task ends before the coordinator or the chain
+    /// hears of it, for a creation and for a top-up alike.
+    #[tokio::test]
+    async fn without_a_statement_nothing_is_registered_and_nothing_resumed() {
+        for (amount, blob) in [("0", None), ("250", Some("bmV3"))] {
+            let (keystore_client, near, api, keystore, coordinator) = stand(named(blob, false));
+            let refused = process_topup_task(&keystore_client, &near, &api, &task(amount)).await.err().expect("stopped");
+            assert!(format!("{refused:#}").contains("stated no name"), "{refused:#}");
+            assert!(!format!("{refused:#}").contains("Failed to resume TopUp on contract"), "it never reached the contract: {refused:#}");
+            assert_eq!(keystore.seen().len(), 1);
+            assert!(coordinator.seen().is_empty(), "amount {amount}");
+        }
+    }
+
+    /// A keystore's refusal is the task's answer: asked once, nothing sent on.
+    #[tokio::test]
+    async fn a_keystores_refusal_ends_the_task() {
+        let (keystore_client, near, api, keystore, coordinator) =
+            stand((400, r#"{"error":"this is not the payment key's blob"}"#.to_string()));
+        let refused = process_topup_task(&keystore_client, &near, &api, &task("250")).await.err().expect("refused");
+        assert!(format!("{refused:#}").contains("not the payment key's blob"), "{refused:#}");
+        assert_eq!(keystore.seen().len(), 1, "a refusal is not asked again");
+        assert!(coordinator.seen().is_empty());
+    }
+
+    /// A top-up with its statement goes to the contract next, and the
+    /// coordinator hears nothing from this function: the credit is sent by its
+    /// caller, after the resume landed.
+    #[tokio::test]
+    async fn a_stated_top_up_is_resumed_on_the_contract_before_anything_is_credited() {
+        let (keystore_client, near, api, _keystore, coordinator) = stand(named(Some("bmV3"), true));
+        let failed = process_topup_task(&keystore_client, &near, &api, &task("250")).await.err().expect("no chain here");
+        assert!(format!("{failed:#}").contains("Failed to resume TopUp on contract"), "{failed:#}");
+        assert!(coordinator.seen().is_empty());
     }
 }

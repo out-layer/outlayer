@@ -1255,6 +1255,7 @@ fn a_run_that_may_not_use_tasks_is_told_why_by_every_call() {
     let run = |declared, with_row: bool| TasksRun {
         declared,
         grant: with_row.then(|| TaskGrant::new(zeroize::Zeroizing::new([7u8; 32]), true)),
+        row_opened: with_row,
         run: "run-a".to_string(),
         project_id: Some("a.testnet/app".to_string()),
         project_uuid: Some(PROJECT.to_string()),
@@ -1263,6 +1264,7 @@ fn a_run_that_may_not_use_tasks_is_told_why_by_every_call() {
         owner: with_row.then(|| OWNER.to_string()),
         profile: with_row.then(|| "probe".to_string()),
         other_rows: Vec::new(),
+        other_named: Vec::new(),
         caller: Some(AGENT.to_string()),
         predecessor: Some(AGENT.to_string()),
         payment_key_nonce: Some(1),
@@ -1280,6 +1282,16 @@ fn a_run_that_may_not_use_tasks_is_told_why_by_every_call() {
     let direct = TasksRun { project_id: None, project_uuid: None, ..run(true, true) };
     assert_eq!(reason(TasksHostState::new(Some(direct)).unlock()), wit::Reason::NoOwner);
     assert_eq!(reason(TasksHostState::new(Some(run(true, true))).mine()), wit::Reason::Unavailable);
+
+    // The row opened and the keystore gave no task key beside it: the row
+    // admitted the run by a rule that names no account. Every call says so.
+    let unnamed = || TasksHostState::new(Some(TasksRun { grant: None, ..run(true, true) }));
+    assert_eq!(reason(unnamed().open(email())), wit::Reason::NotGrantedByName);
+    assert_eq!(reason(unnamed().mine()), wit::Reason::NotGrantedByName);
+    assert_eq!(reason(unnamed().status("t".to_string())), wit::Reason::NotGrantedByName);
+    assert_eq!(reason(unnamed().cancel("t".to_string())), wit::Reason::NotGrantedByName);
+    assert_eq!(reason(unnamed().delete("t".to_string())), wit::Reason::NotGrantedByName);
+    assert_eq!(reason(unnamed().unlock()), wit::Reason::NotGrantedByName);
 }
 
 /// The owner signs a transaction to a contract, and the contract calls
@@ -1290,6 +1302,7 @@ fn a_run_a_contract_relayed_uses_no_tasks_whoever_signed_it() {
     let relayed = |signer: &str, called: Option<&str>| TasksRun {
         declared: true,
         grant: Some(TaskGrant::new(zeroize::Zeroizing::new([7u8; 32]), true)),
+        row_opened: true,
         run: "run-r".to_string(),
         project_id: Some("a.testnet/app".to_string()),
         project_uuid: Some(PROJECT.to_string()),
@@ -1298,6 +1311,7 @@ fn a_run_a_contract_relayed_uses_no_tasks_whoever_signed_it() {
         owner: Some(OWNER.to_string()),
         profile: Some("probe".to_string()),
         other_rows: Vec::new(),
+        other_named: Vec::new(),
         caller: Some(signer.to_string()),
         predecessor: called.map(str::to_string),
         payment_key_nonce: None,
@@ -2534,4 +2548,53 @@ fn a_task_opened_for_another_rows_owner_is_that_owners_and_the_preparer_still_ca
     let officers = carrier.open_for(OFFICER.to_string(), email()).unwrap();
     assert_eq!(officers.thread, officers.id, "the officer's task starts a conversation of its own");
     assert_eq!(world.store.row(&officers.id).scope.owner.as_str(), OFFICER);
+}
+
+/// A run that named several rows: its tasks' voucher names every one of
+/// them, in the call's order, including a row that opened for this caller
+/// with no task key (admitted by a rule naming no account). The coordinator
+/// refuses a voucher whose list is not the call's own.
+#[test]
+fn a_voucher_names_every_row_the_call_named_keyed_or_not() {
+    let grant = || TaskGrant::new(zeroize::Zeroizing::new([7u8; 32]), true);
+    let run = TasksRun {
+        declared: true,
+        grant: Some(grant()),
+        row_opened: true,
+        run: "run-n".to_string(),
+        project_id: Some("a.testnet/app".to_string()),
+        project_uuid: Some(PROJECT.to_string()),
+        build: Some(BUILD.to_string()),
+        operation: None,
+        owner: Some(OWNER.to_string()),
+        profile: Some("probe".to_string()),
+        other_rows: vec![RowGrant { owner: OFFICER.to_string(), profile: "desk".to_string(), grant: grant() }],
+        other_named: vec![("open.testnet".to_string(), "any".to_string()), (OFFICER.to_string(), "desk".to_string())],
+        caller: Some(AGENT.to_string()),
+        predecessor: Some(AGENT.to_string()),
+        payment_key_nonce: Some(1),
+        wallet_id: None,
+        bound_identity: false,
+        compute_limit_usd: Some("10000".to_string()),
+        store: Some(crate::tasks::StoreConfig {
+            coordinator_url: "http://127.0.0.1:1".to_string(),
+            coordinator_token: "t".to_string(),
+            coordinator_tee_session_id: None,
+        }),
+        chain: Some(crate::tasks::ChainConfig { rpc_url: "http://127.0.0.1:1".to_string(), recipient: RECIPIENT.to_string() }),
+        report: RunReport::default(),
+    };
+    let host = TasksHostState::new(Some(run));
+    let ready = host.access.ready().expect("a run that may use tasks");
+    let named: Vec<(String, String)> = ready.named_rows.iter().map(|r| (r.account_id.clone(), r.profile.clone())).collect();
+    assert_eq!(
+        named,
+        vec![
+            (OWNER.to_string(), "probe".to_string()),
+            ("open.testnet".to_string(), "any".to_string()),
+            (OFFICER.to_string(), "desk".to_string()),
+        ]
+    );
+    // `open-for` is still for an owner whose row came with a key, and no other.
+    assert_eq!(ready.others.len(), 1);
 }
