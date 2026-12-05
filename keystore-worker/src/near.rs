@@ -745,6 +745,19 @@ impl NearClient {
         profile: &str,
         owner: &str,
     ) -> Result<SecretWithVault> {
+        self.get_secret_with_vault_at(accessor_json, profile, owner, BlockReference::latest()).await
+    }
+
+    /// [`Self::get_secret_with_vault`] as the block `at` names holds the row.
+    /// A read whose answer is signed for — a payment key's name — is made at
+    /// the final block.
+    pub async fn get_secret_with_vault_at(
+        &self,
+        accessor_json: serde_json::Value,
+        profile: &str,
+        owner: &str,
+        at: BlockReference,
+    ) -> Result<SecretWithVault> {
         let args = json!({
             "accessor": accessor_json,
             "profile": profile,
@@ -752,8 +765,9 @@ impl NearClient {
         });
 
         let response = self
-            .view_call_json(&self.contract_id.clone(), "get_secret_with_vault", args)
-            .await?;
+            .view_call_json_at(&self.contract_id.clone(), "get_secret_with_vault", args, at)
+            .await?
+            .value;
 
         // SecretWithVault { profile: Option<SecretProfile>, vault_id: Option<AccountId> }
         let profile = response

@@ -1454,6 +1454,8 @@ mod tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -1600,6 +1602,8 @@ mod tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -1890,6 +1894,8 @@ mod tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -3216,98 +3222,354 @@ mod the_door_judges_one_condition_for_one_caller {
     }
 }
 
-/// What `/decrypt-raw` will serve.
-///
-/// The handler derives a key from the seed the CALLER names and hands back the
-/// plaintext without consulting any access condition, so the set of seeds it
-/// answers for IS its access control. Every blob below is encrypted under the
-/// very seed the request carries, so it WOULD decrypt: a refusal here is the
-/// prefix refusing, not base64 or the AEAD, which is the only way this test
-/// says anything.
+/// A payment key's top-up: the row is read from the contract, its blob comes
+/// out sealed again, and what the worker reads of it is the key's name — with
+/// the keystore's statement of it — never the key.
 #[cfg(test)]
-mod decrypt_raw_serves_the_top_up_flow_only {
-    use super::tests::test_state;
+mod a_top_up_reads_the_chains_row_and_never_answers_the_key {
     use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
 
-    const PLAINTEXT: &[u8] = br#"{"owner":"alice.testnet","initial_balance":"1000000"}"#;
+    const KEY: &str = "pk-secret-value";
+    const DAO: &str = "dao.test";
 
-    async fn decryptable_under(state: &AppState, seed: &str) -> DecryptRawRequest {
-        let blob = state
-            .keystore
-            .read()
-            .await
-            .encrypt(None, seed, PLAINTEXT)
-            .expect("the test's own blob must encrypt");
-        DecryptRawRequest {
-            seed: seed.to_string(),
-            encrypted_base64: base64::encode(&blob),
-        }
-    }
+    /// The rows the contract of these tests holds: `(owner, nonce)` → the
+    /// row's sealed blob, base64.
+    type Rows = Arc<Mutex<std::collections::HashMap<(String, String), String>>>;
 
-    #[tokio::test]
-    async fn the_top_up_seed_is_served_and_every_other_shape_is_refused() {
-        let state = test_state();
-        // A keystore that is not ready refuses everything with a different
-        // error, which would make every assertion below pass for nothing.
-        assert!(state.is_ready(), "the fixture must be past the readiness gate");
-
-        // The seed the top-up flow builds — `worker/src/main.rs`, and the
-        // `System` arm of `decrypt_handler`: system:payment_key:{owner}:{nonce}.
-        let req = decryptable_under(&state, "system:payment_key:alice.testnet:7").await;
-        let served = decrypt_raw_handler(State(state.clone()), axum::http::HeaderMap::new(), Json(req))
-            .await
-            .expect("the flow this handler exists for must still work");
-        assert_eq!(
-            base64::decode(&served.0.plaintext_base64).expect("base64"),
-            PLAINTEXT,
-            "the served plaintext must be the blob's own"
+    /// A chain that answers `get_secret_with_vault` from `rows`.
+    async fn chain(rows: Rows) -> String {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let rows = rows.clone();
+                async move {
+                    let params = &body["params"];
+                    let args: serde_json::Value = base64::decode(params["args_base64"].as_str().unwrap_or_default())
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                        .unwrap_or(json!({}));
+                    assert_eq!(params["method_name"], "get_secret_with_vault");
+                    assert_eq!(args["accessor"], json!({ "System": "PaymentKey" }), "only a payment key's row is read");
+                    assert_eq!(params["finality"], "final", "the row a name is stated from is the final block's");
+                    let row = (args["owner"].as_str().unwrap().to_string(), args["profile"].as_str().unwrap().to_string());
+                    let profile = rows.lock().unwrap().get(&row).map(|sealed| json!({ "encrypted_secrets": sealed }));
+                    let answer = json!({ "profile": profile, "vault_id": null });
+                    Json(json!({
+                        "jsonrpc": "2.0", "id": body["id"],
+                        "result": { "block_hash": "11111111111111111111111111111111", "block_height": 1, "logs": [], "result": answer.to_string().into_bytes() }
+                    }))
+                }
+            }),
         );
-
-        // Every other seed this keystore derives keys for, in the shape the
-        // code writes it. Each names a row whose reader is decided by an access
-        // condition that THIS handler never reads.
-        for seed in [
-            "project:alice.testnet/app:alice.testnet",
-            "github.com/alice/app:alice.testnet",
-            "wasm_hash:d39dfee85c0085604e516d37f83032ed98abba4a43322ed4b5c455b33c13c8f7:alice.testnet",
-            "wallet-policy:0123456789abcdef",
-            // The narrowing: `system:` alone is not the pass. A system type
-            // added later is refused here until someone decides otherwise,
-            // rather than becoming readable the day it is introduced.
-            "system:something_later:alice.testnet:1",
-            "",
-        ] {
-            let req = decryptable_under(&state, seed).await;
-            match decrypt_raw_handler(State(state.clone()), axum::http::HeaderMap::new(), Json(req)).await {
-                Err(ApiError::BadRequest(message)) => assert!(
-                    message.contains("system:payment_key:") && message.contains("/decrypt"),
-                    "the refusal must name the one seed this door serves and where a stored secret is read instead: {message}"
-                ),
-                Err(other) => panic!("{seed:?} was refused, but not by the prefix: {other:?}"),
-                Ok(_) => panic!("{seed:?} was SERVED: this handler reads it with no condition judged"),
-            }
-        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
     }
 
-    /// The prefix is a prefix of the whole seed, not a substring of it: a seed
-    /// that merely CONTAINS the marker is not the top-up flow's.
-    #[tokio::test]
-    async fn the_marker_has_to_start_the_seed() {
-        let state = test_state();
-        for seed in [
-            "project:alice.testnet/system:payment_key:x:alice.testnet",
-            " system:payment_key:alice.testnet:7",
-            "SYSTEM:PAYMENT_KEY:alice.testnet:7",
-        ] {
-            let req = decryptable_under(&state, seed).await;
-            assert!(
-                matches!(
-                    decrypt_raw_handler(State(state.clone()), axum::http::HeaderMap::new(), Json(req)).await,
-                    Err(ApiError::BadRequest(_))
-                ),
-                "{seed:?} must not pass as a payment-key seed"
+    /// [`chain`], answering each row with the vault binding `vault` holds.
+    async fn chain_with_vault(rows: Rows, vault: Arc<Mutex<Option<String>>>) -> String {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let (rows, vault) = (rows.clone(), vault.clone());
+                async move {
+                    let params = &body["params"];
+                    let args: serde_json::Value = base64::decode(params["args_base64"].as_str().unwrap_or_default())
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                        .unwrap_or(json!({}));
+                    let row = (args["owner"].as_str().unwrap_or_default().to_string(), args["profile"].as_str().unwrap_or_default().to_string());
+                    let profile = rows.lock().unwrap().get(&row).map(|sealed| json!({ "encrypted_secrets": sealed }));
+                    let answer = json!({ "profile": profile, "vault_id": *vault.lock().unwrap() });
+                    Json(json!({
+                        "jsonrpc": "2.0", "id": body["id"],
+                        "result": { "block_hash": "11111111111111111111111111111111", "block_height": 1, "logs": [], "result": answer.to_string().into_bytes() }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// A keystore over a chain holding `rows`; registered in the DAO with
+    /// `registration` when one is given.
+    async fn stand(registration: Option<near_crypto::SecretKey>) -> (AppState, Rows) {
+        let rows: Rows = Default::default();
+        let url = chain(rows.clone()).await;
+        let config = crate::config::Config { near_rpc_url: url.clone().into(), ..super::tests::test_state().config };
+        let near_client = crate::near::NearClient::new(&url, "outlayer.test").unwrap();
+        let state = AppState::new(crate::crypto::Keystore::generate(), config, Some(near_client));
+        state.mark_ready();
+        if let Some(secret_key) = registration {
+            state.set_mpc_context(
+                crate::mpc_ckd::MpcCkdConfig {
+                    mpc_contract_id: "v1.signer.test".parse().unwrap(),
+                    mpc_domain_id: 2,
+                    mpc_public_key: "unused".into(),
+                    near_rpc_url: url,
+                    keystore_dao_id: DAO.parse().unwrap(),
+                },
+                near_crypto::InMemorySigner { account_id: DAO.parse().unwrap(), public_key: secret_key.public_key(), secret_key },
             );
         }
+        (state, rows)
+    }
+
+    fn blob(balance: &str) -> serde_json::Value {
+        json!({ "key": KEY, "initial_balance": balance, "project_ids": ["a.near/p"], "max_per_call": "500" })
+    }
+
+    /// Put `blob`, sealed under `seed`, on the contract as the row of `owner`:`nonce`.
+    async fn store(state: &AppState, rows: &Rows, owner: &str, nonce: u32, seed: &str, blob: &serde_json::Value) {
+        let sealed = base64::encode(state.keystore.read().await.encrypt(None, seed, blob.to_string().as_bytes()).unwrap());
+        rows.lock().unwrap().insert((owner.to_string(), nonce.to_string()), sealed);
+    }
+
+    async fn top_up(state: &AppState, owner: &str, nonce: u32, amount: &str) -> Result<PaymentKeyTopUpResponse, ApiError> {
+        payment_key_top_up_handler(State(state.clone()), Json(PaymentKeyTopUpRequest { owner: owner.into(), nonce, amount: amount.into() }))
+            .await
+            .map(|Json(r)| r)
+    }
+
+    #[tokio::test]
+    async fn the_balance_grows_and_the_answer_names_the_key_by_its_hash() {
+        use sha2::{Digest, Sha256};
+        let (state, rows) = stand(None).await;
+        let seed = "system:payment_key:alice.near:3";
+        store(&state, &rows, "alice.near", 3, seed, &blob("1000")).await;
+        let answer = top_up(&state, "alice.near", 3, "250").await.unwrap();
+
+        assert_eq!(answer.new_balance, "1250");
+        assert_eq!(answer.key_hash, hex::encode(Sha256::digest(KEY.as_bytes())));
+        assert_eq!(answer.project_ids, vec!["a.near/p".to_string()]);
+        assert_eq!(answer.max_per_call.as_deref(), Some("500"));
+        assert!(!serde_json::to_string(&answer).unwrap().contains(KEY), "the key is in no field of the answer");
+        assert_eq!(answer.statement, None, "a keystore with no registration key states nothing");
+
+        // The new blob is the chain's with the new balance, under the same seed.
+        let keystore = state.keystore.read().await;
+        let resealed = base64::decode(answer.new_encrypted_data.unwrap()).unwrap();
+        let opened: serde_json::Value = serde_json::from_slice(&keystore.decrypt(None, seed, &resealed).unwrap()).unwrap();
+        assert_eq!(opened, blob("1250"));
+    }
+
+    #[tokio::test]
+    async fn a_zero_amount_names_the_key_and_reseals_nothing() {
+        let (state, rows) = stand(None).await;
+        store(&state, &rows, "alice.near", 0, "system:payment_key:alice.near:0", &blob("0")).await;
+        let answer = top_up(&state, "alice.near", 0, "0").await.unwrap();
+        assert_eq!(answer.new_encrypted_data, None);
+        assert_eq!(answer.new_balance, "0");
+        assert_eq!(answer.key_hash.len(), 64);
+    }
+
+    /// The name is the keystore's word, signed by its registration key: the
+    /// statement over exactly the answer's facts verifies under the key it
+    /// names, and over another owner, nonce or key it does not.
+    #[tokio::test]
+    async fn the_name_is_stated_under_the_registration_key() {
+        use ed25519_dalek::Verifier;
+        let registration = near_crypto::SecretKey::from_random(near_crypto::KeyType::ED25519);
+        let registered = registration.public_key();
+        let (state, rows) = stand(Some(registration)).await;
+        store(&state, &rows, "alice.near", 3, "system:payment_key:alice.near:3", &blob("1")).await;
+        let answer = top_up(&state, "alice.near", 3, "0").await.unwrap();
+
+        let stated = answer.statement.expect("a registered keystore states the name");
+        assert_eq!(stated.keystore_public_key, registered.to_string());
+        let near_crypto::PublicKey::ED25519(public) = registered else { unreachable!() };
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&public.0).unwrap();
+        let signature = ed25519_dalek::Signature::from_slice(&hex::decode(&stated.signature).unwrap()).unwrap();
+        let said = |owner: &str, nonce: u32, key_hash: &str| {
+            crate::payment_key::statement(DAO, owner, nonce, key_hash, &answer.project_ids, answer.max_per_call.as_deref())
+        };
+        key.verify(said("alice.near", 3, &answer.key_hash).as_bytes(), &signature).unwrap();
+        assert!(key.verify(said("victim.near", 3, &answer.key_hash).as_bytes(), &signature).is_err());
+        assert!(key.verify(said("alice.near", 4, &answer.key_hash).as_bytes(), &signature).is_err());
+        assert!(key.verify(said("alice.near", 3, &"00".repeat(32)).as_bytes(), &signature).is_err());
+    }
+
+    /// The blob is the contract's: a key the contract does not hold is not
+    /// named, and nothing a caller sends stands in for the row.
+    #[tokio::test]
+    async fn a_key_the_contract_does_not_hold_is_not_named() {
+        let (state, rows) = stand(None).await;
+        // No row at all: the event may be a block ahead of the read.
+        assert!(matches!(top_up(&state, "alice.near", 3, "1").await, Err(ApiError::Unavailable(_))));
+        // A row sealed under another seed than this key's — a stored secret's,
+        // another key's — is on the contract and still does not open.
+        for seed in ["github.com/alice/app:alice.near", "system:payment_key:alice.near:4", "system:payment_key:bob.near:3"] {
+            store(&state, &rows, "alice.near", 3, seed, &blob("1000")).await;
+            assert!(matches!(top_up(&state, "alice.near", 3, "1").await, Err(ApiError::BadRequest(_))), "{seed}");
+        }
+        // An owner that would spell another seed.
+        assert!(matches!(top_up(&state, "alice.near:3", 3, "1").await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(top_up(&state, "", 3, "1").await, Err(ApiError::BadRequest(_))));
+    }
+
+    /// A key bound to a vault is opened under that vault's master, as the
+    /// contract's row says: on a keystore that cannot load a vault the top-up
+    /// stops there, and the default master — under which this blob WOULD open
+    /// — is not tried in its place.
+    #[tokio::test]
+    async fn a_vault_bound_key_is_never_opened_under_the_default_master() {
+        let rows: Rows = Default::default();
+        let vaults: Arc<Mutex<Option<String>>> = Default::default();
+        let url = chain_with_vault(rows.clone(), vaults.clone()).await;
+        let config = crate::config::Config { near_rpc_url: url.clone().into(), ..super::tests::test_state().config };
+        let near_client = crate::near::NearClient::new(&url, "outlayer.test").unwrap();
+        let state = AppState::new(crate::crypto::Keystore::generate(), config, Some(near_client));
+        state.mark_ready();
+        store(&state, &rows, "alice.near", 3, "system:payment_key:alice.near:3", &blob("1000")).await;
+
+        assert!(top_up(&state, "alice.near", 3, "1").await.is_ok(), "under the default master the row opens");
+        *vaults.lock().unwrap() = Some("vault.alice.near".to_string());
+        assert!(top_up(&state, "alice.near", 3, "1").await.is_err(), "the row's vault binding is what decides the master");
+    }
+
+    /// A key bound to a vault this keystore serves: the row opens under the
+    /// vault's master, the new blob is sealed under it again and under no
+    /// other, and the name is stated as for any key. Once the DAO no longer
+    /// verifies the vault, the same top-up stops.
+    #[tokio::test]
+    async fn a_vault_bound_key_is_topped_up_under_its_vaults_master() {
+        use sha2::{Digest, Sha256};
+        const VAULT: &str = "vault.alice.near";
+        let rows: Rows = Default::default();
+        let verified = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let url = {
+            let (rows, verified) = (rows.clone(), verified.clone());
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                    let (rows, verified) = (rows.clone(), verified.clone());
+                    async move {
+                        let params = &body["params"];
+                        let args: serde_json::Value = base64::decode(params["args_base64"].as_str().unwrap_or_default())
+                            .ok()
+                            .and_then(|b| serde_json::from_slice(&b).ok())
+                            .unwrap_or(json!({}));
+                        let answer = match params["method_name"].as_str().unwrap_or_default() {
+                            "get_secret_with_vault" => {
+                                let row = (args["owner"].as_str().unwrap_or_default().to_string(), args["profile"].as_str().unwrap_or_default().to_string());
+                                let profile = rows.lock().unwrap().get(&row).map(|sealed| json!({ "encrypted_secrets": sealed }));
+                                json!({ "profile": profile, "vault_id": VAULT })
+                            }
+                            "is_vault_verified" => {
+                                assert_eq!((params["account_id"].as_str(), args["vault_id"].as_str()), (Some(DAO), Some(VAULT)));
+                                json!(verified.load(std::sync::atomic::Ordering::SeqCst))
+                            }
+                            "get_state" => {
+                                assert_eq!(params["account_id"], VAULT);
+                                json!({ "parent": "alice.near", "unlocked": false })
+                            }
+                            other => panic!("a read this top-up has no reason to make: {other}"),
+                        };
+                        Json(json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "result": { "block_hash": "11111111111111111111111111111111", "block_height": 1, "logs": [], "result": answer.to_string().into_bytes() }
+                        }))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        };
+        let config = crate::config::Config { near_rpc_url: url.clone().into(), ..super::tests::test_state().config };
+        let near_client = crate::near::NearClient::new(&url, "outlayer.test").unwrap();
+        let state = AppState::new(crate::crypto::Keystore::generate(), config, Some(near_client));
+        state.mark_ready();
+        let secret_key = near_crypto::SecretKey::from_random(near_crypto::KeyType::ED25519);
+        state.set_mpc_context(
+            crate::mpc_ckd::MpcCkdConfig {
+                mpc_contract_id: "v1.signer.test".parse().unwrap(),
+                mpc_domain_id: 2,
+                mpc_public_key: "unused".into(),
+                near_rpc_url: url,
+                keystore_dao_id: DAO.parse().unwrap(),
+            },
+            near_crypto::InMemorySigner { account_id: DAO.parse().unwrap(), public_key: secret_key.public_key(), secret_key },
+        );
+        let vault = crate::crypto::Customer::Vault(VAULT.parse().unwrap());
+        let seed = "system:payment_key:alice.near:3";
+        {
+            let keystore = state.keystore.read().await;
+            keystore.add_customer(VAULT.parse().unwrap(), [9u8; 32]);
+            let sealed = base64::encode(keystore.encrypt(Some(&vault), seed, blob("1000").to_string().as_bytes()).unwrap());
+            rows.lock().unwrap().insert(("alice.near".to_string(), "3".to_string()), sealed);
+        }
+
+        let answer = top_up(&state, "alice.near", 3, "250").await.expect("the vault's row opens under the vault's master");
+        assert_eq!(answer.new_balance, "1250");
+        assert_eq!(answer.key_hash, hex::encode(Sha256::digest(KEY.as_bytes())));
+        assert!(answer.statement.is_some(), "the name is stated");
+        {
+            let keystore = state.keystore.read().await;
+            let resealed = base64::decode(answer.new_encrypted_data.unwrap()).unwrap();
+            let opened: serde_json::Value = serde_json::from_slice(&keystore.decrypt(Some(&vault), seed, &resealed).unwrap()).unwrap();
+            assert_eq!(opened, blob("1250"));
+            assert!(keystore.decrypt(None, seed, &resealed).is_err(), "the new blob is not under the default master");
+        }
+
+        verified.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(top_up(&state, "alice.near", 3, "1").await.is_err(), "a vault the DAO no longer verifies is not served");
+    }
+
+    /// A contract that cannot be read, and a keystore that is not ready, answer
+    /// with a refusal the worker repeats or reports — never with a name.
+    #[tokio::test]
+    async fn an_unread_contract_and_an_unready_keystore_name_nothing() {
+        let (state, _rows) = stand(None).await;
+        // Nothing listens on this keystore's RPC any more.
+        let config = crate::config::Config { near_rpc_url: "http://127.0.0.1:1".to_string().into(), ..state.config.clone() };
+        let unreachable = AppState::new(crate::crypto::Keystore::generate(), config, Some(crate::near::NearClient::new("http://127.0.0.1:1", "outlayer.test").unwrap()));
+        unreachable.mark_ready();
+        assert!(matches!(top_up(&unreachable, "alice.near", 3, "1").await, Err(ApiError::Unavailable(_))));
+
+        let no_contract = AppState::new(crate::crypto::Keystore::generate(), state.config.clone(), None);
+        no_contract.mark_ready();
+        assert!(matches!(top_up(&no_contract, "alice.near", 3, "1").await, Err(ApiError::InternalError(_))));
+    }
+
+    /// The request has no field for a blob: one sent anyway is not read.
+    #[test]
+    fn the_request_carries_no_blob() {
+        let request: PaymentKeyTopUpRequest =
+            serde_json::from_value(json!({ "owner": "a.near", "nonce": 1, "amount": "2", "encrypted_data": "AAAA" })).unwrap();
+        assert_eq!((request.owner.as_str(), request.nonce, request.amount.as_str()), ("a.near", 1, "2"));
+        let src = include_str!("api.rs");
+        let handler = &src[src.find("async fn payment_key_top_up_handler(").unwrap()..];
+        let handler = &handler[..handler.find("\n}\n").unwrap()];
+        assert!(handler.contains("get_secret_with_vault"), "the row is read from the contract");
+        assert!(!handler.contains("headers"), "nothing of the request but its body names the key");
+    }
+
+    #[tokio::test]
+    async fn a_blob_without_a_key_or_a_balance_and_an_amount_that_is_no_number_are_refused() {
+        let (state, rows) = stand(None).await;
+        let seed = "system:payment_key:alice.near:3";
+        store(&state, &rows, "alice.near", 3, seed, &json!({ "initial_balance": "1" })).await;
+        assert!(matches!(top_up(&state, "alice.near", 3, "1").await, Err(ApiError::BadRequest(_))));
+        store(&state, &rows, "alice.near", 3, seed, &json!({ "key": KEY })).await;
+        assert!(matches!(top_up(&state, "alice.near", 3, "1").await, Err(ApiError::BadRequest(_))));
+        store(&state, &rows, "alice.near", 3, seed, &blob("1")).await;
+        assert!(matches!(top_up(&state, "alice.near", 3, "-1").await, Err(ApiError::BadRequest(_))));
+        store(&state, &rows, "alice.near", 3, seed, &blob(&u128::MAX.to_string())).await;
+        assert!(matches!(top_up(&state, "alice.near", 3, "1").await, Err(ApiError::BadRequest(_))), "overflow");
     }
 }
 
@@ -3371,7 +3633,7 @@ mod a_caller_seed_cannot_start_at_a_declared_key_root {
     }
 
     #[tokio::test]
-    async fn pubkey_encrypt_and_add_generated_secret_refuse_a_seed_at_a_root() {
+    async fn pubkey_and_add_generated_secret_refuse_a_seed_at_a_root() {
         let state = test_state();
         for (seed, refused) in [
             ("encryption-key:v1:project:p0000000000000001:signer:bob.near:k", true),
@@ -3382,12 +3644,6 @@ mod a_caller_seed_cannot_start_at_a_declared_key_root {
                 State(state.clone()),
                 axum::http::HeaderMap::new(),
                 Json(PubkeyRequest { seed: seed.into(), secrets_json: "{}".into(), vault_id: None }),
-            )
-            .await;
-            let encrypt = encrypt_handler(
-                State(state.clone()),
-                axum::http::HeaderMap::new(),
-                Json(EncryptRequest { seed: seed.into(), plaintext_base64: base64::encode(b"x") }),
             )
             .await;
             let generated = add_generated_secret_handler(
@@ -3401,11 +3657,10 @@ mod a_caller_seed_cannot_start_at_a_declared_key_root {
             )
             .await;
             if !refused {
-                assert!(pubkey.is_ok() && encrypt.is_ok() && generated.is_ok(), "an ordinary seed is served: {seed}");
+                assert!(pubkey.is_ok() && generated.is_ok(), "an ordinary seed is served: {seed}");
             }
             let at_root = |r: Option<ApiError>| matches!(r, Some(ApiError::BadRequest(m)) if m.contains("cannot start with"));
             assert_eq!(at_root(pubkey.err()), refused, "/pubkey {seed}");
-            assert_eq!(at_root(encrypt.err()), refused, "/encrypt {seed}");
             assert_eq!(at_root(generated.err()), refused, "/add_generated_secret {seed}");
         }
     }
@@ -3714,7 +3969,7 @@ mod the_substitution_is_made_in_one_place {
 ///   exports: `wallet:…`, `subkey:…`, `vrf-key`, `outlayer.near:{vault}`;
 /// * the secret and storage seeds (`project:…`, `wasm_hash:…`, `system:…`,
 ///   `storage:…`, `storage:wasm:…`, `wallet-policy:…`) and the caller-written
-///   seeds (`/pubkey`, `/encrypt`, `/add_generated_secret`, a `Repo`
+///   seeds (`/pubkey`, `/add_generated_secret`, a `Repo`
 ///   accessor's `{repo}:{owner}[:{branch}]`) — these reach the master as
 ///   `ecies:` + seed, and through the legacy decrypt as a bare seed whose
 ///   PUBLIC key is the only thing ever used;
@@ -4380,6 +4635,8 @@ mod signing_keys_at_the_door {
             near_rpc_url: rpc.unwrap_or("http://127.0.0.1:1").into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -4672,7 +4929,7 @@ mod signing_keys_at_the_door {
     }
 
     async fn ask(state: &AppState, req: KeyedDecryptRequest) -> Result<KeyedDecryptResponse, ApiError> {
-        decrypt_with_keys(state.clone(), None, req).await.map(|Json(r)| r)
+        decrypt_with_keys(state.clone(), None, crate::job_ticket::Scope(None), req).await.map(|Json(r)| r)
     }
 
     fn seed_of(response: &KeyedDecryptResponse, path: &str) -> String {
@@ -5311,6 +5568,7 @@ mod signing_keys_at_the_door {
         let Json(plain) = decrypt_secrets_only(
             state.clone(),
             None,
+            crate::job_ticket::Scope(None),
             serde_json::from_value(json!({
                 "accessor": { "type": "Project", "project_id": "alice.near/app" },
                 "profile": "default", "owner": "alice.near", "user_account_id": "bob.near",
@@ -5323,10 +5581,89 @@ mod signing_keys_at_the_door {
         assert_eq!(base64::decode(plain.plaintext_secrets).unwrap(), SECRET_JSON);
     }
 
+    // ---- Behind the ticket door, on a keystore with a chain --------------------
+
+    /// The whole road of a job's `/decrypt`: the worker's token, the job's
+    /// ticket, the chain's row and its condition, the plaintext. The same row
+    /// under a ticket of another user, another project, or no ticket is
+    /// refused at the door and the chain is not read for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ticketed_decrypt_opens_the_jobs_row_and_no_ticket_opens_anothers() {
+        use crate::job_ticket::tests::{issue, key as ticket_key, ticket};
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        let (mut state, world) = world().await;
+        let signer = ticket_key();
+        state.config.allowed_worker_token_hashes = vec![hex::encode(Sha256::digest(b"worker-token"))];
+        state.config.job_ticket_public_keys = vec![signer.verifying_key().to_bytes()];
+        state.mark_ready();
+
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let of = |user: &str, project: &str, uuid: &str| crate::job_ticket::Ticket {
+            project_id: Some(project.to_string()),
+            project_uuid: Some(uuid.to_string()),
+            user_account_id: Some(user.to_string()),
+            predecessor_id: Some(user.to_string()),
+            vrf_sender: Some(user.to_string()),
+            not_before: now - 60,
+            expires_at: now + 600,
+            ..ticket()
+        };
+        let row = json!({
+            "accessor": { "type": "Project", "project_id": "alice.near/app" },
+            "profile": "default", "owner": "alice.near", "user_account_id": "bob.near",
+        });
+        let ask = |wire: Option<String>| {
+            let (state, row) = (state.clone(), row.clone());
+            async move {
+                let mut request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/decrypt")
+                    .header("Authorization", "Bearer worker-token")
+                    .header("Content-Type", "application/json");
+                if let Some(wire) = wire {
+                    request = request.header("X-Job-Ticket", wire);
+                }
+                let response = create_router(state).oneshot(request.body(axum::body::Body::from(row.to_string())).unwrap()).await.unwrap();
+                let status = response.status();
+                let body: serde_json::Value =
+                    serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap_or_default();
+                (status, body)
+            }
+        };
+        let reads = || world.secret_reads.load(Ordering::SeqCst);
+
+        let (status, body) = ask(Some(issue(&signer, &of("bob.near", "alice.near/app", P1)))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(base64::decode(body["plaintext_secrets"].as_str().unwrap()).unwrap(), SECRET_JSON);
+        assert_eq!(reads(), 1, "the row was read once, for the job that is owed it");
+
+        for (what, wire) in [
+            ("another user's job", Some(issue(&signer, &of("mallory.near", "alice.near/app", P1)))),
+            ("another project's job", Some(issue(&signer, &of("bob.near", "mallory.near/app", P2)))),
+            ("a ticket signed by another key", Some(issue(&ticket_key(), &of("bob.near", "alice.near/app", P1)))),
+            ("no ticket", None),
+        ] {
+            let (status, body) = ask(wire).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+            assert!(body.get("plaintext_secrets").is_none(), "{what}: {body}");
+        }
+        assert_eq!(reads(), 1, "a refused request reads no row");
+        let counts = state.ticket_counts.view();
+        // `served` counts a ticket the door verified; the two refused by their scope were verified first.
+        assert_eq!((counts.served, counts.refused_scope, counts.refused_signature, counts.refused_missing), (3, 2, 1, 1));
+    }
+
     // ---- The door: which shape a body is -------------------------------------
 
     fn door(state: AppState) -> axum::Router {
-        axum::Router::new().route("/decrypt", axum::routing::post(decrypt_handler)).with_state(state)
+        // The handler alone, as the ticket door hands it a request on a
+        // keystore that holds no ticket keys.
+        axum::Router::new()
+            .route("/decrypt", axum::routing::post(decrypt_handler))
+            .layer(axum::Extension(crate::job_ticket::Scope(None)))
+            .with_state(state)
     }
 
     async fn post(state: &AppState, content_type: Option<&str>, body: String) -> (StatusCode, Vec<u8>) {
@@ -6017,28 +6354,38 @@ mod signing_keys_at_the_door {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_row_open_to_everyone_gives_the_key_and_says_nobody_was_named() {
+        async fn a_row_open_to_everyone_opens_for_anyone_and_gives_its_key_to_its_owner_only() {
             let (state, _) = world().await;
-            let response = ask(&state, own_row("alice.near", "bob.near")).await.expect("served");
-            assert!(!task_key_of(&response).1);
+            // The key opens every task of alice's in the project: a caller her
+            // row admits without naming is given the row and not the key.
+            for caller in ["bob.near", "eve.near", "agent.near"] {
+                let wire = serde_json::to_value(ask(&state, own_row("alice.near", caller)).await.expect("served")).unwrap();
+                assert_eq!(wire["secrets"]["status"], "decrypted", "{caller}");
+                assert!(wire.get("task_key").is_none(), "{caller}: {wire}");
+            }
+            // Her own run is given it, and told that the row names nobody.
+            let own = ask(&state, own_row("alice.near", "alice.near")).await.expect("served");
+            let (key, by_name) = task_key_of(&own);
+            assert_eq!(key.len(), 64);
+            assert!(!by_name);
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn one_owner_is_one_key_whoever_runs_and_another_owner_is_another() {
+        async fn one_owner_is_one_key_and_another_owner_is_another() {
             let (state, _) = world().await;
-            let by_bob = task_key_of(&ask(&state, own_row("alice.near", "bob.near")).await.unwrap()).0;
-            let by_eve = task_key_of(&ask(&state, own_row("alice.near", "eve.near")).await.unwrap()).0;
+            let of_alice = task_key_of(&ask(&state, own_row("alice.near", "alice.near")).await.unwrap()).0;
+            let again = task_key_of(&ask(&state, own_row("alice.near", "alice.near")).await.unwrap()).0;
             let of_dave = task_key_of(&ask(&state, own_row("dave.near", "agent.near")).await.unwrap()).0;
-            assert_eq!(by_bob, by_eve);
-            assert_ne!(by_bob, of_dave);
+            assert_eq!(of_alice, again);
+            assert_ne!(of_alice, of_dave);
         }
 
         #[tokio::test(flavor = "multi_thread")]
         async fn a_project_created_again_under_the_name_has_another_key() {
             let (state, world) = world().await;
-            let before = task_key_of(&ask(&state, own_row("alice.near", "bob.near")).await.unwrap()).0;
+            let before = task_key_of(&ask(&state, own_row("alice.near", "alice.near")).await.unwrap()).0;
             *world.uuid.lock().unwrap() = P2.to_string();
-            let after = task_key_of(&ask(&state, own_row("alice.near", "bob.near")).await.unwrap()).0;
+            let after = task_key_of(&ask(&state, own_row("alice.near", "alice.near")).await.unwrap()).0;
             assert_ne!(before, after);
         }
 
@@ -6125,7 +6472,7 @@ mod signing_keys_at_the_door {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_caller_that_is_no_account_gets_the_row_and_no_task_key() {
             let (state, world) = world().await;
-            let with_an_account = serde_json::to_value(ask(&state, own_row("alice.near", "bob.near")).await.unwrap()).unwrap();
+            let with_an_account = serde_json::to_value(ask(&state, own_row("alice.near", "alice.near")).await.unwrap()).unwrap();
             assert!(with_an_account.get("task_key").is_some(), "{with_an_account}");
             let reads = world.project_reads.load(Ordering::SeqCst);
 
@@ -6142,10 +6489,10 @@ mod signing_keys_at_the_door {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_predecessor_that_is_no_account_gets_the_row_and_no_task_key() {
             let (state, _) = world().await;
-            let called = ask(&state, own_row_called_by("alice.near", "bob.near", "bob.near")).await.expect("served");
+            let called = ask(&state, own_row_called_by("alice.near", "alice.near", "alice.near")).await.expect("served");
             assert_eq!(task_key_of(&called).0.len(), 64, "a predecessor that is an account changes nothing");
             for predecessor in ["anonymous", "Not An Account"] {
-                let response = ask(&state, own_row_called_by("alice.near", "bob.near", predecessor)).await.expect("served");
+                let response = ask(&state, own_row_called_by("alice.near", "alice.near", predecessor)).await.expect("served");
                 let wire = serde_json::to_value(&response).unwrap();
                 assert!(wire.get("task_key").is_none(), "{predecessor}: a task key was issued");
                 assert_eq!(wire["secrets"]["status"], serde_json::to_value(&called).unwrap()["secrets"]["status"]);
@@ -6281,6 +6628,8 @@ mod contract_vote_tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -6342,6 +6691,8 @@ mod contract_vote_tests {
             near_rpc_url: url.clone().into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -6674,6 +7025,8 @@ mod payment_check_multisig_tests {
             near_rpc_url: url.clone().into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -6920,6 +7273,8 @@ mod policy_lock_tests {
             near_rpc_url: url.clone().into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -7439,6 +7794,8 @@ mod policy_lock_tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -7572,6 +7929,8 @@ mod update_of_a_vault_row {
             near_rpc_url: url.clone().into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -7690,6 +8049,8 @@ mod recovery_tool_vector {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
+            allowed_ops_token_hashes: vec![],
+            job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
             near_contract_id: None,
@@ -7871,5 +8232,428 @@ mod extension_principal {
             let policy = body.find("load_wallet_policy(").expect("the policy read");
             assert!(load < rule && rule < policy, "{handler}: the rule runs out of order");
         }
+    }
+}
+
+/// The ticket door, through the router: what a caller holding a worker's token
+/// gets with no ticket, with another's, and with its own job's.
+#[cfg(test)]
+mod the_ticket_door {
+    use super::*;
+    use crate::job_ticket::tests::{issue, key, ticket};
+    use ed25519_dalek::SigningKey;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    const WORKER: &str = "worker-token";
+    const OPS: &str = "ops-token";
+    const PROJECT: &str = "p0000000000000001";
+
+    fn state(signer: &SigningKey) -> AppState {
+        let hash = |token: &str| hex::encode(Sha256::digest(token.as_bytes()));
+        let config = crate::config::Config {
+            server_addr: "127.0.0.1:0".parse().unwrap(),
+            near_network: "testnet".into(),
+            near_rpc_url: "http://127.0.0.1:1".into(),
+            allowed_worker_token_hashes: vec![hash(WORKER)],
+            allowed_coordinator_token_hashes: vec![hash("coordinator-token")],
+            allowed_ops_token_hashes: vec![hash(OPS)],
+            job_ticket_public_keys: vec![signer.verifying_key().to_bytes()],
+            tee_mode: crate::config::TeeMode::None,
+            operator_account_id: None,
+            near_contract_id: None,
+            keystore_key_type: near_crypto::KeyType::ED25519,
+            tee_allowed_key_types: shared_tee_helpers::AllowedKeyTypes { ed25519: true, ml_dsa_65: true },
+        };
+        let state = AppState::new(crate::crypto::Keystore::generate(), config, None);
+        state.mark_ready();
+        state
+    }
+
+    /// A ticket for (`dev.near/app`, `alice.near`) that is valid now.
+    fn live() -> crate::job_ticket::Ticket {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        crate::job_ticket::Ticket { not_before: now - 60, expires_at: now + 600, ..ticket() }
+    }
+
+    async fn post(state: &AppState, token: &str, path: &str, wire: Option<&str>, body: serde_json::Value) -> (StatusCode, String) {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json");
+        if let Some(wire) = wire {
+            request = request.header("X-Job-Ticket", wire);
+        }
+        let response = create_router(state.clone())
+            .oneshot(request.body(axum::body::Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn cell(project: &str, account: &str) -> serde_json::Value {
+        json!({ "project_uuid": project, "wasm_hash": "", "account_id": account, "key": "k", "value_base64": base64::encode(b"v") })
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_ticket_or_anothers_is_refused_and_counted() {
+        let signer = key();
+        let state = state(&signer);
+
+        let (status, body) = post(&state, WORKER, "/storage/encrypt", None, cell(PROJECT, "alice.near")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("job_ticket_missing"), "{body}");
+
+        let forged = issue(&key(), &live());
+        let (status, body) = post(&state, WORKER, "/storage/encrypt", Some(&forged), cell(PROJECT, "alice.near")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("job_ticket_signature"), "{body}");
+
+        let (status, body) = post(&state, WORKER, "/vrf/generate", Some("not-a-ticket"), json!({ "alpha": "vrf:42:alice.near:s" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("job_ticket_malformed"), "{body}");
+
+        let mut old = live();
+        old.expires_at = old.not_before;
+        let (status, body) = post(&state, WORKER, "/storage/encrypt", Some(&issue(&signer, &old)), cell(PROJECT, "alice.near")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("job_ticket_expired"), "{body}");
+
+        let counts = state.ticket_counts.view();
+        assert_eq!(
+            (counts.refused_missing, counts.refused_signature, counts.refused_malformed, counts.expired, counts.served),
+            (1, 1, 1, 1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_is_served_for_the_tickets_cells_and_no_other() {
+        let signer = key();
+        let state = state(&signer);
+        let wire = issue(&signer, &live());
+
+        for account in ["alice.near", "@worker"] {
+            let (status, body) = post(&state, WORKER, "/storage/encrypt", Some(&wire), cell(PROJECT, account)).await;
+            assert_eq!(status, StatusCode::OK, "{account}: {body}");
+        }
+        // The same ticket again: served again.
+        let (status, sealed) = post(&state, WORKER, "/storage/encrypt", Some(&wire), cell(PROJECT, "alice.near")).await;
+        assert_eq!(status, StatusCode::OK);
+        let sealed: serde_json::Value = serde_json::from_str(&sealed).unwrap();
+        let opened = |project: &str, account: &str| {
+            json!({
+                "project_uuid": project, "wasm_hash": "", "account_id": account,
+                "encrypted_key_base64": sealed["encrypted_key_base64"], "encrypted_value_base64": sealed["encrypted_value_base64"],
+            })
+        };
+        let (status, body) = post(&state, WORKER, "/storage/decrypt", Some(&wire), opened(PROJECT, "alice.near")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        for (project, account) in [(PROJECT, "victim.near"), ("p0000000000000002", "alice.near"), ("p0000000000000002", "@worker"), (PROJECT, "anonymous")] {
+            let (status, body) = post(&state, WORKER, "/storage/encrypt", Some(&wire), cell(project, account)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{project} {account}");
+            assert!(body.contains("job_ticket_scope"), "{body}");
+            let (status, _) = post(&state, WORKER, "/storage/decrypt", Some(&wire), opened(project, account)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{project} {account}");
+        }
+        assert_eq!(state.ticket_counts.view().refused_scope, 8);
+    }
+
+    #[tokio::test]
+    async fn a_vrf_alpha_is_signed_for_this_job_only() {
+        let signer = key();
+        let state = state(&signer);
+        let wire = issue(&signer, &live());
+        let (status, body) = post(&state, WORKER, "/vrf/generate", Some(&wire), json!({ "alpha": "vrf:42:alice.near:seed" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for alpha in ["vrf:43:alice.near:seed", "vrf:42:victim.near:seed", "anything"] {
+            let (status, body) = post(&state, WORKER, "/vrf/generate", Some(&wire), json!({ "alpha": alpha })).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{alpha}");
+            assert!(body.contains("job_ticket_scope"), "{body}");
+        }
+    }
+
+    /// A row or a key asked for another user, predecessor or project than the
+    /// ticket's is refused before the chain is read; the ticket's own goes on
+    /// to the row (and stops here at a keystore with no chain to read).
+    #[tokio::test]
+    async fn a_decrypt_is_served_for_the_tickets_user_and_project_only() {
+        let signer = key();
+        let state = state(&signer);
+        let wire = issue(&signer, &live());
+        let row = |user: &str, project: &str| {
+            json!({
+                "accessor": { "type": "Project", "project_id": project },
+                "profile": "default", "owner": "bob.near", "user_account_id": user,
+            })
+        };
+        let keyed = |user: &str, project: &str| {
+            json!({
+                "user_account_id": user, "project_id": project, "executed_wasm_sha256": "11".repeat(32),
+                "signing_keys": [{ "path": "k", "type": "ed25519" }],
+            })
+        };
+
+        for body in [
+            row("victim.near", "dev.near/app"),
+            row("alice.near", "other.near/app"),
+            keyed("victim.near", "dev.near/app"),
+            keyed("alice.near", "other.near/app"),
+            json!({ "accessor": { "type": "WasmHash", "hash": "ab".repeat(32) }, "profile": "default", "owner": "bob.near", "user_account_id": "alice.near" }),
+            // Keys asked with the project left out: the keys of a bare wasm run.
+            json!({ "user_account_id": "alice.near", "executed_wasm_sha256": "11".repeat(32), "signing_keys": [{ "path": "k", "type": "ed25519" }] }),
+            json!({ "accessor": { "type": "Project", "project_id": "dev.near/app" }, "profile": "default", "owner": "bob.near", "user_account_id": "alice.near", "predecessor_id": "victim.near" }),
+        ] {
+            let (status, answer) = post(&state, WORKER, "/decrypt", Some(&wire), body.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(answer.contains("job_ticket_scope"), "{answer}");
+        }
+        assert_eq!(state.ticket_counts.view().refused_scope, 7);
+
+        // Another owner's row for the ticket's user passes the ticket: whether it
+        // opens is the row's condition's to say.
+        for body in [row("alice.near", "dev.near/app"), keyed("alice.near", "dev.near/app")] {
+            let (_, answer) = post(&state, WORKER, "/decrypt", Some(&wire), body).await;
+            assert!(!answer.contains("job_ticket"), "{answer}");
+        }
+        assert_eq!(state.ticket_counts.view().refused_scope, 7);
+    }
+
+    /// A run with no project, through the router: its ticket's wasm is the
+    /// only code a row or a key is served for.
+    #[tokio::test]
+    async fn a_bare_runs_ticket_serves_its_own_wasm_only() {
+        let signer = key();
+        let state = state(&signer);
+        let (mine, other) = ("ab".repeat(32), "cd".repeat(32));
+        let bare = crate::job_ticket::Ticket { project_id: None, project_uuid: None, code_wasm_hash: Some(mine.clone()), ..live() };
+        let wire = issue(&signer, &bare);
+        let row = |hash: &str, executed: &str| {
+            json!({
+                "accessor": { "type": "WasmHash", "hash": hash }, "profile": "default", "owner": "bob.near",
+                "user_account_id": "alice.near", "executed_wasm_sha256": executed,
+            })
+        };
+        let keys = |executed: &str| {
+            json!({ "user_account_id": "alice.near", "executed_wasm_sha256": executed, "signing_keys": [{ "path": "k", "type": "ed25519" }] })
+        };
+        for body in [row(&other, &mine), row(&mine, &other), keys(&other)] {
+            let (status, answer) = post(&state, WORKER, "/decrypt", Some(&wire), body.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(answer.contains("job_ticket_scope"), "{answer}");
+        }
+        for body in [row(&mine, &mine), keys(&mine)] {
+            let (_, answer) = post(&state, WORKER, "/decrypt", Some(&wire), body).await;
+            assert!(!answer.contains("job_ticket"), "{answer}");
+        }
+
+        // A repository's ticket names no wasm: no key is derived by it, for any hash.
+        let of_repo = crate::job_ticket::Ticket { code_wasm_hash: None, code_repo: Some("github.com/a/b".to_string()), ..bare };
+        let wire = issue(&signer, &of_repo);
+        for hash in [&mine, &other] {
+            let (status, answer) = post(&state, WORKER, "/decrypt", Some(&wire), keys(hash)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_raw_routes_are_gone_and_a_top_up_needs_no_ticket() {
+        let signer = key();
+        let state = state(&signer);
+        for path in ["/decrypt-raw", "/encrypt"] {
+            let (status, _) = post(&state, WORKER, path, None, json!({ "seed": "system:payment_key:a.near:0" })).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+        // The top-up route is not behind the ticket door: with no ticket it is
+        // not refused there (and stops at a keystore that reads no contract).
+        let (status, body) = post(&state, WORKER, "/payment-key/top-up", None, json!({ "owner": "a.near", "nonce": 0, "amount": "2" })).await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(!body.contains("job_ticket"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_admin_routes_open_to_the_ops_token_and_not_to_a_workers() {
+        let signer = key();
+        let state = state(&signer);
+        for path in ["/admin/evict-customer", "/admin/ban-vault"] {
+            let (status, _) = post(&state, WORKER, path, None, json!({ "vault_id": "v.near" })).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with a worker's token");
+            let (status, _) = post(&state, OPS, path, None, json!({ "vault_id": "v.near" })).await;
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{path} with the ops token");
+        }
+        // And the ops token opens nothing a job is served through.
+        let (status, _) = post(&state, OPS, "/storage/encrypt", None, cell(PROJECT, "alice.near")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_counts_are_read_with_the_loaded_vaults() {
+        let signer = key();
+        let state = state(&signer);
+        post(&state, WORKER, "/storage/encrypt", None, cell(PROJECT, "alice.near")).await;
+        let response = create_router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/admin/loaded-vaults")
+                    .header("Authorization", format!("Bearer {WORKER}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["job_tickets"]["refused_missing"], 1);
+        assert_eq!(answer["job_tickets"]["served"], 0);
+    }
+
+    /// The cells of a run that is called through a contract, and of a run
+    /// with no user, through the router.
+    #[tokio::test]
+    async fn the_predecessors_cell_and_the_anonymous_cell_are_served_to_their_runs() {
+        let signer = key();
+        let state = state(&signer);
+        let relayed = crate::job_ticket::Ticket { predecessor_id: Some("dao.near".to_string()), ..live() };
+        let (status, body) = post(&state, WORKER, "/storage/encrypt", Some(&issue(&signer, &relayed)), cell(PROJECT, "dao.near")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let nobody = crate::job_ticket::Ticket { user_account_id: None, predecessor_id: None, ..live() };
+        let wire = issue(&signer, &nobody);
+        let (status, body) = post(&state, WORKER, "/storage/encrypt", Some(&wire), cell(PROJECT, "anonymous")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = post(&state, WORKER, "/storage/encrypt", Some(&wire), cell(PROJECT, "alice.near")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The ops token opens the two admin routes and nothing else; the top-up
+    /// route opens to a worker's token only.
+    #[tokio::test]
+    async fn the_ops_token_opens_nothing_else_and_a_top_up_takes_a_workers_token() {
+        let signer = key();
+        let wire = issue(&signer, &live());
+        let top_up = json!({ "owner": "a.near", "nonce": 0, "amount": "1" });
+        // Each refusal is asked of a keystore of its own: a keystore answers a
+        // run of refused tokens with a lockout (`auth_guard`), which is another rule.
+        for (path, body) in [
+            ("/decrypt", json!({ "accessor": { "type": "Project", "project_id": "dev.near/app" }, "profile": "p", "owner": "o.near", "user_account_id": "alice.near" })),
+            ("/storage/decrypt", cell(PROJECT, "alice.near")),
+            ("/vrf/generate", json!({ "alpha": "vrf:42:alice.near:s" })),
+            ("/payment-key/top-up", top_up.clone()),
+        ] {
+            let (status, _) = post(&state(&signer), OPS, path, Some(&wire), body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with the ops token");
+        }
+        let loaded = create_router(state(&signer))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/admin/loaded-vaults")
+                    .header("Authorization", format!("Bearer {OPS}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(loaded.status(), StatusCode::UNAUTHORIZED, "/admin/loaded-vaults with the ops token");
+        // A vault-scoped `/pubkey` takes one of the keystore's clients' tokens, and the ops token is not one.
+        let scoped = json!({ "seed": "github.com/a/b:a.near", "secrets_json": "{}", "vault_id": "vault.a.near" });
+        let (with_ops, _) = post(&state(&signer), OPS, "/pubkey", None, scoped.clone()).await;
+        let (with_none, _) = post(&state(&signer), "not-a-token", "/pubkey", None, scoped).await;
+        assert_eq!(with_ops, with_none, "the ops token is no more than no token on a vault-scoped /pubkey");
+
+        for token in ["coordinator-token", OPS, "not-a-token"] {
+            let (status, _) = post(&state(&signer), token, "/payment-key/top-up", None, top_up.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "top-up with {token}");
+        }
+    }
+
+    /// The counters' answer, field for field, is what the coordinator reads
+    /// (`loaded_vaults_vector.json`, the same file in its fixtures).
+    #[tokio::test]
+    async fn the_counters_answer_is_the_shape_the_coordinator_reads() {
+        let signer = key();
+        let state = state(&signer);
+        let response = create_router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/admin/loaded-vaults")
+                    .header("Authorization", format!("Bearer {WORKER}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let vector: serde_json::Value = serde_json::from_str(include_str!("fixtures/loaded_vaults_vector.json")).unwrap();
+        let fields = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(fields(&answer), fields(&vector["body"]));
+        assert_eq!(fields(&answer["job_tickets"]), fields(&vector["body"]["job_tickets"]));
+        assert!(answer["job_tickets"].as_object().unwrap().values().all(|count| count.is_u64()));
+    }
+
+    /// A ticket not yet valid is counted under its own name.
+    #[tokio::test]
+    async fn a_ticket_from_the_future_is_refused_and_counted() {
+        let signer = key();
+        let state = state(&signer);
+        let mut early = live();
+        early.not_before = early.expires_at;
+        early.expires_at += 600;
+        let (status, body) = post(&state, WORKER, "/storage/encrypt", Some(&issue(&signer, &early)), cell(PROJECT, "alice.near")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("job_ticket_not_yet_valid"), "{body}");
+        let counts = state.ticket_counts.view();
+        assert_eq!((counts.refused_not_yet_valid, counts.served), (1, 0));
+        // And a served request is counted as one.
+        post(&state, WORKER, "/storage/encrypt", Some(&issue(&signer, &live())), cell(PROJECT, "alice.near")).await;
+        assert_eq!(state.ticket_counts.view().served, 1);
+    }
+
+    #[test]
+    fn a_keystore_in_the_tee_does_not_start_without_ticket_keys() {
+        let mut config = state(&key()).config.clone();
+        config.tee_mode = crate::config::TeeMode::OutlayerTee;
+        config.operator_account_id = Some("operator.near".parse().unwrap());
+        assert!(config.validate().is_ok());
+        config.job_ticket_public_keys.clear();
+        let refused = config.validate().unwrap_err().to_string();
+        assert!(refused.contains("JOB_TICKET_PUBLIC_KEYS"), "{refused}");
+    }
+}
+
+mod a_generated_secret_refusal_names_nothing_the_blob_holds {
+    use super::*;
+
+    const SEED: &str = "project:victim.near/app:victim.near";
+
+    async fn generate(state: &AppState, sealed: &[u8], names: &[&str]) -> Result<(), ApiError> {
+        let req: AddGeneratedSecretRequest = serde_json::from_value(serde_json::json!({
+            "seed": SEED,
+            "encrypted_secrets_base64": base64::encode(sealed),
+            "new_secrets": names.iter().map(|n| serde_json::json!({ "name": n, "generation_type": "hex32" })).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        add_generated_secret_handler(State(state.clone()), Json(req)).await.map(|_| ())
+    }
+
+    /// The route takes no signature and is handed any row's blob from the
+    /// chain. A row that already holds generated secrets is refused without
+    /// a word of which; a row of manual secrets alone goes through.
+    #[tokio::test]
+    async fn a_refusal_quotes_no_name_the_row_holds() {
+        let state = super::tests::test_state();
+        let seal = |plain: &str| state.keystore.try_read().unwrap().encrypt(None, SEED, plain.as_bytes()).unwrap();
+
+        let stored_row = seal(r#"{"OPENAI_API_KEY":"x","PROTECTED_SIGNER":"y"}"#);
+        let refused = generate(&state, &stored_row, &["PROTECTED_NEW"]).await.err().expect("a row with generated secrets is refused");
+        let said = refused.message();
+        assert!(!said.contains("PROTECTED_SIGNER") && !said.contains("OPENAI_API_KEY"), "{said}");
+
+        let manual_only = seal(r#"{"OPENAI_API_KEY":"x"}"#);
+        generate(&state, &manual_only, &["PROTECTED_NEW"]).await.expect("manual secrets and a new generated one");
     }
 }

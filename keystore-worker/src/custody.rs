@@ -298,9 +298,9 @@ pub fn tee_key_statement(dao: &str, scope: &str, wallet_id: &str, tee: &[u8; 32]
 
 /// The keystore DAO and the Ed25519 half of the keystore's registration key:
 /// what signs a statement of `what` ([`tee_key_statement`],
-/// [`policy_statement`]). A keystore registered with another scheme, or not
+/// [`policy_statement`], `payment_key::statement`). A keystore registered with another scheme, or not
 /// registered, states nothing.
-fn statement_signer(state: &AppState, what: &str) -> Result<(String, ed25519_dalek::SigningKey), ApiError> {
+pub(crate) fn statement_signer(state: &AppState, what: &str) -> Result<(String, ed25519_dalek::SigningKey), ApiError> {
     let context = state.mpc_context.get().ok_or_else(|| {
         ApiError::InternalError(format!(
             "This keystore cannot state {what}: it has no registration key in the keystore DAO"
@@ -319,7 +319,7 @@ fn statement_signer(state: &AppState, what: &str) -> Result<(String, ed25519_dal
 }
 
 /// The registration key, `ed25519:<base58>`, as `is_keystore_approved` takes it.
-fn registration_public_key(registration: &ed25519_dalek::SigningKey) -> String {
+pub(crate) fn registration_public_key(registration: &ed25519_dalek::SigningKey) -> String {
     near_crypto::PublicKey::ED25519(near_crypto::ED25519PublicKey(registration.verifying_key().to_bytes())).to_string()
 }
 

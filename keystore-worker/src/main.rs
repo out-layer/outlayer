@@ -26,6 +26,8 @@ mod crypto;
 mod custody;
 mod eip712;
 mod ephemeral_keys;
+mod job_ticket;
+mod payment_key;
 mod near;
 mod solana;
 mod secret_generation;

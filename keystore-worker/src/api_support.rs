@@ -500,6 +500,9 @@ pub struct LoadedVaultsResponse {
     /// worker accounts for two or three. Reported here rather than on the public `/health` so that reading it requires a
     /// token checked by real auth middleware, which also logs failures.
     pub tee_sessions: usize,
+    /// What the ticket door served and refused since this instance started
+    /// (`job_ticket::Counts`). A refusal other than `expired` is an attempt.
+    pub job_tickets: crate::job_ticket::CountsView,
 }
 
 /// `GET /admin/loaded-vaults` — which vaults this instance has derived a master for.
@@ -526,6 +529,7 @@ pub(super) async fn admin_loaded_vaults_handler(
         count: vaults.len(),
         vaults,
         tee_sessions,
+        job_tickets: state.ticket_counts.view(),
     }))
 }
 
@@ -648,22 +652,42 @@ pub struct DeriveVaultTeeKeyResponse {
     pub public_key: String,
 }
 
-/// Request to encrypt plaintext data
-/// Used by workers to re-encrypt secrets after TopUp
+/// `POST /payment-key/top-up`: a payment key and what is added to it. The key's
+/// blob is read from the contract, never sent.
 #[derive(Debug, Deserialize)]
-pub struct EncryptRequest {
-    /// Seed for deriving keypair (format depends on secret type)
-    /// For Payment Key: "system:payment_key:{owner}:{nonce}"
-    pub seed: String,
-    /// Plaintext data to encrypt (base64 encoded)
-    pub plaintext_base64: String,
+pub struct PaymentKeyTopUpRequest {
+    /// The key's owner and nonce: the row `system:payment_key:{owner}:{nonce}`.
+    pub owner: String,
+    pub nonce: u32,
+    /// What is added to the balance, in minimal units. Zero for a key's creation.
+    pub amount: String,
 }
 
-/// Response with encrypted data
+/// What a top-up answers: the re-sealed blob and the key's public facts.
 #[derive(Debug, Serialize)]
-pub struct EncryptResponse {
-    /// Encrypted data (base64)
-    pub encrypted_base64: String,
+pub struct PaymentKeyTopUpResponse {
+    /// The blob with the new balance, base64. Absent when `amount` was zero:
+    /// nothing changed.
+    pub new_encrypted_data: Option<String>,
+    pub new_balance: String,
+    /// SHA-256 of the key, hex: the name the coordinator keeps the key under.
+    pub key_hash: String,
+    pub project_ids: Vec<String>,
+    pub max_per_call: Option<String>,
+    /// The keystore's statement of `key_hash` and the limits for this owner
+    /// and nonce (`payment_key::statement`). Absent from a keystore with no
+    /// registration key in the DAO.
+    pub statement: Option<PaymentKeyStatement>,
+}
+
+/// A statement's signer and signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PaymentKeyStatement {
+    /// The keystore's registration key, `ed25519:<base58>`: the key the
+    /// keystore DAO approved, which `is_keystore_approved` takes.
+    pub keystore_public_key: String,
+    /// The registration key's Ed25519 signature over the statement, in hex.
+    pub signature: String,
 }
 
 // ==================== Wallet API ====================
@@ -1172,6 +1196,7 @@ pub struct WalletDecryptPolicyResponse {
 /// POST /vrf/generate — Generate VRF output for alpha (worker-only)
 pub(super) async fn vrf_generate_handler(
     State(state): State<AppState>,
+    axum::Extension(scope): axum::Extension<crate::job_ticket::Scope>,
     Json(req): Json<VrfGenerateRequest>,
 ) -> Result<Json<VrfGenerateResponse>, ApiError> {
     if !state.is_ready() {
@@ -1183,6 +1208,8 @@ pub(super) async fn vrf_generate_handler(
     if req.alpha.is_empty() {
         return Err(ApiError::BadRequest("alpha must not be empty".to_string()));
     }
+    // One key signs every alpha, so whose alpha this is is the job's ticket's to say.
+    scope.hold(&state, |ticket| ticket.admits_vrf(&req.alpha))?;
 
     let keystore = state.keystore.read().await;
     let (output_hex, signature_hex) = keystore
@@ -1264,7 +1291,7 @@ pub(super) async fn admin_evict_customer_handler(
 ///      next-derive-call already returns false-when-banned (the DAO
 ///      view reads `verified - banned`).
 ///
-/// **Auth:** worker token. Same boundary as `/admin/evict-customer`.
+/// **Auth:** ops token (`ALLOWED_OPS_TOKEN_HASHES`). Same boundary as `/admin/evict-customer`.
 pub(super) async fn admin_ban_vault_handler(
     State(state): State<AppState>,
     Json(req): Json<AdminBanVaultRequest>,
@@ -1651,22 +1678,6 @@ pub(super) fn map_verify_error(
     }
 }
 
-/// Request to decrypt raw encrypted data directly
-#[derive(Debug, Deserialize)]
-pub struct DecryptRawRequest {
-    /// Seed for key derivation
-    pub seed: String,
-    /// Base64-encoded encrypted data
-    pub encrypted_base64: String,
-}
-
-/// Response with decrypted data
-#[derive(Debug, Serialize)]
-pub struct DecryptRawResponse {
-    /// Base64-encoded plaintext data
-    pub plaintext_base64: String,
-}
-
 // ==================== Storage Encryption Handlers ====================
 
 /// Encrypt data for persistent storage
@@ -1675,6 +1686,7 @@ pub struct DecryptRawResponse {
 /// This keeps encryption keys isolated per project/wasm and per account.
 pub(super) async fn storage_encrypt_handler(
     State(state): State<AppState>,
+    axum::Extension(scope): axum::Extension<crate::job_ticket::Scope>,
     Json(req): Json<StorageEncryptRequest>,
 ) -> Result<Json<StorageEncryptResponse>, ApiError> {
     // Check if keystore is ready
@@ -1683,6 +1695,9 @@ pub(super) async fn storage_encrypt_handler(
             "Keystore not ready. Waiting for DAO approval and master key from MPC.".to_string()
         ));
     }
+
+    // Whose cell this is: the job's ticket's project, and one of its run's accounts.
+    scope.hold(&state, |ticket| ticket.admits_storage(req.project_uuid.as_deref(), &req.account_id))?;
 
     // Build seed for key derivation
     // For projects: storage:{project_uuid}:{account_id}
@@ -1744,6 +1759,7 @@ pub(super) async fn storage_encrypt_handler(
 /// Decrypt data from persistent storage
 pub(super) async fn storage_decrypt_handler(
     State(state): State<AppState>,
+    axum::Extension(scope): axum::Extension<crate::job_ticket::Scope>,
     Json(req): Json<StorageDecryptRequest>,
 ) -> Result<Json<StorageDecryptResponse>, ApiError> {
     // Check if keystore is ready
@@ -1752,6 +1768,9 @@ pub(super) async fn storage_decrypt_handler(
             "Keystore not ready. Waiting for DAO approval and master key from MPC.".to_string()
         ));
     }
+
+    // Whose cell this is: the job's ticket's project, and one of its run's accounts.
+    scope.hold(&state, |ticket| ticket.admits_storage(req.project_uuid.as_deref(), &req.account_id))?;
 
     // Build seed for key derivation (same as encrypt)
     let seed = if let Some(ref project_uuid) = req.project_uuid {

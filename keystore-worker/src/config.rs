@@ -23,12 +23,23 @@ pub struct Config {
     pub near_contract_id: Option<String>,
 
     /// Allowed worker token hashes (SHA256) - for TEE workers only
-    /// Grants access to: /decrypt, /encrypt, /decrypt-raw, /storage/*
+    /// Grants access to: /decrypt, /storage/*, /vrf/generate, /payment-key/top-up
     pub allowed_worker_token_hashes: Vec<String>,
 
     /// Allowed coordinator token hashes (SHA256) - for coordinator only
     /// Grants access to: /add_generated_secret, /update_user_secrets
     pub allowed_coordinator_token_hashes: Vec<String>,
+
+    /// SHA256 hashes of the tokens of the operator's own services (the vault
+    /// monitor): `ALLOWED_OPS_TOKEN_HASHES`.
+    /// Grants access to: /admin/evict-customer, /admin/ban-vault — and to
+    /// nothing a job is served through. A worker's token does not open these.
+    pub allowed_ops_token_hashes: Vec<String>,
+
+    /// The Ed25519 public keys job tickets are verified under
+    /// (`JOB_TICKET_PUBLIC_KEYS`, see `job_ticket`). Empty only on a keystore
+    /// outside the TEE, where the ticket door is open.
+    pub job_ticket_public_keys: Vec<[u8; 32]>,
 
     /// TEE mode (outlayer_tee, none)
     pub tee_mode: TeeMode,
@@ -282,6 +293,16 @@ impl Config {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let allowed_ops_token_hashes = std::env::var("ALLOWED_OPS_TOKEN_HASHES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let job_ticket_public_keys =
+            crate::job_ticket::public_keys_from_env(&std::env::var("JOB_TICKET_PUBLIC_KEYS").unwrap_or_default())?;
+
         let tee_mode_raw = std::env::var("TEE_MODE").unwrap_or_else(|_| "none".to_string());
         let tee_mode = match tee_mode_raw.trim().trim_matches('"').trim_matches('\'').to_lowercase().as_str() {
             "outlayer_tee" => TeeMode::OutlayerTee,
@@ -311,6 +332,8 @@ impl Config {
             near_contract_id: chain.near_contract_id,
             allowed_worker_token_hashes,
             allowed_coordinator_token_hashes,
+            allowed_ops_token_hashes,
+            job_ticket_public_keys,
             tee_mode,
             operator_account_id: chain.operator_account_id,
             keystore_key_type,
@@ -326,6 +349,18 @@ impl Config {
 
         if self.allowed_coordinator_token_hashes.is_empty() {
             tracing::warn!("No coordinator token hashes configured - coordinator endpoints will reject all requests");
+        }
+
+        if self.allowed_ops_token_hashes.is_empty() {
+            tracing::warn!("No ops token hashes configured - /admin/evict-customer and /admin/ban-vault will reject all requests");
+        }
+
+        if self.tee_mode == TeeMode::OutlayerTee && self.job_ticket_public_keys.is_empty() {
+            anyhow::bail!(
+                "TEE_MODE=outlayer_tee requires JOB_TICKET_PUBLIC_KEYS: the public key of the coordinator's \
+                 JOB_TICKET_SIGNING_KEY (64 hex characters). Without it every worker request would be served \
+                 for whatever the worker names."
+            );
         }
 
         if self.tee_mode == TeeMode::OutlayerTee && self.operator_account_id.is_none() {

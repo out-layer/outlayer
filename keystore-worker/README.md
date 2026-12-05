@@ -70,8 +70,8 @@ are the owner's.
 
 A wallet's scope — which master its keys derive from — arrives in `X-Customer-Vault`: a
 vault's account id, or an owner path. A secret is never sealed under an owner's master: the
-secrets of an owner's wallet are under the default master, and `/encrypt` and
-`/decrypt-raw` refuse an owner scope.
+secrets of an owner's wallet are under the default master, and `/payment-key/top-up`
+refuses an owner scope.
 
 The contract side, and what the DAO owner and the DAO account's full-access key can do at
 this stage, is in [keystore-dao-contract/README.md](../keystore-dao-contract/README.md).
@@ -129,7 +129,8 @@ re-registers and retries.
 | `GET /health` | none | `{"status": "ok", "tee_mode": "outlayer_tee" \| "none"}` |
 | `POST /pubkey` | none; coordinator or worker token when `vault_id` is set | public key to encrypt a secret to |
 | `GET /vrf/pubkey` | none | VRF public key |
-| `POST /decrypt`, `/encrypt`, `/decrypt-raw`, `/storage/encrypt`, `/storage/decrypt`, `/vrf/generate` | worker token + TEE session | job secrets and declared keys; storage; VRF |
+| `POST /decrypt`, `/storage/encrypt`, `/storage/decrypt`, `/vrf/generate` | worker token + TEE session + the job's ticket (`X-Job-Ticket`) | job secrets and declared keys; storage; VRF — for the user, the predecessor and the project the ticket names ([Job tickets](#job-tickets)) |
+| `POST /payment-key/top-up` | worker token + TEE session | `{owner, nonce, amount}`: the keystore reads the key's row from the contract at the final block (a request carries no blob), adds the amount and answers the re-sealed blob, the key's SHA-256, `project_ids`, `max_per_call` and its `statement` of them — `OUTLAYER_PAYMENT_KEY/V1`, signed by the ed25519 registration key in the keystore DAO — never the key. The coordinator records a key's name only with that statement. `amount` `0` names a new key and re-seals nothing. A row the contract does not hold yet answers 503 |
 | `POST /add_generated_secret`, `/update_user_secrets` | coordinator token | secrets generated inside the keystore; secret updates |
 | `POST /encryption-pubkey` | coordinator token | public key a client seals an input to (`outlayer:encryption-keys`, `open`) |
 | `POST /wallet/*` (derive-address, sign, evm/*, solana/*, sign-policy, sign-secret-store, sign-secret-delete, check-policy, encrypt-policy, decrypt-policy, open-policy, derive-ephemeral-key) | coordinator token | custody wallets. `encrypt-policy` and `open-policy` answer a policy's ciphertext and plaintext with the `OUTLAYER_WALLET_POLICY/V1` statement (`dao`, `wallet`, `blob`, `policy`, `vote`) signed by the ed25519 registration key in the keystore DAO; without that key, or for a plaintext that is not JSON, they refuse |
@@ -138,8 +139,8 @@ re-registers and retries.
 | `POST /sign-vault-verification` | coordinator token | verifies a vault and submits `mark_vault_verified` on the DAO |
 | `POST /derive-vault-tee-key` | coordinator or worker token | public key a vault must carry for the keystore |
 | `POST /tee-challenge`, `/register-tee` | coordinator or worker token | TEE session |
-| `GET /admin/loaded-vaults` | coordinator or worker token | vault masters currently in memory |
-| `POST /admin/evict-customer`, `/admin/ban-vault` | worker token | drop a vault master; ban a vault on the DAO |
+| `GET /admin/loaded-vaults` | coordinator or worker token | vault masters currently in memory, TEE sessions held, and `job_tickets`: what the ticket door served and refused since this instance started |
+| `POST /admin/evict-customer`, `/admin/ban-vault` | ops token (`ALLOWED_OPS_TOKEN_HASHES`) | drop a vault master; ban a vault on the DAO. A worker's token does not open them |
 
 **A route with no token costs nothing to answer.** The listener is reachable from the
 internet and has no rate limit of its own. The three routes above marked `none` derive or
@@ -213,6 +214,8 @@ membership and ownership are read from the chain. A body that names `signing_key
 | `NEAR_CONTRACT_ID` | yes, to read secrets, except for a production DAO | the contract secrets are read from (`outlayer.near`) |
 | `ALLOWED_WORKER_TOKEN_HASHES` | yes | comma-separated SHA-256 hex of worker tokens |
 | `ALLOWED_COORDINATOR_TOKEN_HASHES` | yes | comma-separated SHA-256 hex of coordinator tokens |
+| `ALLOWED_OPS_TOKEN_HASHES` | for the vault monitor | comma-separated SHA-256 hex of the operator's own services' tokens: `/admin/evict-customer`, `/admin/ban-vault` |
+| `JOB_TICKET_PUBLIC_KEYS` | with `outlayer_tee` | comma-separated Ed25519 public keys, 64 hex each: the public half of the coordinator's `JOB_TICKET_SIGNING_KEY` (two while it rotates). Without it a keystore in the TEE does not start |
 | `TEE_MODE` | no (`none`) | `outlayer_tee` or `none` |
 | `USE_TEE_REGISTRATION` | no (`false`) | `true`: master from MPC after the DAO vote |
 | `OPERATOR_ACCOUNT_ID` | with `outlayer_tee`, except for a production DAO | account whose access keys admit a worker (`worker.outlayer.near`) |
@@ -392,7 +395,9 @@ No other binding exists; any other `bind` value is refused.
   naming one of those members twice is neither and is refused (422) before
   either parser reads it. The answer is an object with independent parts:
   `{"secrets": {"status": "decrypted", "plaintext_secrets": …} | {"status": "not_found", "error": …}, "signing_keys": {path: seed_hex}, "encryption_keys": {path: key_hex}, "task_key": …}`
-  (each part only when the request asked for it).
+  (each part only when the request asked for it; `task_key` is also left out
+  beside a row that admitted the caller by a rule naming no account, unless the
+  caller is the row's owner).
 - **Independent checks.** The keys are judged first and in full; any refusal
   fails the whole request with `{"error": …, "code": "signing_keys_refused"}`
   before the row is read. The row is then judged by its own access condition,
@@ -422,7 +427,7 @@ No other binding exists; any other `bind` value is refused.
   in its place. A `wasm` key cannot name a vault.
 - `signing_key_seed_audit` in `api_tests.rs` pins the root against every other
   family, for both string shapes. A caller-written seed — a raw seed sent to
-  `/pubkey`, `/encrypt` or `/add_generated_secret`, or a `Repo` secret
+  `/pubkey` or `/add_generated_secret`, or a `Repo` secret
   accessor's `{repo}:{owner}[:{branch}]`, whose repository and branch are free
   strings on chain — that starts with `signing-key:`, `encryption-key:` or
   `task-key:` is refused with a 400; a repository URL never starts there. Were
@@ -454,13 +459,49 @@ proposal.
 
 The keystore has no session for this worker: it restarted, the session is older than an hour
 ("TEE session expired"), the request carries another bearer token than the handshake did, or
-the worker never completed the handshake. The worker re-registers on this error for `/decrypt`, `/encrypt` and
-`/decrypt-raw`; if that fails, check that the worker's key is still an access key on
+the worker never completed the handshake. The worker re-registers on this error for `/decrypt` and
+`/payment-key/top-up`; if that fails, check that the worker's key is still an access key on
 `OPERATOR_ACCOUNT_ID`.
+
+### "job_ticket_…"
+
+A request at the ticket door was refused (403). `job_ticket_expired`: the job outran its
+execution limit plus the claim margin. Every other code — `job_ticket_missing`,
+`job_ticket_malformed`, `job_ticket_signature`, `job_ticket_not_yet_valid`, `job_ticket_scope` —
+is something an honest worker of this release never causes: a worker sends the ticket its job
+was claimed with and names what the job carries. Check that `JOB_TICKET_PUBLIC_KEYS` holds the
+public key the coordinator logs at start; if it does, treat the worker as compromised
+(stop its CVM, remove its key from the operator account).
 
 ### "Invalid worker token"
 
 The worker's `KEYSTORE_AUTH_TOKEN` hashes to nothing in `ALLOWED_WORKER_TOKEN_HASHES`.
+
+## Job tickets
+
+A worker's token and TEE session say which instance is calling, not for whom. The coordinator
+dispatches the jobs, so it signs each execute job's facts when a worker claims it, and the
+worker sends that ticket in `X-Job-Ticket` with every request it makes for the job. The
+keystore takes the user, the predecessor and the project from the ticket: a worker opens what
+the jobs dispatched to it are owed, and nothing of an account whose job runs elsewhere.
+
+| Route | What must equal the ticket |
+|---|---|
+| `/decrypt` | `user_account_id`; `predecessor_id` when sent; a keyed request's `project_id`, exactly (absent where the ticket has none). With a project, the row's accessor is that project. Without one, the row's accessor is the ticket's code — a `Repo` row its `code_repo`, a `WasmHash` row its `code_wasm_hash` — the executed hash is that `code_wasm_hash`, and a keyed request is served only where the ticket names one: a repository's ticket derives no key. The row's owner and profile are the caller's and the manifest's to name: each row is judged by its own access condition, for the ticket's user |
+| `/storage/*` | `project_uuid` (storage is a project's: a run without one has none); `account_id` is the ticket's user, its predecessor, `@worker`, or `anonymous` for a run with no user |
+| `/vrf/generate` | `alpha` starts with `vrf:{request_id}:{vrf_sender}:` |
+
+A ticket is `base64url(payload) "." base64url(signature)`: the payload is JSON (`v`, `job_id`,
+`kind`, `request_id`, `project_id`, `project_uuid`, `code_repo`, `code_wasm_hash`,
+`user_account_id`, `predecessor_id`,
+`vrf_sender`, `not_before`, `expires_at`), the signature Ed25519 over
+`OUTLAYER_JOB_TICKET/V1`, a newline and the payload bytes, under one of
+`JOB_TICKET_PUBLIC_KEYS`. It is not single-use and names no worker: it fixes what an answer may
+contain, and is worth nothing without a worker's token and session.
+
+Refusals are counted and read with `GET /admin/loaded-vaults` (`job_tickets`); the coordinator
+relays them in `/health/detailed` and records new ones as the ops event
+`keystore_ticket_refused`.
 
 ## Development
 

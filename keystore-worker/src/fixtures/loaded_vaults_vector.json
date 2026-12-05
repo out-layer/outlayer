@@ -1,0 +1,19 @@
+{
+  "about": "GET /admin/loaded-vaults as the keystore answers it and the coordinator reads it. The same file is in outlayer-coordinator/src/fixtures and near-offshore/keystore-worker/src/fixtures.",
+  "body": {
+    "vaults": [
+      "vault.alice.near"
+    ],
+    "count": 1,
+    "tee_sessions": 3,
+    "job_tickets": {
+      "served": 5,
+      "refused_missing": 1,
+      "refused_malformed": 2,
+      "refused_signature": 3,
+      "refused_not_yet_valid": 4,
+      "refused_scope": 6,
+      "expired": 7
+    }
+  }
+}

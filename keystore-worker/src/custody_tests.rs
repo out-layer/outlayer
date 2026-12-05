@@ -13,6 +13,8 @@ fn state() -> AppState {
         near_rpc_url: "http://127.0.0.1:1".into(),
         allowed_worker_token_hashes: vec![],
         allowed_coordinator_token_hashes: vec![],
+        allowed_ops_token_hashes: vec![],
+        job_ticket_public_keys: vec![],
         tee_mode: crate::config::TeeMode::None,
         operator_account_id: None,
         near_contract_id: None,

@@ -9,8 +9,7 @@
 //!
 //! ### Worker-only endpoints (ALLOWED_WORKER_TOKEN_HASHES):
 //! - POST /decrypt - Decrypt secrets from contract, and derive declared signing keys
-//! - POST /encrypt - Encrypt data (for TopUp flow)
-//! - POST /decrypt-raw - Decrypt raw data with seed
+//! - POST /payment-key/top-up - Re-seal a payment key's blob with a new balance
 //! - POST /storage/encrypt - Encrypt persistent storage data
 //! - POST /storage/decrypt - Decrypt persistent storage data
 //! - POST /vrf/generate - Generate VRF output (verifiable random)
@@ -25,7 +24,7 @@
 //!
 //! ## Security Model
 //!
-//! Workers (running in TEE) get access to decrypt/encrypt endpoints.
+//! Workers (running in TEE) get access to the decrypt, storage, VRF and top-up endpoints.
 //! Coordinator (NOT in TEE) only gets access to secret management endpoints
 //! that require additional NEP-413 signature verification.
 
@@ -45,7 +44,7 @@ use tower_http::trace::TraceLayer;
 #[path = "api_support.rs"]
 mod support;
 use support::*;
-pub(crate) use support::{ApprovalInfo, WalletOpenPolicyRequest, WalletSignResponse};
+pub(crate) use support::{ApprovalInfo, SecretAccessor, WalletOpenPolicyRequest, WalletSignResponse};
 
 /// How many approval (or rejection) votes one signing request may carry.
 ///
@@ -300,6 +299,8 @@ pub struct AppState {
     tee_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, TeeSession>>>,
     /// Refused bearer tokens, counted for the whole keystore (`auth_guard`).
     pub auth_guard: std::sync::Arc<crate::auth_guard::AuthGuard>,
+    /// What the ticket door served and refused (`job_ticket`).
+    pub ticket_counts: std::sync::Arc<crate::job_ticket::Counts>,
 }
 
 impl AppState {
@@ -327,6 +328,7 @@ impl AppState {
             tee_challenges: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             tee_sessions: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             auth_guard: std::sync::Arc::new(crate::auth_guard::AuthGuard::default()),
+            ticket_counts: Default::default(),
         }
     }
 
@@ -604,7 +606,7 @@ pub(crate) const DECLARED_KEY_ROOTS: [&str; 4] = [
 
 /// Refuse a seed a caller spells when it starts at a declared-key root.
 ///
-/// `/pubkey`, `/encrypt` and `/add_generated_secret` derive from the seed they
+/// `/pubkey` and `/add_generated_secret` derive from the seed they
 /// are sent — a secret's seed, `repo:owner[:branch]` and its siblings, none of
 /// which starts at any of these roots. One that did would spell a declared
 /// key's derivation string.
@@ -775,20 +777,30 @@ impl IntoResponse for ApiError {
 /// Route access levels:
 /// - Public (no auth): /health, /pubkey, /vrf/pubkey — and no other: see the
 ///   rule where they are mounted
-/// - Worker-only (ALLOWED_WORKER_TOKEN_HASHES): /decrypt, /encrypt, /decrypt-raw, /storage/*
+/// - Worker-only (ALLOWED_WORKER_TOKEN_HASHES): /decrypt, /storage/*, /vrf/generate (each with its
+///   job's ticket), /payment-key/top-up
+/// - Ops-only (ALLOWED_OPS_TOKEN_HASHES): /admin/evict-customer, /admin/ban-vault
 /// - Coordinator-only (ALLOWED_COORDINATOR_TOKEN_HASHES): /add_generated_secret, /update_user_secrets,
 ///   /encryption-pubkey, /wallet/*
 pub fn create_router(state: AppState) -> Router {
     // Worker-only routes (for TEE workers)
     // These endpoints require valid worker token - coordinator CANNOT access them
     // TEE session middleware runs AFTER auth (inner layer runs first in axum)
-    let worker_routes = Router::new()
+    // What a job is served through: each request carries the job's ticket, and
+    // the user, the predecessor and the project it is served for are the
+    // ticket's (`job_ticket::door`).
+    let job_routes = Router::new()
         .route("/decrypt", post(decrypt_handler))
-        .route("/encrypt", post(encrypt_handler)) // For TopUp flow - re-encrypt with new balance
-        .route("/decrypt-raw", post(decrypt_raw_handler)) // For TopUp flow - decrypt raw data with seed
         .route("/storage/encrypt", post(storage_encrypt_handler))
         .route("/storage/decrypt", post(storage_decrypt_handler))
         .route("/vrf/generate", post(vrf_generate_handler))
+        .route_layer(middleware::from_fn_with_state(state.clone(), crate::job_ticket::door));
+
+    let worker_routes = Router::new()
+        .merge(job_routes)
+        // A payment key's top-up is a system task with no job: it answers the
+        // re-sealed blob and never the key (`payment_key_top_up_handler`).
+        .route("/payment-key/top-up", post(payment_key_top_up_handler))
         .merge(crate::custody::custody_worker_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -830,11 +842,9 @@ pub fn create_router(state: AppState) -> Router {
             coordinator_auth_middleware,
         ));
 
-    // Admin routes — internal-only side-channel for the monitoring
-    // service to forcibly drop a per-customer master from cache when a
-    // vault is banned. Auth piggybacks on the worker token so anything
-    // that already speaks to /decrypt can also evict — see the route's
-    // doc-comment on `/admin/evict-customer` for the threat model.
+    // Admin routes — the monitoring service's side-channel to drop a
+    // per-customer master from cache and to ban a vault. Their own token list
+    // (`ops_auth_middleware`): a worker's token does not open them.
     // Read-only admin: worker OR coordinator token (see `admin_read_auth_middleware`).
     let admin_read_routes = Router::new()
         .route("/admin/loaded-vaults", get(admin_loaded_vaults_handler))
@@ -845,14 +855,12 @@ pub fn create_router(state: AppState) -> Router {
 
     let admin_routes = Router::new()
         .route("/admin/evict-customer", post(admin_evict_customer_handler))
-        // Race-attack monitor calls this. Worker-token-only —
-        // unlike vault_routes, this MUTATES on-chain state by submitting
-        // a `ban_vault` tx, so the auth boundary is intentionally
-        // tight. Operator's monitoring service must hold a worker token.
+        // Race-attack monitor calls this. It MUTATES on-chain state by
+        // submitting a `ban_vault` tx, so only the ops token opens it.
         .route("/admin/ban-vault", post(admin_ban_vault_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            worker_auth_middleware,
+            ops_auth_middleware,
         ));
 
     // Vault provisioning routes — accept EITHER coordinator OR worker
@@ -1291,6 +1299,7 @@ fn enforce_agent_secret(caller: &str, owner: &str, profile: &str) -> Result<(), 
 async fn decrypt_handler(
     State(state): State<AppState>,
     worker: Option<axum::Extension<WorkerIdentity>>,
+    axum::Extension(scope): axum::Extension<crate::job_ticket::Scope>,
     request: axum::extract::Request,
 ) -> Response {
     use axum::extract::FromRequest;
@@ -1299,7 +1308,7 @@ async fn decrypt_handler(
     // it first, as it always did.
     if !json_content_type(request.headers()) {
         return match Json::<DecryptRequest>::from_request(request, &state).await {
-            Ok(Json(req)) => decrypt_secrets_only(state, worker, req).await.into_response(),
+            Ok(Json(req)) => decrypt_secrets_only(state, worker, scope, req).await.into_response(),
             Err(rejection) => rejection.into_response(),
         };
     }
@@ -1309,11 +1318,11 @@ async fn decrypt_handler(
     };
     match body_shape(&bytes) {
         BodyShape::Keyed => match Json::<KeyedDecryptRequest>::from_bytes(&bytes) {
-            Ok(Json(req)) => decrypt_with_keys(state, worker, req).await.into_response(),
+            Ok(Json(req)) => decrypt_with_keys(state, worker, scope, req).await.into_response(),
             Err(rejection) => rejection.into_response(),
         },
         BodyShape::SecretsOnly => match Json::<DecryptRequest>::from_bytes(&bytes) {
-            Ok(Json(req)) => decrypt_secrets_only(state, worker, req).await.into_response(),
+            Ok(Json(req)) => decrypt_secrets_only(state, worker, scope, req).await.into_response(),
             Err(rejection) => rejection.into_response(),
         },
         BodyShape::Ambiguous(reason) => (
@@ -1424,12 +1433,23 @@ fn worker_key(worker: &Option<axum::Extension<WorkerIdentity>>) -> String {
 async fn decrypt_secrets_only(
     state: AppState,
     worker: Option<axum::Extension<WorkerIdentity>>,
+    scope: crate::job_ticket::Scope,
     req: DecryptRequest,
 ) -> Result<Json<DecryptResponse>, ApiError> {
     // Check if keystore is ready (has master key from MPC)
     if !state.is_ready() {
         return Err(not_ready());
     }
+    // Whose row this is asked for is the job's ticket's to say, not the worker's.
+    scope.hold(&state, |ticket| {
+        ticket.admits_decrypt(
+            &req.user_account_id,
+            req.predecessor_id.as_deref(),
+            crate::job_ticket::RunProject::ByRow,
+            Some(&req.accessor),
+            req.executed_wasm_sha256.as_deref(),
+        )
+    })?;
     let worker_key = worker_key(&worker);
     let OpenedRow { plaintext_secrets, .. } = decrypt_secret_row(
         &state,
@@ -1467,17 +1487,30 @@ async fn decrypt_secrets_only(
 /// declared keys or without. What it says of the run is validated first; the
 /// project is established on the contract by the reads the declared keys
 /// need, made once; and the key is derived only beside a row that opened,
-/// with how the row admitted the caller. A row that does not exist yields no
-/// task key and the answer says so by leaving it out; so does a caller or a
-/// predecessor that is no account, on a request that names no declared key.
+/// for the row's owner or a caller the row admitted by name. A row that does
+/// not exist, or that admitted the caller by a rule naming no account, yields
+/// no task key and the answer says so by leaving it out; so does a caller or
+/// a predecessor that is no account, on a request that names no declared key.
 async fn decrypt_with_keys(
     state: AppState,
     worker: Option<axum::Extension<WorkerIdentity>>,
+    scope: crate::job_ticket::Scope,
     req: KeyedDecryptRequest,
 ) -> Result<Json<KeyedDecryptResponse>, ApiError> {
     if !state.is_ready() {
         return Err(not_ready());
     }
+    // The user every `signer` key is bound to, the predecessor and the project
+    // are the job's ticket's to say, not the worker's.
+    scope.hold(&state, |ticket| {
+        ticket.admits_decrypt(
+            &req.user_account_id,
+            req.predecessor_id.as_deref(),
+            crate::job_ticket::RunProject::Keyed(req.project_id.as_deref()),
+            req.accessor.as_ref(),
+            req.executed_wasm_sha256.as_deref(),
+        )
+    })?;
     let worker_key = worker_key(&worker);
     let task_id_str = req.task_id.as_deref().unwrap_or("unknown");
 
@@ -1618,10 +1651,14 @@ async fn decrypt_with_keys(
             },
         ),
     };
-    // Only beside a row that opened: the key belongs to the owner whose row
-    // admitted this run.
+    // Only beside a row that opened, and only to the owner's own run or to a
+    // run the row admitted by name: the key opens every task of that owner in
+    // the project, so a row open to everyone, to a pattern or to holders of a
+    // token admits the run and yields no key.
     let task_key = match (&task_run, &task_project, &secrets) {
-        (Some(task), Some(uuid), Some(SecretsOutcome::Decrypted { .. })) => {
+        (Some(task), Some(uuid), Some(SecretsOutcome::Decrypted { .. }))
+            if admitted_by_name || req.user_account_id == task.owner.as_str() =>
+        {
             let input = crate::task_keys::TaskKeyInput::new(uuid, &task.owner);
             let key = state
                 .keystore
@@ -2434,140 +2471,157 @@ fn project_uuid(
     crate::signing_keys::ProjectUuid::parse(uuid).map_err(|m| format!("project {}: {m}", id.as_str()))
 }
 
-/// Encrypt plaintext data
+/// Top up a payment key: the keystore reads the key's row from the contract,
+/// adds the amount to its balance and answers the row's blob sealed again —
+/// with the key's name and limits, and its statement of them. The key inside
+/// never leaves the keystore.
 ///
-/// Used by workers to re-encrypt secrets after TopUp:
-/// 1. Worker decrypts current Payment Key data via /decrypt-raw
-/// 2. Worker parses JSON, updates initial_balance
-/// 3. Worker calls /encrypt to get new encrypted data
-/// 4. Worker calls promise_yield_resume with new encrypted data
-async fn encrypt_handler(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<EncryptRequest>,
-) -> Result<Json<EncryptResponse>, ApiError> {
-    // Check if keystore is ready
-    if !state.is_ready() {
-        tracing::warn!("Encrypt request rejected - keystore not ready");
-        return Err(ApiError::Unauthorized(
-            "Keystore not ready. Waiting for DAO approval and master key from MPC.".to_string()
-        ));
-    }
-
-    tracing::info!(
-        seed = %seed_for_log(&req.seed),
-        "Received encrypt request"
-    );
-
-    refuse_declared_key_seed(&req.seed)?;
-
-    // Decode plaintext from base64
-    let plaintext_bytes = base64::decode(&req.plaintext_base64)
-        .map_err(|e| ApiError::BadRequest(format!("Invalid base64 in plaintext: {}", e)))?;
-
-    // Which master. A blob re-encrypted under the wrong one cannot be read
-    // back by the party that stored it, so the scope has to travel with every
-    // step of a re-encryption, not just the first.
-    let customer = extract_customer_from_header(&headers)?;
-    refuse_owner_scope(customer.as_ref())?;
-
-    // Encrypt with derived key
-    let keystore = state.keystore.read().await;
-    let encrypted_bytes = keystore
-        .encrypt(customer.as_ref(), &req.seed, &plaintext_bytes)
-        .map_err(|e| ApiError::InternalError(format!("Failed to encrypt data: {}", e)))?;
-
-    let encrypted_base64 = base64::encode(&encrypted_bytes);
-
-    tracing::info!(
-        seed = %seed_for_log(&req.seed),
-        plaintext_len = plaintext_bytes.len(),
-        encrypted_len = encrypted_bytes.len(),
-        "Successfully encrypted data"
-    );
-
-    Ok(Json(EncryptResponse { encrypted_base64 }))
-}
-
-/// Decrypt raw encrypted data directly
+/// A payment key's row (`system:payment_key:{owner}:{nonce}`) is a JSON object
+/// holding the key itself, `initial_balance`, `project_ids` and `max_per_call`.
+/// The worker relays the contract's event and resumes the contract with the
+/// answer. What it gets back is what it has to pass on and nothing a caller
+/// could spend: the re-sealed blob, the SHA-256 of the key (the name the
+/// coordinator keeps the key under), and the two limits the coordinator
+/// enforces.
 ///
-/// Used by workers for TopUp flow:
-/// 1. Worker receives encrypted_data from SystemEvent::TopUpPaymentKey
-/// 2. Worker calls /decrypt-raw with seed and encrypted_data
-/// 3. Worker receives plaintext Payment Key JSON
-/// 4. Worker updates balance and calls /encrypt
-async fn decrypt_raw_handler(
+/// The blob is the CHAIN's, read here at the final block: a request carries no
+/// ciphertext. Anyone can seal a blob to a payment key's seed (`/pubkey` gives
+/// the key to do it), so a blob handed in would let the caller choose the key
+/// that this route then names for an account. The master it is opened under is
+/// the row's own vault binding, read with it.
+///
+/// The name is stated (`payment_key::statement`), signed by this keystore's
+/// registration key: the coordinator records a key under a name only with that
+/// statement, so the worker in between cannot register a name of its own. A
+/// keystore with no registration key in the DAO answers no statement.
+///
+/// `amount` zero is a key's creation: nothing is re-sealed, and the answer
+/// names the key for the coordinator to register. A row the chain does not
+/// hold yet answers 503: the event that named it may be a block ahead of the
+/// block this keystore reads at, and the same request works a moment later.
+async fn payment_key_top_up_handler(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<DecryptRawRequest>,
-) -> Result<Json<DecryptRawResponse>, ApiError> {
-    // Check if keystore is ready
+    Json(req): Json<PaymentKeyTopUpRequest>,
+) -> Result<Json<PaymentKeyTopUpResponse>, ApiError> {
     if !state.is_ready() {
-        tracing::warn!("Decrypt-raw request rejected - keystore not ready");
-        return Err(ApiError::Unauthorized(
-            "Keystore not ready. Waiting for DAO approval and master key from MPC.".to_string()
-        ));
+        return Err(not_ready());
     }
-
-    tracing::info!(
-        seed = %seed_for_log(&req.seed),
-        "Received decrypt-raw request"
-    );
-
-    // Who reaches this handler: a worker approved on the register contract,
-    // carrying a worker credential (`worker_auth_middleware`) and an attested
-    // TEE session (`tee_session_middleware`). The plaintext it returns travels
-    // enclave to enclave and is never visible to the host, to the coordinator
-    // or to an operator — the same path `/decrypt` uses for a run's secrets.
-    //
-    // What this handler serves is the top-up flow: a payment key's own blob is
-    // decrypted, its balance bumped, and the result re-encrypted.
-    //
-    // The prefix refuses every `Repo`, `WasmHash` and `Project` seed, which is
-    // every row this flow has no business reading. What it does NOT do is scope
-    // a worker to the rows of the job it is running: a `system:payment_key:`
-    // seed names a row its owner stored with a condition of their own, and this
-    // handler does not consult that condition. Inside the trust boundary that
-    // is a scoping gap, not an exposure — closing it needs either a per-task
-    // capability the keystore can check, or the top-up moving inside the
-    // enclave the way `update_user_secrets_handler` already works for a user's
-    // own secrets.
-    if !req.seed.starts_with("system:payment_key:") {
-        tracing::warn!(seed = %seed_for_log(&req.seed), "decrypt-raw refused: not a payment-key seed");
-        return Err(ApiError::BadRequest(
-            "decrypt-raw serves the top-up flow's `system:payment_key:` blobs only. A stored \
-             secret is read through /decrypt, where its access condition is judged against the \
-             caller."
-                .to_string(),
-        ));
+    if req.owner.is_empty() || req.owner.contains(':') {
+        return Err(ApiError::BadRequest("owner must be an account id".to_string()));
     }
+    let amount: u128 = req
+        .amount
+        .parse()
+        .map_err(|_| ApiError::BadRequest("amount must be a number of minimal units".to_string()))?;
+    let seed = format!("system:payment_key:{}:{}", req.owner, req.nonce);
 
-    // Decode encrypted data from base64
-    let encrypted_bytes = base64::decode(&req.encrypted_base64)
-        .map_err(|e| ApiError::BadRequest(format!("Invalid base64 in encrypted_data: {}", e)))?;
+    let near_client = state.near_client.as_ref().ok_or_else(|| {
+        ApiError::InternalError("This keystore reads no contract (NEAR_RPC_URL / NEAR_CONTRACT_ID are not set), so it tops up no payment key.".to_string())
+    })?;
+    let accessor = accessor_to_contract_json(&SecretAccessor::System { secret_type: SystemSecretType::PaymentKey });
+    let row = near_client
+        .get_secret_with_vault_at(
+            accessor,
+            &req.nonce.to_string(),
+            &req.owner,
+            near_primitives::types::BlockReference::Finality(near_primitives::types::Finality::Final),
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "Failed to read a payment key's row from the contract");
+            ApiError::Unavailable("could not read the payment key from the contract right now; try again shortly".to_string())
+        })?;
+    let sealed = row
+        .profile
+        .as_ref()
+        .and_then(|profile| profile.get("encrypted_secrets"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            ApiError::Unavailable(format!(
+                "the contract holds no payment key {}:{} at its final block; try again shortly",
+                req.owner, req.nonce
+            ))
+        })?;
+    let sealed = base64::decode(sealed)
+        .map_err(|e| ApiError::InternalError(format!("the payment key's blob on the contract is not base64: {}", e)))?;
 
-    // Which master the blob was written under. Asking the default for a blob
-    // stored under a vault fails to decrypt — loudly, which is the right
-    // direction, but it means the scope has to be supplied.
-    let customer = extract_customer_from_header(&headers)?;
+    // The master the row is bound to on chain, loaded if it is a vault's.
+    let customer = parse_optional_vault_id(row.vault_id.as_deref())?;
     refuse_owner_scope(customer.as_ref())?;
+    state.ensure_customer_loaded(customer.as_ref()).await.map_err(ApiError::from_customer_load)?;
 
-    // Decrypt with derived key
     let keystore = state.keystore.read().await;
-    let plaintext_bytes = keystore
-        .decrypt(customer.as_ref(), &req.seed, &encrypted_bytes)
-        .map_err(|e| ApiError::InternalError(format!("Failed to decrypt data: {}", e)))?;
+    let plaintext = keystore
+        .decrypt(customer.as_ref(), &seed, &sealed)
+        .map_err(|e| ApiError::BadRequest(format!("the payment key's blob does not open: {}", e)))?;
+    let mut blob: serde_json::Value = serde_json::from_slice(&plaintext)
+        .map_err(|_| ApiError::BadRequest("the payment key's blob is not JSON".to_string()))?;
 
-    let plaintext_base64 = base64::encode(&plaintext_bytes);
+    // A blob with no `key` names no key: the row is not registered under an
+    // account in its place.
+    let key_hash = {
+        use sha2::{Digest, Sha256};
+        let key = blob.get("key").and_then(|v| v.as_str()).ok_or_else(|| {
+            ApiError::BadRequest(format!("payment key {}:{} has no `key` in its blob", req.owner, req.nonce))
+        })?;
+        hex::encode(Sha256::digest(key.as_bytes()))
+    };
+    let project_ids: Vec<String> = blob
+        .get("project_ids")
+        .and_then(|v| v.as_array())
+        .map(|ids| ids.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let max_per_call = blob.get("max_per_call").and_then(|v| v.as_str()).map(String::from);
+    let balance: u128 = blob
+        .get("initial_balance")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::BadRequest("the payment key's blob has no initial_balance".to_string()))?
+        .parse()
+        .map_err(|_| ApiError::BadRequest("the payment key's initial_balance is not a number".to_string()))?;
 
-    tracing::info!(
-        seed = %seed_for_log(&req.seed),
-        encrypted_len = encrypted_bytes.len(),
-        plaintext_len = plaintext_bytes.len(),
-        "Successfully decrypted raw data"
-    );
+    let statement = match crate::custody::statement_signer(&state, "a payment key's name") {
+        Ok((dao, registration)) => {
+            use ed25519_dalek::Signer;
+            let said = crate::payment_key::statement(&dao, &req.owner, req.nonce, &key_hash, &project_ids, max_per_call.as_deref());
+            Some(PaymentKeyStatement {
+                keystore_public_key: crate::custody::registration_public_key(&registration),
+                signature: hex::encode(registration.sign(said.as_bytes()).to_bytes()),
+            })
+        }
+        Err(_) => None,
+    };
 
-    Ok(Json(DecryptRawResponse { plaintext_base64 }))
+    if amount == 0 {
+        tracing::info!(owner = %req.owner, nonce = req.nonce, "Payment key named for its registration");
+        return Ok(Json(PaymentKeyTopUpResponse {
+            new_encrypted_data: None,
+            new_balance: balance.to_string(),
+            key_hash,
+            project_ids,
+            max_per_call,
+            statement,
+        }));
+    }
+
+    let new_balance = balance
+        .checked_add(amount)
+        .ok_or_else(|| ApiError::BadRequest("the top-up overflows the balance".to_string()))?;
+    blob["initial_balance"] = serde_json::Value::String(new_balance.to_string());
+    let updated = serde_json::to_vec(&blob)
+        .map_err(|e| ApiError::InternalError(format!("Failed to serialize the payment key: {}", e)))?;
+    let resealed = keystore
+        .encrypt(customer.as_ref(), &seed, &updated)
+        .map_err(|e| ApiError::InternalError(format!("Failed to seal the payment key: {}", e)))?;
+
+    tracing::info!(owner = %req.owner, nonce = req.nonce, amount = %amount, "Payment key topped up");
+    Ok(Json(PaymentKeyTopUpResponse {
+        new_encrypted_data: Some(base64::encode(&resealed)),
+        new_balance: new_balance.to_string(),
+        key_hash,
+        project_ids,
+        max_per_call,
+        statement,
+    }))
 }
 
 /// Add generated secrets to existing encrypted secrets
@@ -2650,16 +2704,16 @@ async fn add_generated_secret_handler(
         "Decrypted existing secrets"
     );
 
+    // The route takes no signature and the blob may be any row's from the
+    // chain: no answer names, or confirms, a key the blob holds. Only the
+    // caller's own `new_secrets` names are ever quoted back.
+    //
     // Validate that manual secrets don't use PROTECTED_ prefix
-    let protected_manual_keys: Vec<&String> = secrets_map.keys()
-        .filter(|k| k.starts_with("PROTECTED_"))
-        .collect();
-
-    if !protected_manual_keys.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "Manual secrets cannot use 'PROTECTED_' prefix (reserved for auto-generated secrets): {}",
-            protected_manual_keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ")
-        )));
+    if secrets_map.keys().any(|k| k.starts_with("PROTECTED_")) {
+        return Err(ApiError::BadRequest(
+            "Manual secrets cannot use the 'PROTECTED_' prefix: it is reserved for secrets generated in the TEE"
+                .to_string(),
+        ));
     }
 
     // Validate generated secret names MUST start with PROTECTED_
@@ -2676,19 +2730,14 @@ async fn add_generated_secret_handler(
         )));
     }
 
-    // 2. Check for collisions BEFORE generating
-    let mut collisions: Vec<String> = Vec::new();
-    for spec in &req.new_secrets {
-        if secrets_map.contains_key(&spec.name) {
-            collisions.push(spec.name.clone());
-        }
-    }
-
-    if !collisions.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "Cannot generate secrets: keys already exist: {}. Please use different names or remove existing keys first.",
-            collisions.join(", ")
-        )));
+    // 2. Check for collisions BEFORE generating. Which names collide is not
+    // said: the caller knows the names it sealed by hand.
+    if req.new_secrets.iter().any(|spec| secrets_map.contains_key(&spec.name)) {
+        return Err(ApiError::BadRequest(
+            "Cannot generate secrets: a name to generate is already among the secrets given. Use names that are not \
+             in the manual secrets."
+                .to_string(),
+        ));
     }
 
     // 3. Generate new secrets
@@ -3502,7 +3551,7 @@ fn refuse(state: &AppState, why: &str, token_hash: Option<&str>, answer: &str) -
 
 /// Worker authentication middleware
 ///
-/// For TEE worker-only endpoints: /decrypt, /encrypt, /decrypt-raw, /storage/*
+/// For TEE worker-only endpoints: /decrypt, /storage/*, /vrf/generate, /payment-key/top-up
 /// Checks Bearer token against ALLOWED_WORKER_TOKEN_HASHES.
 async fn worker_auth_middleware(
     State(state): State<AppState>,
@@ -3544,6 +3593,25 @@ async fn worker_auth_middleware(
         "✅ Worker authenticated successfully"
     );
 
+    Ok(next.run(req).await)
+}
+
+/// Ops authentication middleware
+///
+/// For the operator's own services: /admin/evict-customer, /admin/ban-vault.
+/// Checks Bearer token against ALLOWED_OPS_TOKEN_HASHES. A worker's token is
+/// not in that list: what runs guest code cannot ban or evict a vault.
+async fn ops_auth_middleware(
+    State(state): State<AppState>,
+    req: axum::http::Request<axum::body::Body>,
+    next: middleware::Next,
+) -> Result<Response, ApiError> {
+    let Some(token_hash) = bearer_token_hash(req.headers()) else {
+        return Err(refuse(&state, "Missing or malformed Authorization header in ops request", None, "Missing Authorization header"));
+    };
+    if !token_hash_allowed_ct(&state.config.allowed_ops_token_hashes, &token_hash) {
+        return Err(refuse(&state, "Unauthorized: token hash not in ops allowed list", Some(&token_hash), "Invalid ops token"));
+    }
     Ok(next.run(req).await)
 }
 
@@ -5200,7 +5268,7 @@ fn secret_scope(customer: Option<&crate::crypto::Customer>) -> Option<&crate::cr
     }
 }
 
-/// `/encrypt` and `/decrypt-raw` work under the default master or a vault's. An owner's
+/// `/payment-key/top-up` works under the default master or a vault's. An owner's
 /// master seals that owner's wallet keys and policy and nothing a caller hands in.
 fn refuse_owner_scope(customer: Option<&crate::crypto::Customer>) -> Result<(), ApiError> {
     match customer {
