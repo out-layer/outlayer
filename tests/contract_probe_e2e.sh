@@ -36,11 +36,12 @@ fi
 # config, or warns and uses the unkeyed host.
 source "$SCRIPT_DIR/lib/rpc.sh"
 
-PASS=0; FAILED=0; FAILED_NAMES=()
+PASS=0; FAILED=0; SKIPPED=0; FAILED_NAMES=(); SKIP_NAMES=()
 log()  { printf '\n\033[36m▶ %s\033[0m\n' "$*" >&2; }
 note() { printf '\033[35m• %s\033[0m\n' "$*" >&2; }
 pass() { printf '\033[32m✓ %s\033[0m\n' "$*" >&2; PASS=$((PASS+1)); }
 fail() { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; FAILED=$((FAILED+1)); FAILED_NAMES+=("$*"); }
+skip() { printf '\033[33m∅ SKIP: %s\033[0m\n' "$*" >&2; SKIPPED=$((SKIPPED+1)); SKIP_NAMES+=("$*"); }
 
 # A view call. Answers the raw JSON the contract returned, or `null`.
 view() {
@@ -117,7 +118,7 @@ if call "$CALLER" store_secrets \
     && note "P1 cleaned up (deposit refunded)" \
     || note "P1 cleanup FAILED, 0.1 NEAR left staked: $(near_why "$OUT")"
 else
-  note "P1 SKIPPED — the store was refused: $(near_why "$OUT")"
+  skip "P1 the store was refused: $(near_why "$OUT")"
 fi
 
 # ── P2: a payment key's profile IS its nonce, in one spelling ────────────────
@@ -139,9 +140,9 @@ acc_pk='{"System":"PaymentKey"}'
 N=$(view get_next_payment_key_nonce "$(jq -nc --arg a "$OTHER" '{account_id:$a}')")
 PRE=$(view get_secrets "$(jq -nc --argjson a "$acc_pk" --arg o "$OTHER" --arg p "$N" '{accessor:$a, profile:$p, owner:$o}')")
 if [[ ! "$N" =~ ^[0-9]+$ ]]; then
-  note "P2 SKIPPED — get_next_payment_key_nonce answered '$N'"
+  skip "P2 get_next_payment_key_nonce answered '$N'"
 elif [[ "$PRE" != "null" && -n "$PRE" ]]; then
-  note "P2 SKIPPED — $OTHER already holds a key at nonce $N, the nonce the contract calls next"
+  skip "P2 $OTHER already holds a key at nonce $N, the nonce the contract calls next"
 else
   if call "$OTHER" store_secrets \
         "$(jq -nc --argjson a "$acc_pk" --arg p "0$N" '{accessor:$a, profile:$p, encrypted_secrets_base64:"cHJvYmU=", access:"AllowAll", vault_id:null}')" \
@@ -173,43 +174,63 @@ else
     elif refused_with "nonce"; then
       pass "P2 a zero-padded nonce is refused outright: $(near_why "$OUT")"
     else
-      note "P2 INCONCLUSIVE — refused for another reason: $(near_why "$OUT")"
+      fail "P2 unjudged — the store was refused for another reason: $(near_why "$OUT")"
     fi
   fi
 fi
 
 # ── P3: freeze and unfreeze, by spelling ─────────────────────────────────────
 #
-# Needs a policy entry, and storing one needs a wallet signature — which only
-# the keystore can make. So this probe READS an existing policy rather than
-# arranging one: pass POLICY_PUBKEY for a wallet whose policy CALLER controls.
+# Needs a policy of CALLER's own that is neither frozen nor locked. Storing one
+# needs the wallet's signature, which the keystore makes behind the
+# coordinator's encrypt-policy and sign-policy: lib/hos_common.sh's
+# store_policy does all three for a fresh wallet of CALLER's, in a subshell so
+# that harness stays out of this one. The probe deletes the policy after
+# (deposit refunded). COORDINATOR_URL names the network's coordinator
+# (default: testnet's).
 log "P3 freeze/unfreeze and the key's spelling"
 
-POLICY_PUBKEY="${POLICY_PUBKEY:-}"
-if [[ -z "$POLICY_PUBKEY" ]]; then
-  note "P3 SKIPPED — set POLICY_PUBKEY to a wallet key whose policy $CALLER controls"
+P3_SEED="contract-probe-p3-$(date +%s)-$$"
+POLICY_PUBKEY=$(PARENT="$CALLER" P3_SEED="$P3_SEED" bash -c '
+  source "$1/lib/hos_common.sh"
+  hos_require >&2 || exit 1
+  read -r wid _ < <(wallet_address "$P3_SEED")
+  [[ -n "$wid" ]] || exit 1
+  store_policy "$P3_SEED" "$wid" "{\"rules\":{\"addresses\":{\"mode\":\"none\",\"list\":[]}}}" >&2 || exit 1
+  printf "%s" "$WALLET_PUBKEY"' _ "$SCRIPT_DIR")
+P3_ARGS=$(jq -nc --arg k "$POLICY_PUBKEY" '{wallet_pubkey:$k}')
+HAS=""
+if [[ "$POLICY_PUBKEY" == ed25519:* ]]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    HAS=$(view has_wallet_policy "$P3_ARGS"); [[ "$HAS" == true ]] && break; sleep 2
+  done
+fi
+if [[ "$POLICY_PUBKEY" != ed25519:* ]]; then
+  skip "P3 a policy of $CALLER's own could not be stored (the reason is above)"
+elif [[ "$HAS" != true ]]; then
+  skip "P3 the policy stored for $POLICY_PUBKEY never showed at a final block"
 else
   SHOUTED="ed25519:$(printf '%s' "${POLICY_PUBKEY#ed25519:}" | tr 'a-f' 'A-F')"
-  HAS=$(view has_wallet_policy "$(jq -nc --arg k "$POLICY_PUBKEY" '{wallet_pubkey:$k}')")
-  STATE=$(view get_wallet_policy "$(jq -nc --arg k "$POLICY_PUBKEY" '{wallet_pubkey:$k}')")
-  if [[ "$HAS" != "true" ]]; then
-    note "P3 SKIPPED — $CONTRACT_ID holds no policy for $POLICY_PUBKEY"
-  elif [[ "$(jq -r '.frozen' <<<"$STATE" 2>/dev/null)" != false || "$(jq -r '.locked' <<<"$STATE" 2>/dev/null)" != false ]]; then
-    # A freeze moves the version on and, under a lock, is not thawed by the owner:
-    # the probe would void the fixture's signed writes or leave it frozen.
-    note "P3 SKIPPED — the fixture's policy is frozen or locked; P3 needs one that is neither"
+  if call "$CALLER" freeze_wallet "$(jq -nc --arg k "$SHOUTED" '{wallet_pubkey:$k}')" '0 NEAR'; then
+    pass "P3 the shouted key froze the same wallet — freeze follows the KEY"
+    FROZEN=""
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      FROZEN=$(view get_wallet_policy "$P3_ARGS" | jq -r '.frozen' 2>/dev/null); [[ "$FROZEN" == true ]] && break; sleep 2
+    done
+    [[ "$FROZEN" == true ]] \
+      && pass "P3 the policy under the canonical key reads frozen" \
+      || fail "P3 the freeze landed, yet the policy under the canonical key reads frozen=$FROZEN at a final block"
+    call "$CALLER" unfreeze_wallet "$(jq -nc --arg k "$SHOUTED" '{wallet_pubkey:$k}')" '0 NEAR' \
+      && pass "P3 …and thawed it again" \
+      || fail "P3 froze but could NOT thaw with the same spelling: $(near_why "$OUT")"
+  elif refused_with "Wallet policy not found"; then
+    fail "P3 the same key in UPPER case answers 'Wallet policy not found' — an emergency freeze, and the way out of one, lost to capitalisation"
   else
-    if call "$CALLER" freeze_wallet "$(jq -nc --arg k "$SHOUTED" '{wallet_pubkey:$k}')" '0 NEAR'; then
-      pass "P3 the shouted key froze the same wallet — freeze follows the KEY"
-      call "$CALLER" unfreeze_wallet "$(jq -nc --arg k "$SHOUTED" '{wallet_pubkey:$k}')" '0 NEAR' \
-        && pass "P3 …and thawed it again" \
-        || fail "P3 froze but could NOT thaw with the same spelling: $(near_why "$OUT")"
-    elif refused_with "Wallet policy not found"; then
-      fail "P3 the same key in UPPER case answers 'Wallet policy not found' — an emergency freeze, and the way out of one, lost to capitalisation"
-    else
-      note "P3 INCONCLUSIVE — refused for another reason: $(near_why "$OUT")"
-    fi
+    fail "P3 unjudged — the freeze was refused for another reason: $(near_why "$OUT")"
   fi
+  call "$CALLER" delete_wallet_policy "$P3_ARGS" '0 NEAR' \
+    && note "P3 cleaned up (deposit refunded)" \
+    || note "P3 cleanup FAILED, the policy's deposit is left staked: $(near_why "$OUT")"
 fi
 
 # ── P4…P6: the refusals that must hold ───────────────────────────────────────
@@ -245,12 +266,13 @@ if call "$OTHER" store_secrets \
 else
   refused_with "does not exist" \
     && pass "P6 refused, naming the project" \
-    || note "P6 refused for another reason: $(near_why "$OUT")"
+    || fail "P6 unjudged — refused for another reason: $(near_why "$OUT")"
 fi
 
 echo
 log "SUMMARY"
-pass "passed: $PASS"
+[[ $SKIPPED -gt 0 ]] && for n in "${SKIP_NAMES[@]}"; do printf '\033[33m  ∅ %s\033[0m\n' "$n" >&2; done
+printf '▶ contract probe — %s passed, %s failed, %s skipped\n' "$PASS" "$FAILED" "$SKIPPED" >&2
 if [[ $FAILED -gt 0 ]]; then
   for n in "${FAILED_NAMES[@]}"; do printf '\033[31m  ✗ %s\033[0m\n' "$n" >&2; done
   echo "FAILED: $FAILED" >&2

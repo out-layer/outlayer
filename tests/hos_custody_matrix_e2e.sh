@@ -236,25 +236,70 @@ else
 fi
 
 # ── M. signing capabilities are default-DENY ───────────────────────────────
+#
+# Each policy below is asked with the condition met and broken. A raw
+# transaction signs only with the `raw_tx` sub-flag set beside `allowed`, so
+# the bodies are real transactions: a signed one is judged by recovering the
+# wallet's own address from the signature, not by its status alone.
 log "M signing capabilities on a wallet of its own"
 SEED_M="hos-caps-$(date +%s)-$$"
 read -r WID_M _ < <(wallet_address "$SEED_M")
+SIG_VERIFY="$HOS_LIB_DIR/sig_verify.py"
+# An EIP-1559 transfer on chain 1 (0x02 ‖ rlp(chainId, nonce, fees, gas, to, value, data, [])).
+EVM_TX="0x02f86c0180843b9aca00851bf08eb00082520894abababababababababababababababababababab880de0b6b3a764000080c0"
+# A legacy Solana message: 1 signer, 2 static keys, 1 instruction.
+SOL_TX=$(python3 -I -c '
+import base64
+m = bytes([1, 0, 1, 2]) + bytes(32) + bytes(range(32)) + bytes([7]) * 32
+m += bytes([1, 1, 1, 0, 4]) + b"\x02\x00\x00\x00"
+print(base64.b64encode(m).decode())')
 evm_msg()  { api "$SEED_M" POST /wallet/v1/evm/sign-message '{"chain":"ethereum","message":"hello"}' >/dev/null; }
-evm_raw()  { api "$SEED_M" POST /wallet/v1/evm/sign-transaction '{"chain":"ethereum","unsigned_tx":"0x02c0"}' >/dev/null; }
+evm_raw()  { api "$SEED_M" POST /wallet/v1/evm/sign-transaction "$(jq -nc --arg t "$EVM_TX" '{chain:"ethereum", unsigned_tx:$t}')" >/dev/null; }
 sol_msg()  { api "$SEED_M" POST /wallet/v1/solana/sign-message '{"chain":"solana","message":"hello"}' >/dev/null; }
+sol_raw()  { api "$SEED_M" POST /wallet/v1/solana/sign-transaction "$(jq -nc --arg t "$SOL_TX" '{chain:"solana", unsigned_tx:$t}')" >/dev/null; }
+# signed_by <desc> <kind> <address> <payload> — the last answer's signature is
+# the address's own.
+signed_by() {
+  local sig out; sig=$(jq -r '.signature // empty' <<<"$BODY")
+  if out=$(python3 -I "$SIG_VERIFY" "$2" "$3" "$sig" "$4" 2>&1); then pass "$1 ($out)"
+  else fail "$1 — not the wallet's signature: $out"; fi
+}
+caps_policy() { # caps_policy <desc> <capabilities-json> — stored, or the rows after it are unjudged
+  store_policy "$SEED_M" "$WID_M" "$(jq -nc --argjson c "$2" '{rules:{addresses:{mode:"none", list:[]}}} + (if $c == {} then {} else {capabilities:$c} end)')" \
+    || { fail "$1 — the policy could not be stored, its rows are unjudged"; return 1; }
+}
 if [[ -n "$WID_M" ]]; then
-  if store_policy "$SEED_M" "$WID_M" '{"rules":{"addresses":{"mode":"none","list":[]}}}'; then
+  api "$SEED_M" GET "/wallet/v1/address?chain=ethereum" >/dev/null; EVM_ADDR_M=$(jq -r '.address // empty' <<<"$BODY")
+  api "$SEED_M" GET "/wallet/v1/address?chain=solana" >/dev/null; SOL_ADDR_M=$(jq -r '.address // empty' <<<"$BODY")
+  if caps_policy "M1/M2" '{}'; then
     evm_msg; assert_denied "M1 EVM signing under a policy that does not mention it — default DENY" \
       && assert_msg "M1 names the flag the owner must set" "capabilities.evm_sign|evm_sign"
     sol_msg; assert_denied "M2 Solana signing under the same policy — default DENY" \
       && assert_msg "M2 names the flag" "capabilities.solana_sign|solana_sign"
   fi
-  if store_policy "$SEED_M" "$WID_M" '{"rules":{"addresses":{"mode":"none","list":[]}},"capabilities":{"evm_sign":{"allowed":true},"solana_sign":{"allowed":true}}}'; then
+  if caps_policy "M3…M6" '{"evm_sign":{"allowed":true},"solana_sign":{"allowed":true}}'; then
     evm_msg; assert_status "M3 EVM message signing once the capability is set" 200
     sol_msg; assert_status "M4 Solana message signing once the capability is set" 200
     evm_raw
     assert_denied "M5 a RAW EVM transaction still refused — raw_tx is a separate, default-off sub-flag" \
       && assert_msg "M5 names the sub-flag" "raw_tx"
+    sol_raw
+    assert_denied "M6 a RAW Solana transaction still refused — the same default-off sub-flag" \
+      && assert_msg "M6 names the sub-flag" "raw_tx"
+  fi
+  if caps_policy "M7/M8" '{"evm_sign":{"allowed":true,"raw_tx":true},"solana_sign":{"allowed":true,"raw_tx":true}}'; then
+    evm_raw; assert_status "M7 a RAW EVM transaction signs once raw_tx is set" 200 \
+      && signed_by "M7 the raw EVM signature is the wallet's" evmtx "$EVM_ADDR_M" "$EVM_TX"
+    sol_raw; assert_status "M8 a RAW Solana transaction signs once raw_tx is set" 200 \
+      && signed_by "M8 the raw Solana signature is the wallet's" solana "$SOL_ADDR_M" "$(base64 -d <<<"$SOL_TX" | xxd -p | tr -d '\n')"
+  fi
+  if caps_policy "M9/M10" '{"evm_sign":{"allowed":false,"raw_tx":true},"solana_sign":{"allowed":false,"raw_tx":true}}'; then
+    evm_msg; assert_denied "M9 EVM signing with the capability set to false" \
+      && assert_msg "M9 names the flag" "evm_sign"
+    evm_raw; assert_denied "M9 a RAW EVM transaction with allowed:false — raw_tx alone opens nothing"
+    sol_msg; assert_denied "M10 Solana signing with the capability set to false" \
+      && assert_msg "M10 names the flag" "solana_sign"
+    sol_raw; assert_denied "M10 a RAW Solana transaction with allowed:false — raw_tx alone opens nothing"
   fi
 else
   skip "M — the capabilities wallet could not be minted"

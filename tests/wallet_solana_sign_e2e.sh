@@ -16,12 +16,11 @@
 #   bytes with the key test 1 returned, and the same signature over changed bytes must not
 #   verify (tests/lib/sig_verify.py).
 #
-# NOT covered here (covered elsewhere, no extra infra needed):
-#   - solana_sign / solana_sign.raw_tx capability GATING — proven by the
-#     shared-tee-helpers unit test
-#     wallet_policy.rs::solana_sign_capability_defaults_and_raw_tx_subflag.
-#     (An end-to-end gating check needs an on-chain policy, which needs a
-#     funded wallet; gated/SKIPped like the other policy tests.)
+# NOT covered here: solana_sign / solana_sign.raw_tx capability GATING under an
+# on-chain policy. It is checked live in tests/hos_custody_matrix_e2e.sh, section
+# M (default deny, allowed, raw_tx refused then signed, allowed:false), and in
+# the shared-tee-helpers unit test
+# wallet_policy.rs::solana_sign_capability_defaults_and_raw_tx_subflag.
 #
 # Prerequisites:
 #   - Coordinator reachable at COORDINATOR_URL (default: mainnet
@@ -250,13 +249,6 @@ SIG=$(echo "$RESP_BODY" | jq -r '.signature')
 assert_solana_sig "$SIG" "tx signature shape"
 TX_HEX=$(base64 -d <<<"$TX_MSG_B64" | xxd -p | tr -d '\n')
 assert_signed_by solana "$SOL_ADDR" "$SIG" "$TX_HEX" "${TX_HEX%00}01" "tx signature is the wallet's (over the message bytes)"
-echo ""
-
-# Capability gating (solana_sign disabled / raw_tx default-OFF) requires an
-# on-chain policy → a funded wallet. Logic is unit-tested in shared-tee-helpers
-# (solana_sign_capability_defaults_and_raw_tx_subflag); skip the on-chain leg here.
-TOTAL=$((TOTAL + 1)); SKIPPED=$((SKIPPED + 1))
-echo -e "  ${YELLOW}SKIP${NC} solana_sign/raw_tx gating e2e (needs a funded wallet to store a policy; logic is unit-tested)"
 echo ""
 
 # ============================================================================
