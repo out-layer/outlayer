@@ -1,20 +1,18 @@
 #!/bin/bash
 # ============================================================================
-# Wallet Integration Tests — Mode 2: User with Policy
+# Wallet Integration Tests — Mode 2: a wallet with an approver
 #
-# Full cycle:
-#   1. Register wallet + approver (API key auth)
-#   2. Encrypt policy with limits, whitelist, approval threshold
-#   3. Agent operates within policy constraints
-#   4. Withdrawal triggers multisig approval
-#   5. Approver signs, threshold met, auto-execute
+#   1. Register a wallet and an approver (API key auth)
+#   2. Encrypt a policy with limits, a whitelist and an approval threshold
+#   3. The wallet's routes answer: policy status, dry-run, withdraw, request
+#      status, pending approvals, audit
+#
+# A policy is in force once it is stored on chain, which this script does not
+# do: what a policy enforces is tested by the live suites (`policy_*_e2e.sh`,
+# `approval_votes_e2e.sh`, `policy_lock_e2e.sh`).
 #
 # Prerequisites:
-#   - Coordinator running on localhost:8080. Steps 2, 14 and 15 call /internal/*
-#     with a worker token (WORKER_AUTH_TOKEN); a deployed coordinator answers
-#     those only from a worker host with a TEE session, so against one they are
-#     skipped with that reason, and the policy-enforcement steps that need step
-#     2's policy are skipped with them.
+#   - Coordinator running on localhost:8080
 #   - Keystore running on localhost:8081
 #   - PostgreSQL + Redis running
 # ============================================================================
@@ -214,39 +212,11 @@ else
 fi
 echo ""
 
-# Test 2: Activate policy locally (requires X-Internal-Wallet-Auth worker token)
-echo "2. Activate policy"
-WORKER_TOKEN="${WORKER_AUTH_TOKEN:-}"
-if [ "$HAS_POLICY" = true ] && [ -n "$WORKER_TOKEN" ]; then
-    ACTIVATE_BODY="{\"wallet_id\":\"$WALLET_ID\",\"encrypted_base64\":\"$ENCRYPTED_POLICY\"}"
-    RESP=$(curl -s -w "\n%{http_code}" -X POST \
-        -H "Content-Type: application/json" \
-        -H "X-Internal-Wallet-Auth: $WORKER_TOKEN" \
-        -H "X-Wallet-Id: $WALLET_ID" \
-        -d "$ACTIVATE_BODY" \
-        "${COORDINATOR_URL}/internal/activate-policy")
-    parse_response "$RESP"
-    if [ "$RESP_CODE" = "401" ] || [ "$RESP_CODE" = "403" ]; then
-        skip_test "activate policy" "HTTP $RESP_CODE: this coordinator answers /internal/* only from a TEE worker — run against a local coordinator"
-        POLICY_ACTIVE=false
-    else
-        assert_status "200" "$RESP_CODE" "POST /internal/activate-policy"
-        POLICY_ACTIVE=true
-    fi
-elif [ "$HAS_POLICY" = true ]; then
-    skip_test "activate policy" "set WORKER_AUTH_TOKEN to test"
-    POLICY_ACTIVE=false
-else
-    skip_test "activate policy" "no encrypted policy"
-    POLICY_ACTIVE=false
-fi
-echo ""
-
 # ============================================================================
-# Phase B: Policy Enforcement (dry-run tests)
+# Phase B: Policy status and dry-run
 # ============================================================================
 
-echo "=== Phase B: Policy Enforcement ==="
+echo "=== Phase B: Policy status and dry-run ==="
 echo ""
 
 # Test 3: Get policy
@@ -263,53 +233,21 @@ assert_status "200" "$RESP_CODE" "POST /withdraw/dry-run (within limits)"
 assert_json_field "$RESP_BODY" ".would_succeed" "true" "would_succeed=true (within limits)"
 echo ""
 
-# Test 5: Dry-run to non-whitelisted address
-echo "5. Dry-run: non-whitelisted address"
-if [ "${POLICY_ACTIVE:-false}" = true ]; then
-    DRYRUN_BAD_ADDR='{"chain":"near","to":"evil.near","amount":"1000000000000000000000000"}'
-    parse_response "$(curl_post "$API_KEY" "/wallet/v1/intents/withdraw/dry-run" "$DRYRUN_BAD_ADDR" "dryrun-badaddr-$(date +%s%N)")"
-    assert_status "200" "$RESP_CODE" "POST /withdraw/dry-run (non-whitelisted)"
-    assert_json_field "$RESP_BODY" ".would_succeed" "false" "would_succeed=false (non-whitelisted)"
-else
-    skip_test "dry-run non-whitelisted" "policy not active"
-fi
-echo ""
-
-# Test 6: Dry-run exceeding per-tx limit
-echo "6. Dry-run: exceeding per-tx limit"
-if [ "${POLICY_ACTIVE:-false}" = true ]; then
-    DRYRUN_BIG='{"chain":"near","to":"allowed.near","amount":"9000000000000000000000000"}'
-    parse_response "$(curl_post "$API_KEY" "/wallet/v1/intents/withdraw/dry-run" "$DRYRUN_BIG" "dryrun-big-$(date +%s%N)")"
-    assert_status "200" "$RESP_CODE" "POST /withdraw/dry-run (over per-tx limit)"
-    assert_json_field "$RESP_BODY" ".would_succeed" "false" "would_succeed=false (over per-tx limit)"
-else
-    skip_test "dry-run over limit" "policy not active"
-fi
-echo ""
-
 # ============================================================================
-# Phase C: Withdrawal & Approval Flow
+# Phase C: Withdrawal
 # ============================================================================
 
-echo "=== Phase C: Withdrawal & Approval Flow ==="
+echo "=== Phase C: Withdrawal ==="
 echo ""
 
-# Test 7: Withdrawal (triggers pending_approval when policy has approval section)
+# Test 7: Withdrawal
 echo "7. Withdrawal"
 WITHDRAW_BODY='{"chain":"near","to":"allowed.near","amount":"1000000000000000000000000"}'
 parse_response "$(curl_post "$API_KEY" "/wallet/v1/intents/withdraw" "$WITHDRAW_BODY" "wd-small-$(date +%s%N)")"
 assert_status "200" "$RESP_CODE" "POST /withdraw"
 SMALL_REQUEST_ID=$(echo "$RESP_BODY" | jq -r '.request_id')
 SMALL_STATUS=$(echo "$RESP_BODY" | jq -r '.status')
-SMALL_APPROVAL_ID=$(echo "$RESP_BODY" | jq -r '.approval_id // empty')
-if [ "${POLICY_ACTIVE:-false}" = true ]; then
-    assert_json_field "$RESP_BODY" ".status" "pending_approval" "status=pending_approval"
-    assert_json_not_empty "$RESP_BODY" ".approval_id" "approval_id present"
-else
-    skip_test "status=pending_approval" "policy not active (no approval triggered)"
-    skip_test "approval_id present" "policy not active"
-fi
-echo "  request_id=$SMALL_REQUEST_ID approval_id=${SMALL_APPROVAL_ID:-none}"
+echo "  request_id=$SMALL_REQUEST_ID status=$SMALL_STATUS"
 echo ""
 
 # Test 8: Check request status
@@ -331,115 +269,16 @@ echo "  Pending approvals: $PENDING_COUNT"
 echo ""
 
 # ============================================================================
-# Phase D: Multisig Approval (if pending)
+# Phase E: Audit log
 # ============================================================================
 
-echo "=== Phase D: Multisig Approval ==="
+echo "=== Phase E: Audit Log ==="
 echo ""
 
-APPROVAL_ID="$SMALL_APPROVAL_ID"
-echo "Using approval: ${APPROVAL_ID:-none}"
-echo ""
-
-# Tests 10-12: Approval flow requires NEP-413 NEAR wallet signature (not testable from bash)
-echo "10-12. Multisig approval (requires NEP-413 NEAR wallet signature)"
-if [ -n "$APPROVAL_ID" ] && [ "$APPROVAL_ID" != "" ]; then
-    skip_test "approve (first signer)" "requires NEP-413 wallet signature"
-    skip_test "approve (duplicate)" "requires NEP-413 wallet signature"
-    skip_test "approve (second signer)" "requires NEP-413 wallet signature"
-else
-    skip_test "approve (first signer)" "no pending approval"
-    skip_test "approve (duplicate)" "no pending approval"
-    skip_test "approve (second signer)" "no pending approval"
-fi
-echo ""
-
-# Test 13: Check request status after approval
-echo "13. Check request after approval"
-sleep 1  # brief delay for async auto-execute
-parse_response "$(curl_get "$API_KEY" "/wallet/v1/requests/$SMALL_REQUEST_ID")"
-assert_status "200" "$RESP_CODE" "GET /requests/{id} after approval"
-FINAL_REQ_STATUS=$(echo "$RESP_BODY" | jq -r '.status')
-echo "  Request status: $FINAL_REQ_STATUS"
-echo ""
-
-# ============================================================================
-# Phase E: Internal endpoints
-# ============================================================================
-
-echo "=== Phase E: Internal Endpoints ==="
-echo ""
-
-# Test 14: Internal wallet-check by wallet_id (requires worker auth token)
-echo "14. Internal wallet-check"
-if [ -n "$WORKER_TOKEN" ]; then
-    ENCODED_WID=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$WALLET_ID'))")
-    RESP=$(curl -s -w "\n%{http_code}" \
-        -H "X-Internal-Wallet-Auth: $WORKER_TOKEN" \
-        -H "X-Wallet-Id: $WALLET_ID" \
-        "${COORDINATOR_URL}/internal/wallet-check?wallet_id=$ENCODED_WID")
-    parse_response "$RESP"
-    if [ "$RESP_CODE" = "401" ] || [ "$RESP_CODE" = "403" ]; then
-        skip_test "internal wallet-check" "HTTP $RESP_CODE: this coordinator answers /internal/* only from a TEE worker"
-    else
-        assert_status "200" "$RESP_CODE" "GET /internal/wallet-check?wallet_id=..."
-        echo "  Response: $(echo "$RESP_BODY" | jq -c '.' 2>/dev/null || echo "${RESP_BODY:0:80}")"
-    fi
-else
-    skip_test "internal wallet-check" "set WORKER_AUTH_TOKEN to test"
-fi
-echo ""
-
-# Test 15: Internal wallet-audit (requires worker auth token)
-echo "15. Internal wallet-audit"
-if [ -n "$WORKER_TOKEN" ]; then
-    AUDIT_BODY="{\"wallet_id\":\"$WALLET_ID\",\"event_type\":\"test_event\",\"actor\":\"integration_test\",\"details\":{\"note\":\"mode2 test\"}}"
-    RESP=$(curl -s -w "\n%{http_code}" -X POST \
-        -H "Content-Type: application/json" \
-        -H "X-Internal-Wallet-Auth: $WORKER_TOKEN" \
-        -H "X-Wallet-Id: $WALLET_ID" \
-        -d "$AUDIT_BODY" \
-        "${COORDINATOR_URL}/internal/wallet-audit")
-    parse_response "$RESP"
-    if [ "$RESP_CODE" = "401" ] || [ "$RESP_CODE" = "403" ]; then
-        skip_test "internal wallet-audit" "HTTP $RESP_CODE: this coordinator answers /internal/* only from a TEE worker"
-    else
-        assert_status "200" "$RESP_CODE" "POST /internal/wallet-audit"
-    fi
-else
-    skip_test "internal wallet-audit" "set WORKER_AUTH_TOKEN to test"
-fi
-echo ""
-
-# Test 16: Verify audit event was recorded
-echo "16. Verify audit log has test event"
+# Test 16: the audit log answers
+echo "16. Audit log"
 parse_response "$(curl_get "$API_KEY" "/wallet/v1/audit")"
 assert_status "200" "$RESP_CODE" "GET /audit"
-echo ""
-
-# ============================================================================
-# Phase F: Rate Limiting
-# ============================================================================
-
-echo "=== Phase F: Rate Limiting ==="
-echo ""
-
-# Test 17: Rate limit — policy allows max 5 per hour
-echo "17. Rate limit enforcement"
-if [ "${POLICY_ACTIVE:-false}" = true ]; then
-    # We already did 1 withdraw in test 7. Do 4 more, then 6th should be denied.
-    for i in $(seq 2 5); do
-        RAPID_BODY="{\"chain\":\"near\",\"to\":\"allowed.near\",\"amount\":\"100000000000000000000000\"}"
-        parse_response "$(curl_post "$API_KEY" "/wallet/v1/intents/withdraw" "$RAPID_BODY" "rate-$i-$(date +%s%N)")"
-    done
-    # 6th request (exceeds max_per_hour=5)
-    RAPID_BODY="{\"chain\":\"near\",\"to\":\"allowed.near\",\"amount\":\"100000000000000000000000\"}"
-    parse_response "$(curl_post "$API_KEY" "/wallet/v1/intents/withdraw/dry-run" "$RAPID_BODY" "rate-6-$(date +%s%N)")"
-    assert_status "200" "$RESP_CODE" "dry-run after rate limit"
-    assert_json_field "$RESP_BODY" ".would_succeed" "false" "would_succeed=false (rate limit)"
-else
-    skip_test "rate limit enforcement" "policy not active"
-fi
 echo ""
 
 # ============================================================================
