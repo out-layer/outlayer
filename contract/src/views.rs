@@ -21,6 +21,20 @@ pub struct RequestStatus {
     pub output_bytes: u64,
     /// Stale at this block (`execution::is_stale`): `cancel_stale_execution` accepts it.
     pub stale: bool,
+    /// The account that signed the transaction the request came in. `sender_id`
+    /// is the predecessor; the two differ when a contract relays the call, and
+    /// under a meta-transaction this is the relayer. `None` for a request
+    /// admitted before signers were kept.
+    pub signer_id: Option<AccountId>,
+    /// The project the request runs, when it names one. With `sender_id` and
+    /// `signer_id`, what whoever dispatches the request holds it to instead of
+    /// taking the worker's relay of the event for it.
+    pub project_id: Option<String>,
+    /// The code the request runs, as the contract resolved it: the repository
+    /// of a GitHub source, or the SHA-256 of a wasm URL's bytes. One of the
+    /// two. What a secret bound to code is released for.
+    pub code_repo: Option<String>,
+    pub code_wasm_hash: Option<String>,
 }
 
 /// A page of `get_pending_request_ids`.
@@ -273,6 +287,19 @@ impl Contract {
                 input_bytes: r.input_data.as_ref().map_or(0, |d| d.len() as u64),
                 output_bytes,
                 stale: crate::execution::is_stale(request_id, r.timestamp),
+                signer_id: request_signer().get(&request_id),
+                project_id: match &r.execution_source {
+                    ExecutionSource::Project { project_id, .. } => Some(project_id.clone()),
+                    _ => None,
+                },
+                code_repo: match &r.resolved_source {
+                    CodeSource::GitHub { repo, .. } => Some(repo.clone()),
+                    CodeSource::WasmUrl { .. } => None,
+                },
+                code_wasm_hash: match &r.resolved_source {
+                    CodeSource::WasmUrl { hash, .. } => Some(hash.clone()),
+                    CodeSource::GitHub { .. } => None,
+                },
             }
         })
     }

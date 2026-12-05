@@ -919,6 +919,110 @@ mod input_storage_and_callback_tests {
         println!("batch of 2 small stale requests: {:?}", env::used_gas());
     }
 
+    /// The signer of a request's transaction is kept beside the request, which
+    /// names the predecessor: the two differ when a contract relays the call.
+    #[test]
+    fn a_pending_request_names_its_signer_and_a_settled_one_does_not() {
+        let mut c = setup_contract();
+        let estimate = c.estimate_execution_cost(None, None, None).0;
+        let mut ctx = get_context(accounts(1), NearToken::from_yoctonear(estimate * 2));
+        ctx.signer_account_id(accounts(2));
+        testing_env!(ctx.build());
+        c.request_execution(source(), Some(ResourceLimits::default()), None, None, None, None, None);
+
+        assert_eq!(c.get_request(0).unwrap().sender_id, accounts(1));
+        let status = c.get_request_status(0).unwrap();
+        assert_eq!((status.sender_id, status.signer_id), (accounts(1), Some(accounts(2))));
+        // And the code it runs: a repository here, no project and no wasm hash.
+        assert_eq!(status.code_repo.as_deref(), Some("github.com/test/repo"));
+        assert_eq!((status.project_id, status.code_wasm_hash), (None, None));
+        assert!(c.get_request_status(1).is_none(), "no such request");
+
+        // Settled: the view stops answering at once, and the sweep drops the row.
+        let mut ctx = get_context(accounts(4), NearToken::from_yoctonear(0));
+        ctx.block_height(STALE_AFTER_BLOCKS + 1);
+        testing_env!(ctx.build());
+        assert_eq!(c.cancel_stale_executions(vec![0]), 1);
+        assert!(c.get_request_status(0).is_none());
+        assert!(request_signer().get(&0).is_some(), "the row waits for the sweep");
+        c.sweep_stale();
+        assert!(request_signer().get(&0).is_none());
+        assert!(request_meta().get(&0).is_none());
+    }
+
+    /// What the coordinator holds a relayed request to, for each kind of
+    /// source: a wasm URL names its hash, a project its id (and the code it
+    /// resolved to), and the answer is the shape the coordinator decodes.
+    #[test]
+    fn a_request_status_names_the_code_and_the_project_it_runs() {
+        let mut c = setup_contract();
+        let hash = "ab".repeat(32);
+
+        // A wasm URL, called by one account in a transaction another signed.
+        let mut ctx = get_context(accounts(1), NearToken::from_near(1));
+        ctx.signer_account_id(accounts(2));
+        testing_env!(ctx.build());
+        c.request_execution(
+            ExecutionSource::WasmUrl { url: "https://example.invalid/a.wasm".to_string(), hash: hash.clone(), build_target: None },
+            Some(ResourceLimits::default()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let of_wasm = c.get_request_status(0).unwrap();
+        assert_eq!((of_wasm.code_wasm_hash.as_deref(), of_wasm.code_repo.as_deref(), of_wasm.project_id.as_deref()), (Some(hash.as_str()), None, None));
+
+        // The same answer as JSON is the vector the coordinator reads
+        // (`request_status_vector.json`, the same file in its fixtures): every
+        // field it names, and the five the ticket is built from.
+        let vector: serde_json::Value = serde_json::from_str(include_str!("fixtures/request_status_vector.json")).unwrap();
+        let (said, expected) = (serde_json::to_value(&of_wasm).unwrap(), &vector["status"]);
+        let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(keys(&said), keys(expected), "the view's fields");
+        for field in ["sender_id", "signer_id", "project_id", "code_repo", "code_wasm_hash"] {
+            assert_eq!(said[field], expected[field], "{field}");
+        }
+
+        // A project: its id, and the code its active version resolved to.
+        testing_env!(get_context(accounts(2), NearToken::from_near(1)).build());
+        c.create_project(
+            "app".to_string(),
+            CodeSource::GitHub { repo: "github.com/a/b".to_string(), commit: "main".to_string(), build_target: None },
+        );
+        let project_id = format!("{}/app", accounts(2));
+        testing_env!(get_context(accounts(1), NearToken::from_near(1)).build());
+        c.request_execution(
+            ExecutionSource::Project { project_id: project_id.clone(), version_key: None },
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let of_project = c.get_request_status(1).unwrap();
+        assert_eq!(of_project.project_id.as_deref(), Some(project_id.as_str()));
+        assert_eq!((of_project.code_repo.as_deref(), of_project.code_wasm_hash), (Some("github.com/a/b"), None));
+    }
+
+    /// A request settled by the sweep itself leaves no signer row behind.
+    #[test]
+    fn the_sweep_drops_the_signer_of_a_request_it_settles() {
+        let mut c = setup_contract();
+        let estimate = c.estimate_execution_cost(None, None, None).0;
+        request_with(&mut c, estimate * 2, None);
+        assert!(request_signer().get(&0).is_some());
+
+        let mut ctx = get_context(accounts(4), NearToken::from_yoctonear(0));
+        ctx.block_height(STALE_AFTER_BLOCKS + 1);
+        testing_env!(ctx.build());
+        c.sweep_stale();
+        assert!(c.get_request(0).is_none());
+        assert!(request_signer().get(&0).is_none());
+    }
+
     #[test]
     #[should_panic(expected = "At most 100 requests per call")]
     fn a_batch_is_bounded() {

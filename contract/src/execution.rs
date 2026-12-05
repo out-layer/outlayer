@@ -376,6 +376,7 @@ impl Contract {
             &request_id,
             &RequestMeta { admitted_height: env::block_height(), held_bytes: input_len as u64 },
         );
+        request_signer().insert(&request_id, &signer_id);
 
         // Emit event for workers to catch
         events::emit::execution_requested(&self.event_standard, &self.event_version, &request_data.to_string(), data_id);
@@ -909,12 +910,14 @@ impl Contract {
             .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
             .unwrap_or(0);
         let mut metas = request_meta();
+        let mut signers = request_signer();
         let (mut cursor, mut looks, mut settled) = (start, 0, 0);
         while cursor < self.next_request_id && looks < SWEEP_MAX_LOOKS && settled < SWEEP_MAX_SETTLED {
             looks += 1;
             if !self.pending_requests.contains_key(&cursor) {
-                // Settled already: its meta goes with the cursor.
+                // Settled already: its meta and its signer go with the cursor.
                 metas.remove(&cursor);
+                signers.remove(&cursor);
                 cursor += 1;
                 continue;
             }
@@ -929,6 +932,7 @@ impl Contract {
             }
             if meta.held_bytes as usize <= SWEEP_MAX_HELD_BYTES && self.settle_stale(cursor) {
                 metas.remove(&cursor);
+                signers.remove(&cursor);
                 settled += 1;
             }
             cursor += 1;

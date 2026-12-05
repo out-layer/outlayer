@@ -222,6 +222,10 @@ enum StorageKey {
     // (request id -> RequestMeta). Outside the root struct; read by the sweep
     // instead of the request itself.
     RequestMeta,
+    // Per pending request: the account that signed the transaction it came in
+    // (request id -> AccountId). Outside the root struct, beside `RequestMeta`
+    // and gone with it.
+    RequestSigner,
 }
 
 /// What the sweep and the stale checks need of a pending request, kept apart
@@ -238,6 +242,17 @@ pub struct RequestMeta {
 
 pub(crate) fn request_meta() -> LookupMap<u64, RequestMeta> {
     LookupMap::new(StorageKey::RequestMeta)
+}
+
+/// The signer of each pending request's transaction. `ExecutionRequest` holds
+/// the predecessor (`sender_id`); the signer is what a secret's access
+/// condition and a `signer`-bound key are judged for, and whoever dispatches
+/// the request reads it here (`get_request_status`) instead of taking it from
+/// the worker that relayed the event. Kept apart from the request so the
+/// request's stored shape is untouched; written at admission and removed by
+/// the sweep with the request's `RequestMeta`.
+pub(crate) fn request_signer() -> LookupMap<u64, AccountId> {
+    LookupMap::new(StorageKey::RequestSigner)
 }
 
 /// Execution source - GitHub repo, pre-compiled WASM URL, or project reference
