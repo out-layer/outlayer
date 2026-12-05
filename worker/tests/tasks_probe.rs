@@ -422,6 +422,7 @@ impl World {
         let tasks = TasksRun {
             declared,
             grant: grant.map(|by_name| TaskGrant::new(zeroize::Zeroizing::new([7u8; 32]), by_name)),
+            row_opened: grant.is_some(),
             run: run.to_string(),
             project_id: Some("probes.testnet/tasks-probe".to_string()),
             project_uuid: Some(PROJECT_UUID.to_string()),
@@ -430,6 +431,7 @@ impl World {
             owner: grant.map(|_| OWNER.to_string()),
             profile: grant.map(|_| "probe".to_string()),
             other_rows: Vec::new(),
+            other_named: Vec::new(),
             caller: Some(caller.to_string()),
             predecessor: Some(caller.to_string()),
             payment_key_nonce: (!keyless).then(|| nonce_of(caller)),

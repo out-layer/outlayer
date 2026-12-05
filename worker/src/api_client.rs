@@ -1966,19 +1966,30 @@ impl ApiClient {
             owner, nonce
         );
 
-        let response = self.add_auth_headers(self.client.post(&url))
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to delete payment key from coordinator")?;
-
-        if !response.status().is_success() {
+        // Repeated until the coordinator answers or refuses: it deletes only
+        // what the chain's final block shows waiting, and its node may be a
+        // block behind the one this event came from.
+        retry_relay("payment key delete", &RELAY_RETRY_DELAYS, || async {
+            let response = self.add_auth_headers(self.client.post(&url))
+                .json(&request)
+                .send()
+                .await
+                .context("Failed to delete payment key from coordinator")?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(());
+            }
             let error_text = response
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
-            anyhow::bail!("Delete payment key failed: {}", error_text)
-        }
+            let message = format!("Delete payment key failed: HTTP {} {}", status, error_text);
+            if relay_refused(status) {
+                return Err(anyhow::Error::new(TerminalRelay).context(message));
+            }
+            Err(anyhow::anyhow!(message))
+        })
+        .await?;
 
         tracing::info!(
             "✅ Payment key deleted from coordinator: owner={} nonce={}",
@@ -2224,7 +2235,6 @@ impl ApiClient {
     /// subscription.
     pub async fn notify_subscription_purchased(
         &self,
-        receipt_id: &str,
         owner: &str,
         nonce: u32,
         plan: u8,
@@ -2236,7 +2246,6 @@ impl ApiClient {
         let response = self
             .add_auth_headers(self.client.post(&url))
             .json(&serde_json::json!({
-                "receipt_id": receipt_id,
                 "owner": owner,
                 "nonce": nonce,
                 "plan": plan,
@@ -3215,7 +3224,7 @@ mod tests {
     async fn relay_to(base_url: String) -> anyhow::Error {
         ApiClient::new(base_url, "t".to_string())
             .unwrap()
-            .notify_subscription_purchased("rcpt-1", "a.near", 1, 0, "10000000", "p.near")
+            .notify_subscription_purchased("a.near", 1, 0, "10000000", "p.near")
             .await
             .expect_err("a failed relay must be an error")
     }

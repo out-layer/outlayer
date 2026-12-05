@@ -130,8 +130,7 @@ pub struct SubscriptionPurchasedEvent {
     pub paid_usd: String,
     pub payer: String,
     /// The receipt that carried the payment, filled in from the block rather
-    /// than the log. It is what stops a redelivery granting a second
-    /// allowance, so an event without one is not relayed at all.
+    /// than the log: for the log line of the relay.
     #[serde(default)]
     pub receipt_id: Option<String>,
 }
@@ -713,7 +712,7 @@ fn relay_decision(event: &ContractEvent, delivery: Delivery, age: Age) -> Relay 
             Delivery::InOrder => Relay::WalletStateAtBlock,
             Delivery::OutOfOrder => Relay::WalletStateAtFinal,
         },
-        // Keyed by receipt; the allowance adds and the expiry extends.
+        // Granted as the contract recorded the sale, once per sale.
         ContractEvent::SubscriptionPurchased(_) => Relay::AsIs,
         // The coordinator confirms the deletion on the contract; a uuid is
         // never reused.
@@ -2646,33 +2645,21 @@ impl EventMonitor {
     /// worth is the coordinator's, read from its own table. Relayed rather than
     /// applied here because the allowance lives in its database, not on chain.
     ///
-    /// An event with no receipt id is NOT relayed. The receipt is what makes
-    /// the grant idempotent, and a relay without one would grant again on every
-    /// redelivery.
+    /// The relay names the key and the sale; the coordinator grants it as
+    /// the contract recorded it (`get_subscription_purchases`), once per sale,
+    /// whoever relays it how often.
     async fn handle_subscription_purchased(&self, event: SubscriptionPurchasedEvent) -> Result<()> {
-        let Some(receipt_id) = event.receipt_id.clone() else {
-            anyhow::bail!(
-                "SubscriptionPurchased without a receipt id (owner={} nonce={}): not relaying, \
-                 because the receipt is what stops the allowance being granted twice",
-                event.owner,
-                event.nonce
-            );
-        };
-
         info!(
             "💳 Processing SubscriptionPurchased: owner={} nonce={} plan={} paid={} receipt={}",
-            event.owner, event.nonce, event.plan, event.paid_usd, receipt_id
+            event.owner,
+            event.nonce,
+            event.plan,
+            event.paid_usd,
+            event.receipt_id.as_deref().unwrap_or("-")
         );
 
         self.api_client
-            .notify_subscription_purchased(
-                &receipt_id,
-                &event.owner,
-                event.nonce,
-                event.plan,
-                &event.paid_usd,
-                &event.payer,
-            )
+            .notify_subscription_purchased(&event.owner, event.nonce, event.plan, &event.paid_usd, &event.payer)
             .await
     }
 
