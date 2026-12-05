@@ -73,6 +73,7 @@ fn credit(c: &mut Contract, nonce: u32, amount: u128) -> u128 {
         accounts(1),
         nonce,
         U128(amount),
+        None,
         Ok(TopUpResult::Success { new_encrypted_data: format!("blob+{amount}") }),
     )
     .0
@@ -191,6 +192,7 @@ fn a_top_up_the_chain_accepted_is_counted_as_user_funded() {
         accounts(1),
         1,
         U128(10_000),
+        None,
         Ok(TopUpResult::Error { message: "keystore down".into() }),
     );
     assert_eq!(back.0, 10_000);
@@ -344,7 +346,7 @@ fn a_key_with_a_top_up_in_flight_is_neither_closed_nor_deleted() {
     // The other times out: answered too, the key closes.
     testing_env!(ctx(accounts(0)).build());
     assert_eq!(
-        c.on_top_up_response(accounts(1), 1, U128(20_000), Err(near_sdk::PromiseError::Failed)).0,
+        c.on_top_up_response(accounts(1), 1, U128(20_000), None, Err(near_sdk::PromiseError::Failed)).0,
         20_000
     );
     assert_eq!(top_ups_in_flight(&c, 1), 0);
@@ -368,12 +370,12 @@ fn every_top_up_answer_settles_the_count() {
         admit_top_up(&mut c, 1, 10_000);
         assert_eq!(top_ups_in_flight(&c, 1), 1);
         testing_env!(ctx(accounts(0)).build());
-        c.on_top_up_response(accounts(1), 1, U128(10_000), answer);
+        c.on_top_up_response(accounts(1), 1, U128(10_000), None, answer);
         assert_eq!(top_ups_in_flight(&c, 1), 0);
     }
     // A callback for a yield from before the count existed: no underflow.
     testing_env!(ctx(accounts(0)).build());
-    c.on_top_up_response(accounts(1), 1, U128(10_000), Ok(TopUpResult::Error { message: "e".into() }));
+    c.on_top_up_response(accounts(1), 1, U128(10_000), None, Ok(TopUpResult::Error { message: "e".into() }));
     assert_eq!(top_ups_in_flight(&c, 1), 0);
     testing_env!(one_yocto(accounts(1)).build());
     c.close_payment_key(1);
@@ -968,4 +970,160 @@ fn a_deposit_at_the_minimum_is_credited() {
     let mut c = fresh();
     deposit(&mut c, MIN_TOP_UP_AMOUNT);
     assert_eq!(c.get_user_stablecoin_balance(accounts(1)).0, MIN_TOP_UP_AMOUNT);
+}
+
+// ── the record a top-up is credited by ──────────────────────────────────────
+
+/// The `data_id` (hex) of the last top-up `ft_on_transfer` admitted, as its
+/// event carries it to the worker.
+fn last_top_up_yield() -> String {
+    let event = near_sdk::test_utils::get_logs()
+        .iter()
+        .filter_map(|l| l.strip_prefix("EVENT_JSON:"))
+        .filter_map(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .filter_map(|v| v["data"][0].get("TopUpPaymentKey").cloned())
+        .last()
+        .expect("a TopUpPaymentKey event");
+    let bytes: Vec<u8> = serde_json::from_value(event["data_id"].clone()).expect("32 bytes");
+    hex::encode(bytes)
+}
+
+/// Admits a top-up on `nonce` in the current context, as the token contract:
+/// its yield and the sequence number its callback carries. The mocked
+/// chain numbers the yields of one context, so top-ups that must have their
+/// own `data_id` are admitted in one context, before any callback runs.
+fn admit_recorded(c: &mut Contract, nonce: u32, amount: u128, seq: u64) -> (String, u64) {
+    c.ft_on_transfer(accounts(1), U128(amount), format!(r#"{{"action":"top_up_payment_key","nonce":{nonce}}}"#));
+    (last_top_up_yield(), seq)
+}
+
+fn answer(c: &mut Contract, nonce: u32, amount: u128, seq: u64, result: Result<TopUpResult, near_sdk::PromiseError>) -> u128 {
+    testing_env!(ctx(accounts(0)).build());
+    c.on_top_up_response(accounts(1), nonce, U128(amount), Some(seq), result).0
+}
+
+fn state_of(c: &Contract, data_id: &str) -> Option<(AccountId, u32, u128, crate::top_ups::TopUpState)> {
+    c.get_top_up(data_id.to_string()).map(|v| (v.owner, v.nonce, v.amount.0, v.state))
+}
+
+/// A top-up is recorded under its own yield when it is admitted, and its
+/// callback marks it kept or returned — every branch that returns the tokens
+/// is a refusal, and two top-ups on one key keep their own records.
+#[test]
+fn a_top_up_is_recorded_under_its_yield_and_settled_by_its_callback() {
+    use crate::top_ups::TopUpState::*;
+    let mut c = fresh();
+    store_key(&mut c, 1);
+    store_key(&mut c, 2);
+    let ok = || Ok(TopUpResult::Success { new_encrypted_data: "b".into() });
+
+    testing_env!(ctx(token()).build());
+    let (kept, s0) = admit_recorded(&mut c, 1, 30_000, 0);
+    let (errored, s1) = admit_recorded(&mut c, 1, 20_000, 1);
+    let (timed_out, s2) = admit_recorded(&mut c, 1, 15_000, 2);
+    let (late, s3) = admit_recorded(&mut c, 1, 10_000, 3);
+    let (orphaned, s4) = admit_recorded(&mut c, 2, 12_000, 4);
+    let yields: std::collections::HashSet<_> = [&kept, &errored, &timed_out, &late, &orphaned].into_iter().collect();
+    assert_eq!(yields.len(), 5, "each top-up has its own yield");
+    assert_eq!(state_of(&c, &kept), Some((accounts(1), 1, 30_000, Pending)));
+    assert_eq!(state_of(&c, &errored), Some((accounts(1), 1, 20_000, Pending)));
+
+    assert_eq!(answer(&mut c, 1, 30_000, s0, ok()), 0);
+    assert_eq!(answer(&mut c, 1, 20_000, s1, Ok(TopUpResult::Error { message: "e".into() })), 20_000);
+    assert_eq!(answer(&mut c, 1, 15_000, s2, Err(near_sdk::PromiseError::Failed)), 15_000);
+    assert_eq!(state_of(&c, &kept), Some((accounts(1), 1, 30_000, Accepted)));
+    assert_eq!(state_of(&c, &errored), Some((accounts(1), 1, 20_000, Refused)));
+    assert_eq!(state_of(&c, &timed_out), Some((accounts(1), 1, 15_000, Refused)));
+
+    // A key that went closing while its top-up was in flight returns it.
+    let id = refunds::PaymentKeyId { owner: accounts(1), nonce: 1 };
+    let mut ledger = c.payment_key_refund_ledger.get(&id).unwrap();
+    ledger.closing_since = Some(T0);
+    c.payment_key_refund_ledger.insert(&id, &ledger);
+    assert_eq!(answer(&mut c, 1, 10_000, s3, ok()), 10_000);
+    assert_eq!(state_of(&c, &late).map(|s| s.3), Some(Refused));
+
+    // A key whose secret is gone when the callback runs returns the top-up.
+    c.secrets_storage.remove(&SecretKey {
+        accessor: SecretAccessor::System(SystemSecretType::PaymentKey),
+        profile: "2".to_string(),
+        owner: accounts(1),
+    });
+    assert_eq!(answer(&mut c, 2, 12_000, s4, ok()), 12_000);
+    assert_eq!(state_of(&c, &orphaned).map(|s| s.3), Some(Refused));
+
+    // A second answer under the same number finds nothing left to settle.
+    assert_eq!(answer(&mut c, 1, 30_000, s0, Err(near_sdk::PromiseError::Failed)), 30_000);
+    assert_eq!(state_of(&c, &kept).map(|s| s.3), Some(Accepted));
+}
+
+/// A yield that is no top-up has no record; a malformed id is refused.
+#[test]
+fn an_unknown_yield_has_no_record() {
+    let c = fresh();
+    assert_eq!(c.get_top_up("ab".repeat(32)), None);
+    let malformed = std::panic::catch_unwind(|| fresh().get_top_up("zz".to_string()));
+    assert!(malformed.is_err());
+}
+
+/// A callback for a yield admitted before top-ups were recorded carries no
+/// number: it is answered as before and settles no record.
+#[test]
+fn a_callback_without_a_number_settles_nothing() {
+    let mut c = fresh();
+    store_key(&mut c, 1);
+    testing_env!(ctx(token()).build());
+    let (recorded, _) = admit_recorded(&mut c, 1, 10_000, 0);
+    testing_env!(ctx(accounts(0)).build());
+    assert_eq!(
+        c.on_top_up_response(accounts(1), 1, U128(10_000), None, Ok(TopUpResult::Success { new_encrypted_data: "b".into() })).0,
+        0
+    );
+    assert_eq!(state_of(&c, &recorded).map(|s| s.3), Some(crate::top_ups::TopUpState::Pending));
+}
+
+/// A record lives its time from admission, then goes — two per admission, the
+/// oldest first, whatever its state; a younger one stops the pruning.
+#[test]
+fn top_up_records_go_two_per_admission_once_past_their_time() {
+    use crate::top_ups::{next_top_up_seq, open_top_up, prune_top_ups, settle_top_up, TOP_UP_RECORD_TTL_NS};
+    let c = fresh();
+    let open_at = |at: u64, i: u8| {
+        testing_env!(ctx(token()).block_timestamp(at).build());
+        let seq = next_top_up_seq();
+        open_top_up(seq, [i; 32], &accounts(1), 1, 10_000);
+        seq
+    };
+    let prune_at = |at: u64| {
+        testing_env!(ctx(token()).block_timestamp(at).build());
+        prune_top_ups();
+    };
+    let held = |c: &Contract, i: u8| c.get_top_up(hex::encode([i; 32])).is_some();
+    let ttl = TOP_UP_RECORD_TTL_NS;
+
+    let s0 = open_at(T0, 1);
+    open_at(T0, 2);
+    open_at(T0, 3);
+    open_at(T0 + ttl, 4);
+    settle_top_up(Some(s0), 0);
+
+    // Not yet past its time: nothing goes.
+    prune_at(T0 + ttl - 1);
+    assert!(held(&c, 1) && held(&c, 2));
+
+    // Past it: the two oldest go (one accepted, one still pending), then the third.
+    prune_at(T0 + ttl);
+    assert!(!held(&c, 1) && !held(&c, 2));
+    assert!(held(&c, 3));
+    prune_at(T0 + ttl);
+    assert!(!held(&c, 3));
+    // The one admitted at the cut-off is young: it stays, and stops the pruning.
+    prune_at(T0 + ttl);
+    assert!(held(&c, 4));
+    prune_at(T0 + 2 * ttl);
+    assert!(!held(&c, 4));
+
+    // A callback for a pruned record settles nothing, and writes nothing back.
+    settle_top_up(Some(s0), 0);
+    assert!(!held(&c, 1));
 }

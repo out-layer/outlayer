@@ -606,11 +606,26 @@ impl Contract {
         owner: AccountId,
         nonce: u32,
         amount: U128, // amount to refund on error
+        seq: Option<u64>,
         #[callback_result] result: Result<TopUpResult, PromiseError>,
     ) -> U128 {
         // First, in every branch: this top-up is no longer in flight, and the
         // key may be closed or deleted again.
         self.note_top_up_settled(&owner, nonce);
+        let refunded = self.answer_top_up(owner, nonce, amount, result);
+        // Its record says what the payer got back: nothing is a kept top-up.
+        crate::top_ups::settle_top_up(seq, refunded.0);
+        refunded
+    }
+
+    /// What `on_top_up_response` sends back to the payer.
+    fn answer_top_up(
+        &mut self,
+        owner: AccountId,
+        nonce: u32,
+        amount: U128,
+        result: Result<TopUpResult, PromiseError>,
+    ) -> U128 {
         match result {
             Ok(TopUpResult::Success { new_encrypted_data }) => {
                 // Build secret key
@@ -1303,11 +1318,14 @@ impl Contract {
         self.assert_payment_key_not_closing(&owner, nonce);
         self.assert_no_close_pending(&owner, nonce);
 
-        // Create callback data
+        // Create callback data. `seq` leads the callback to this top-up's
+        // record: the `data_id` does not exist until the yield is created.
+        let seq = crate::top_ups::next_top_up_seq();
         let callback_data = json!({
             "owner": owner,
             "nonce": nonce,
             "amount": amount,
+            "seq": seq,
         });
 
         // Create yield - wait for worker to re-encrypt secret with new balance
@@ -1324,6 +1342,11 @@ impl Contract {
             .expect("Failed to read data_id")
             .try_into()
             .expect("Invalid data_id");
+
+        // What the coordinator credits this top-up by (`get_top_up`), and the
+        // oldest records past their time go.
+        crate::top_ups::open_top_up(seq, data_id, &owner, nonce, amount.0);
+        crate::top_ups::prune_top_ups();
 
         // In flight from here until the callback runs: the key is closed or
         // deleted only once it has.

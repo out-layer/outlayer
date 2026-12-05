@@ -18,6 +18,7 @@ mod payment;
 mod projects;
 mod refunds;
 mod secrets;
+mod top_ups;
 mod types;
 mod views;
 mod wallet;
@@ -226,6 +227,14 @@ enum StorageKey {
     // (request id -> AccountId). Outside the root struct, beside `RequestMeta`
     // and gone with it.
     RequestSigner,
+    // Every admitted payment-key top-up by its yield (data_id -> TopUpRecord).
+    TopUps,
+    // An open top-up's callback sequence number to its yield (seq -> data_id).
+    TopUpBySeq,
+    // The next top-up sequence number.
+    TopUpSeq,
+    // The oldest top-up sequence number whose record may still be held.
+    TopUpPruneCursor,
 }
 
 /// What the sweep and the stale checks need of a pending request, kept apart
