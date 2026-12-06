@@ -1501,18 +1501,15 @@ impl NearClient {
             .context("Failed to call get_project")?;
 
         if let near_jsonrpc_primitives::types::query::QueryResponseKind::CallResult(result) = response.kind {
-            if result.result.is_empty() {
+            let Some(project) = view_or_none::<ProjectInfo>(&result.result).context(UnreadableView("get_project"))? else {
                 debug!("Project not found: {}", project_id);
                 return Ok(None);
-            }
-
-            let project: ProjectInfo = serde_json::from_slice(&result.result)
-                .context("Failed to parse project info")?;
+            };
 
             info!("✅ Project found: {} (active_version: {})", project.project_id, project.active_version);
             Ok(Some(project))
         } else {
-            anyhow::bail!("Unexpected response kind from get_project");
+            return Err(anyhow::Error::new(UnreadableView("get_project")));
         }
     }
 
@@ -1676,20 +1673,40 @@ impl NearClient {
             .context("Failed to call get_version")?;
 
         if let near_jsonrpc_primitives::types::query::QueryResponseKind::CallResult(result) = response.kind {
-            if result.result.is_empty() {
+            let Some(version_view) = view_or_none::<VersionView>(&result.result).context(UnreadableView("get_version"))? else {
                 debug!("Project version not found: {} @ {}", project_id, version_key);
                 return Ok(None);
-            }
-
-            let version_view: VersionView = serde_json::from_slice(&result.result)
-                .context("Failed to parse version view")?;
+            };
 
             info!("✅ Project version found: source={:?}", version_view.source);
             Ok(Some(version_view))
         } else {
-            anyhow::bail!("Unexpected response kind from get_version");
+            return Err(anyhow::Error::new(UnreadableView("get_version")));
         }
     }
+}
+
+/// The contract answered a view with something that is not its answer's
+/// shape. Unlike an RPC that did not answer, asking again gets the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadableView(pub &'static str);
+
+impl std::fmt::Display for UnreadableView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the contract's answer to {} could not be read", self.0)
+    }
+}
+
+impl std::error::Error for UnreadableView {}
+
+/// A view's answer that is `Option<T>` on the contract: no bytes and `null`
+/// are both "none" — the contract answers a missing project or version with
+/// `null` — and only bytes that are neither `null` nor a `T` are an error.
+fn view_or_none<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<Option<T>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice::<Option<T>>(bytes)
 }
 
 /// Project info from contract
@@ -2674,5 +2691,25 @@ mod bounded_reason_tests {
         // Just inside the budget: untouched.
         let fits = "\"".repeat(MAX_RELAYED_REASON_JSON_BYTES / 2);
         assert_eq!(bounded_reason(&fits), fits);
+    }
+}
+
+#[cfg(test)]
+mod a_missing_project_is_none {
+    use super::view_or_none;
+
+    /// The contract answers a missing project or version with `null`; that is
+    /// an answer, not a failure — a failure is retried as one the RPC had.
+    #[test]
+    fn null_and_nothing_are_none_and_only_garbage_is_an_error() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct V {
+            uuid: String,
+        }
+        assert_eq!(view_or_none::<V>(b"").unwrap(), None);
+        assert_eq!(view_or_none::<V>(b"null").unwrap(), None);
+        assert_eq!(view_or_none::<V>(br#"{"uuid":"u"}"#).unwrap(), Some(V { uuid: "u".into() }));
+        assert!(view_or_none::<V>(b"not json").is_err());
+        assert!(view_or_none::<V>(br#"{"other":1}"#).is_err());
     }
 }

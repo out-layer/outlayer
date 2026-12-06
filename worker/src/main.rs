@@ -796,7 +796,7 @@ async fn worker_iteration(
         let version_key = version_key.filter(|v| !v.is_empty());
 
         // Fetch project from contract
-        let project = near_client.fetch_project(project_id).await?
+        let project = read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project(project_id)).await?
             .ok_or_else(|| anyhow::anyhow!("Project not found: {}", project_id))?;
 
         let project_uuid = project.uuid.clone();
@@ -815,13 +815,15 @@ async fn worker_iteration(
         // Fetch version info. A version pinned by its build hash is the hash
         // as the platform spells it, lowercase; an author who declared the
         // version in upper case is found under that spelling.
-        let mut version_view = near_client.fetch_project_version(project_id, version_to_fetch).await?;
+        let mut version_view =
+            read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project_version(project_id, version_to_fetch)).await?;
         if version_view.is_none() && version_to_fetch.len() == 64 && version_to_fetch.bytes().all(|b| b.is_ascii_hexdigit()) {
             let other_case = match version_to_fetch.bytes().any(|b| b.is_ascii_uppercase()) {
                 true => version_to_fetch.to_ascii_lowercase(),
                 false => version_to_fetch.to_ascii_uppercase(),
             };
-            version_view = near_client.fetch_project_version(project_id, &other_case).await?;
+            version_view =
+                read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project_version(project_id, &other_case)).await?;
         }
         let version_view = version_view
             .ok_or_else(|| anyhow::anyhow!("Project version not found: {} @ {}", project_id, version_to_fetch))?;
@@ -851,6 +853,8 @@ async fn worker_iteration(
     // an HTTPS call carries the chain's answer as a copy, and that is the one
     // legitimate case. Anything else is somebody naming code for a project.
     let provided_source = execution_request.code_source.clone().map(|cs| cs.normalize());
+    // A refusal found before the claim and answered after it, on the claimed jobs.
+    let mut refused_before_running: Option<String> = None;
     let (code_source, resolved_project_uuid): (api_client::CodeSource, Option<String>) = match provided_source {
         // Blockchain requests arrive from the contract with their source and run as given.
         Some(cs) if !is_https_call => (cs, None),
@@ -859,7 +863,7 @@ async fn worker_iteration(
                 Some(p) => p,
                 None => {
                     let msg = "No code_source and no project_id in request";
-                    if refuse_https_call(api_client, is_https_call, call_id.as_deref(), msg).await {
+                    if drop_unclaimed_https_call(is_https_call, call_id.as_deref(), msg) {
                         return Ok(true);
                     }
                     anyhow::bail!(msg);
@@ -872,7 +876,7 @@ async fn worker_iteration(
                     resolved
                 }
                 Err(e) => {
-                    if refuse_https_call(api_client, is_https_call, call_id.as_deref(), &format!("Failed to resolve project: {}", e)).await {
+                    if drop_unclaimed_https_call(is_https_call, call_id.as_deref(), &format!("Failed to resolve project: {}", e)) {
                         return Ok(true);
                     }
                     return Err(e);
@@ -907,10 +911,10 @@ this project. Code is resolved from the chain on this path, so a job naming othe
 come from the coordinator's own flow. contract={:?} task={:?}",
                     chain_source, provided
                 );
-                if refuse_https_call(api_client, is_https_call, call_id.as_deref(), &msg).await {
-                    return Ok(true);
-                }
-                anyhow::bail!(msg);
+                // Refused after the claim, which is made with the chain's
+                // source: only the job running a call may settle it.
+                error!("❌ {}", msg);
+                refused_before_running = Some(msg);
             }
 
             (chain_source, Some(resolved.project_uuid))
@@ -969,6 +973,11 @@ come from the coordinator's own flow. contract={:?} task={:?}",
     }
 
     info!("✅ Claimed {} job(s) for request_id={}", claim_response.jobs.len(), request_id);
+
+    if let Some(error_msg) = refused_before_running {
+        refuse_claimed_jobs(api_client, near_client, claim_response.jobs, request_id, is_https_call, call_id.as_deref(), error_msg).await?;
+        return Ok(true);
+    }
 
     // Agent Connect: a job whose context sender differs from the party that
     // actually called is claiming to run under a bound account's name. The
@@ -4492,37 +4501,21 @@ async fn run_contract_system_callbacks_handler(
 }
 
 
-/// Refuse an HTTPS job before it is claimed, and SAY SO on the call.
+/// Drop an HTTPS job refused before it could be claimed.
 ///
-/// Refused before the claim, nothing downstream would ever settle the call:
-/// without this report it sits `pending` until the stale sweeper bills it as a
-/// timeout an hour later. A refusal is an answer, and the caller gets it now.
-/// Blockchain jobs have no call to answer on and are left to the contract.
-/// Returns whether the call was answered. `true` means the task is DONE — the
-/// caller has its refusal — and the iteration should end as handled rather
-/// than as a failure, which would park the whole executor for the error
-/// back-off. `false` (not an HTTPS job, no call_id, or the report itself
-/// failed) leaves the caller to fail the iteration as before.
-async fn refuse_https_call(api_client: &ApiClient, is_https_call: bool, call_id: Option<&str>, msg: &str) -> bool {
+/// Only the job running a call settles it, and here there is no job: the
+/// request names no project, or the project could not be resolved, so there is
+/// no code to claim it with. The call ends at its window, free — it never
+/// started — and `true` ends the iteration as handled, so one such task does
+/// not park the executor for the error back-off. `false` (not an HTTPS job)
+/// leaves the caller to fail the iteration; the contract answers an on-chain
+/// request.
+fn drop_unclaimed_https_call(is_https_call: bool, call_id: Option<&str>, msg: &str) -> bool {
     if !is_https_call {
         return false;
     }
-    match call_id {
-        Some(cid) => match api_client
-            .complete_https_call(cid, false, None, Some(msg.to_string()), 0, 0, None)
-            .await
-        {
-            Ok(()) => true,
-            Err(e) => {
-                error!("❌ Failed to report the refused HTTPS call {}: {}", cid, e);
-                false
-            }
-        },
-        None => {
-            error!("❌ HTTPS job refused with no call_id to report on: {}", msg);
-            false
-        }
-    }
+    error!("❌ HTTPS call {} refused before its claim, left to end at its window: {}", call_id.unwrap_or("-"), msg);
+    true
 }
 
 /// Refuse every job claimed for one request, after the claim. The request —
@@ -4933,6 +4926,41 @@ struct TopUpResult {
     max_per_call: Option<String>,
     /// The keystore's statement of the three fields above.
     statement: Option<keystore_client::PaymentKeyStatement>,
+}
+
+/// Pauses before asking the chain again for the project an HTTPS job names.
+/// A job dropped because a read failed has nothing to claim with, and its call
+/// waits out its window, or the stale sweep when it is asynchronous.
+const PROJECT_READ_PAUSES: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+
+/// Ask the chain until the RPC answers: a read the RPC failed is repeated
+/// after `pauses[i]`, the `i`-th time. An answer — a project or none — is the
+/// answer; so is one the contract gave that cannot be read
+/// ([`near_client::UnreadableView`]), which asking again does not change. A
+/// failure once the pauses are spent is the failure.
+async fn read_until_answered<T, F, Fut>(pauses: &[std::time::Duration], mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut pauses = pauses.iter();
+    loop {
+        match read().await {
+            Ok(answer) => return Ok(answer),
+            Err(e) if e.downcast_ref::<near_client::UnreadableView>().is_some() => return Err(e),
+            Err(e) => match pauses.next() {
+                Some(pause) => {
+                    warn!("The chain did not answer, reading again in {:?}: {:#}", pause, e);
+                    tokio::time::sleep(*pause).await;
+                }
+                None => return Err(e),
+            },
+        }
+    }
 }
 
 /// Ask the keystore until it answers: its "not yet" (`TryAgainShortly`, a 503)
@@ -5628,6 +5656,15 @@ mod refusal_settlement_tests {
         assert!(after("secrets_ref::well_formed_secrets_ref(&author.profile", 500).contains("JobStatus::Custom"));
         // The secrets refusals (caller's, author's, unknown sender).
         assert!(src.matches("report_refusal(").count() >= 7, "fewer refusal sites than expected");
+        // Only the job running a call settles it: a code source the contract
+        // does not name is refused on the jobs claimed with the contract's,
+        // and nothing settles a call before its claim.
+        assert!(after("this project. Code is resolved from the chain on this path", 900).contains("refused_before_running = Some(msg)"));
+        let claimed = src.find("info!(\"✅ Claimed {} job(s) for request_id={}\"").expect("the claim is logged");
+        assert!(src[claimed..].find("if let Some(error_msg) = refused_before_running").is_some_and(|at| at < 400), "the refusal is answered right after the claim");
+        let handler = &src[..src.find("async fn report_refusal(").expect("the refusal path exists")];
+        let before_claim = &handler[..handler.find("let claim_response = match api_client").expect("the claim exists")];
+        assert!(!before_claim.contains("complete_https_call("), "a call is settled before its claim");
     }
 }
 
@@ -6369,6 +6406,51 @@ mod job_ticket_tests {
         .await;
         assert!(answer.is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// A project read the RPC failed is asked again; an answer — the project,
+    /// or that there is none — is taken at once.
+    #[tokio::test]
+    async fn a_project_read_the_rpc_failed_is_asked_again_and_an_answer_is_final() {
+        let pauses = [std::time::Duration::ZERO; 3];
+
+        let asked = AtomicUsize::new(0);
+        let answer = read_until_answered(&pauses, || async {
+            match asked.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(anyhow::anyhow!("RPC request failed: timeout")),
+                _ => Ok(Some("project")),
+            }
+        })
+        .await;
+        assert_eq!((answer.unwrap(), asked.load(Ordering::SeqCst)), (Some("project"), 3));
+
+        let asked = AtomicUsize::new(0);
+        let answer = read_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok::<Option<&str>, anyhow::Error>(None)
+        })
+        .await;
+        assert_eq!((answer.unwrap(), asked.load(Ordering::SeqCst)), (None, 1), "no project is an answer");
+
+        let asked = AtomicUsize::new(0);
+        let answer: Result<Option<&str>> = read_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("RPC request failed: timeout"))
+        })
+        .await;
+        assert!(answer.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), pauses.len() + 1);
+
+        // An answer the contract gave that cannot be read is final: asked once.
+        let asked = AtomicUsize::new(0);
+        let answer: Result<Option<&str>> = read_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("expected value at line 1").context(near_client::UnreadableView("get_version")))
+        })
+        .await;
+        assert!(answer.unwrap_err().downcast_ref::<near_client::UnreadableView>().is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(include_str!("main.rs").contains("read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project(project_id))"));
     }
 }
 
