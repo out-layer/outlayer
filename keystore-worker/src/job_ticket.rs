@@ -229,7 +229,7 @@ impl Ticket {
             (Some(SecretAccessor::Repo { repo, .. }), None) => self
                 .code_repo
                 .as_deref()
-                .is_some_and(|mine| crate::utils::normalize_repo_url(mine) == crate::utils::normalize_repo_url(repo)),
+                .is_some_and(|mine| same_repository(mine, repo)),
             (Some(SecretAccessor::WasmHash { hash }), None) => {
                 self.code_wasm_hash.as_deref().is_some_and(|mine| mine.eq_ignore_ascii_case(hash))
             }
@@ -382,6 +382,21 @@ impl Counts {
     }
 }
 
+/// Two spellings of one GitHub repository. The contract keeps a request's
+/// repository as the caller wrote it, `owner/repo` included, and the
+/// coordinator queues that short form as `https://github.com/owner/repo`, which
+/// is what the worker names a row by.
+fn same_repository(a: &str, b: &str) -> bool {
+    let spelled = |repo: &str| {
+        let repo = crate::utils::normalize_repo_url(repo);
+        match repo.split_once('/') {
+            Some((owner, name)) if !owner.contains('.') && !name.contains('/') => format!("github.com/{repo}"),
+            _ => repo,
+        }
+    };
+    spelled(a) == spelled(b)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -517,6 +532,12 @@ pub(crate) mod tests {
         t.code_wasm_hash = None;
         t.code_repo = Some("github.com/a/b".to_string());
         assert!(t.admits_decrypt("alice.near", None, ByRow, Some(&by_repo("https://github.com/a/b.git")), None));
+        // The request written `owner/repo`: the contract keeps it so, the worker names the row in full.
+        t.code_repo = Some("a/b".to_string());
+        assert!(t.admits_decrypt("alice.near", None, ByRow, Some(&by_repo("https://github.com/a/b")), None));
+        assert!(!t.admits_decrypt("alice.near", None, ByRow, Some(&by_repo("https://github.com/a/c")), None));
+        assert!(!t.admits_decrypt("alice.near", None, ByRow, Some(&by_repo("https://gitlab.com/a/b")), None));
+        t.code_repo = Some("github.com/a/b".to_string());
         assert!(t.admits_decrypt("alice.near", None, ByRow, Some(&by_repo("github.com/a/b")), Some(&mine)), "a row, whatever the build hashed to");
         // The contract names no hash for a repository, so its ticket derives no
         // `wasm`-bound key — for any hash, with a row or without.
