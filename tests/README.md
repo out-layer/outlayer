@@ -98,7 +98,9 @@ Stub contracts: `deputy-stub/`, `hos-status-stub/`.
 `secret_predecessor_cli_e2e.sh`, `secret_prepublish_hash_e2e.sh`,
 `secret_relay_hash_e2e.sh` (a bare WasmUrl run relayed by a contract, for a
 signer who is not the row's owner), `secret_conditions_https_e2e.sh` (every
-condition kind over HTTPS),
+condition kind over HTTPS, and the rows that choose which row a call reads),
+`chain_request_check_e2e.sh` (an input kept in the contract's state, a wasm
+that cannot be prepared),
 `secrets_security_e2e.sh`, `signing_keys_e2e.sh`, `encryption_keys_e2e.sh`,
 `storage_scope_e2e.sh`, `gmail_delegation_e2e.sh` — testnet.
 
