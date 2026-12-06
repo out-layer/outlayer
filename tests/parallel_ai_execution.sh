@@ -63,7 +63,7 @@ submit_ai_task() {
     local sender="${SENDERS[$prompt_index]}"
 
     # Build input_data JSON
-    local input_data="{\"prompt\":\"${prompt}\",\"history\":[{\"role\":\"user\",\"content\":\"Hello\"},{\"role\":\"assistant\",\"content\":\"Hi! I'm here to help.\"}],\"model_name\":\"fireworks::accounts/fireworks/models/gpt-oss-120b\",\"openai_endpoint\":\"https://api.near.ai/v1/chat/completions\",\"max_tokens\":16384}"
+    local input_data="{\"prompt\":\"${prompt}\",\"history\":[{\"role\":\"user\",\"content\":\"Hello\"},{\"role\":\"assistant\",\"content\":\"Hi! I'm here to help.\"}],\"model_name\":\"fireworks::accounts/fireworks/models/glm-5p3\",\"openai_endpoint\":\"https://api.near.ai/v1/chat/completions\",\"max_tokens\":16384}"
 
     echo -e "${BLUE}[AI Task ${task_num}] Submitting execution request...${NC}"
     echo -e "${BLUE}[AI Task ${task_num}] Prompt: ${prompt}${NC}"
@@ -84,7 +84,7 @@ submit_ai_task() {
       \"max_memory_mb\": 128,
       \"max_execution_seconds\": 60
     },
-    \"input_data\": \"{\\\"prompt\\\":\\\"${prompt} Be short\\\",\\\"history\\\":[],\\\"model_name\\\":\\\"fireworks::accounts/fireworks/models/gpt-oss-120b\\\",\\\"openai_endpoint\\\":\\\"https://api.near.ai/v1/chat/completions\\\",\\\"max_tokens\\\":16384}\",
+    \"input_data\": \"{\\\"prompt\\\":\\\"${prompt} Be short\\\",\\\"history\\\":[],\\\"model_name\\\":\\\"fireworks::accounts/fireworks/models/glm-5p3\\\",\\\"openai_endpoint\\\":\\\"https://api.near.ai/v1/chat/completions\\\",\\\"max_tokens\\\":16384}\",
     \"secrets_ref\": {
         \"profile\": \"default\",
         \"account_id\": \"zavodil2.testnet\"
