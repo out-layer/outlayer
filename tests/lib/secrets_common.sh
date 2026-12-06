@@ -35,7 +35,16 @@ make_account() { # make_account <name> <parent> <amount>
   note "created $1 with $3"
 }
 
-accessor_json() { jq -nc --arg p "$1" '{Project:{project_id:$p}}'; }
+# The row a helper below acts on, from its first argument: `hash:<sha256>` is
+# the row a bare WasmUrl run of those bytes reads (`WasmHash`), anything else a
+# project id (`Project`).
+accessor_json() {
+  if [[ "$1" == hash:* ]]; then
+    jq -nc --arg h "${1#hash:}" '{WasmHash:{hash:$h}}'
+  else
+    jq -nc --arg p "$1" '{Project:{project_id:$p}}'
+  fi
+}
 
 # The stored row, as the chain reports it (ciphertext + condition), or empty.
 #
@@ -93,10 +102,11 @@ if [[ -x "$OUTLAYER_BIN_PATH" ]] && [[ "$(strings "$OUTLAYER_BIN_PATH" 2>/dev/nu
   exit 1
 fi
 
-store() { # store <project> <profile> <secrets-json> <access>   (the CLI signs as PARENT)
-  local before out
+store() { # store <project | hash:<sha256>> <profile> <secrets-json> <access>   (the CLI signs as PARENT)
+  local before out where=(--project "$1")
+  [[ "$1" == hash:* ]] && where=(--wasm-hash "${1#hash:}")
   before=$(jq -r '.updated_at // 0' <<<"$(row_of "$1" "$2")")
-  out=$(OUTLAYER_NETWORK="$NETWORK" "$OUTLAYER_BIN" secrets set "$3" --project "$1" --profile "$2" --access "$4" 2>&1) \
+  out=$(OUTLAYER_NETWORK="$NETWORK" "$OUTLAYER_BIN" secrets set "$3" "${where[@]}" --profile "$2" --access "$4" 2>&1) \
     || { echo "✗ could not store $1/$2: $(near_why "$out")" >&2; exit 1; }
   wait_row_after "$1" "$2" "$before" || { echo "✗ $1/$2 never became final" >&2; exit 1; }
   note "stored $1/$2 ($4)"
