@@ -1,0 +1,110 @@
+{
+ "source": "outlayer.testnet, tx 3CmJe92NNMsuofMzTYbr87dfYvAZNcngCViLpTtiYjZU: the execution_requested event and get_request at the receipt's block",
+ "event": {
+  "request_data": "{\"request_id\":159547,\"sender_id\":\"outlayer-elena.testnet\",\"predecessor_id\":\"outlayer-elena.testnet\",\"code_source\":{\"WasmUrl\":{\"url\":\"https://wasmhub.testnet.fastfs.io/fastfs.testnet/3c5c3435d040a183cd94e6a121e058171a66d4f1fd7f16784520ca0dcaed2239.wasm\",\"hash\":\"3c5c3435d040a183cd94e6a121e058171a66d4f1fd7f16784520ca0dcaed2239\",\"build_target\":\"wasm32-wasip2\"}},\"resource_limits\":{\"max_instructions\":10000000000,\"max_memory_mb\":128,\"max_execution_seconds\":60},\"input_data\":\"{\\\"city\\\":\\\"London\\\",\\\"units\\\":\\\"metric\\\"}\",\"input_data_in_state\":false,\"secrets_ref\":{\"profile\":\"default\",\"account_id\":\"zavodil2.testnet\"},\"response_format\":\"Json\",\"payment\":\"100000000000000000000000\",\"attached_usd\":\"0\",\"timestamp\":1796542514193565724,\"compile_only\":false,\"force_rebuild\":false,\"store_on_fastfs\":false,\"use_bound_identity\":false,\"project_uuid\":null,\"project_id\":null}",
+  "data_id": [
+   180,
+   108,
+   142,
+   85,
+   71,
+   142,
+   245,
+   229,
+   36,
+   235,
+   152,
+   115,
+   190,
+   170,
+   240,
+   232,
+   30,
+   73,
+   229,
+   21,
+   155,
+   168,
+   218,
+   58,
+   85,
+   106,
+   222,
+   90,
+   100,
+   111,
+   120,
+   190
+  ],
+  "timestamp": 1796542514193565724
+ },
+ "pending": {
+  "request_id": 159547,
+  "data_id": [
+   180,
+   108,
+   142,
+   85,
+   71,
+   142,
+   245,
+   229,
+   36,
+   235,
+   152,
+   115,
+   190,
+   170,
+   240,
+   232,
+   30,
+   73,
+   229,
+   21,
+   155,
+   168,
+   218,
+   58,
+   85,
+   106,
+   222,
+   90,
+   100,
+   111,
+   120,
+   190
+  ],
+  "sender_id": "outlayer-elena.testnet",
+  "execution_source": {
+   "WasmUrl": {
+    "url": "https://wasmhub.testnet.fastfs.io/fastfs.testnet/3c5c3435d040a183cd94e6a121e058171a66d4f1fd7f16784520ca0dcaed2239.wasm",
+    "hash": "3c5c3435d040a183cd94e6a121e058171a66d4f1fd7f16784520ca0dcaed2239",
+    "build_target": "wasm32-wasip2"
+   }
+  },
+  "resolved_source": {
+   "WasmUrl": {
+    "url": "https://wasmhub.testnet.fastfs.io/fastfs.testnet/3c5c3435d040a183cd94e6a121e058171a66d4f1fd7f16784520ca0dcaed2239.wasm",
+    "hash": "3c5c3435d040a183cd94e6a121e058171a66d4f1fd7f16784520ca0dcaed2239",
+    "build_target": "wasm32-wasip2"
+   }
+  },
+  "resource_limits": {
+   "max_instructions": 10000000000,
+   "max_memory_mb": 128,
+   "max_execution_seconds": 60
+  },
+  "payment": 100000000000000000000000,
+  "timestamp": 1796542514193565724,
+  "secrets_ref": {
+   "profile": "default",
+   "account_id": "zavodil2.testnet"
+  },
+  "response_format": "Json",
+  "input_data": "{\"city\":\"London\",\"units\":\"metric\"}",
+  "payer_account_id": "outlayer-elena.testnet",
+  "attached_usd": 0,
+  "pending_output": null,
+  "output_submitted": false
+ }
+}

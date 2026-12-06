@@ -217,7 +217,7 @@ revoke and remove keys too. Every such action is a public NEAR transaction. Role
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TEE_MODE` | `none` | `outlayer_tee` in production: real TDX quotes |
+| `TEE_MODE` | `outlayer_tee` | real TDX quotes; `none` (development only) is set explicitly |
 | `USE_TEE_REGISTRATION` | `true` | register a TEE-generated key; `false` signs with `OPERATOR_PRIVATE_KEY` instead (development only). `true` goes with `TEE_MODE=outlayer_tee`, `false` with `none`: the worker refuses any other pair |
 | `WORKER_KEY_TYPE` | `ed25519` | `ed25519` or `ml-dsa-65` |
 | `OPERATOR_ACCOUNT_ID` | — | the register contract account, e.g. `worker.outlayer.near` |

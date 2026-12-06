@@ -1513,6 +1513,32 @@ impl NearClient {
         }
     }
 
+    /// `get_request(request_id)` at the final block: the request the contract
+    /// holds as pending under that id, as JSON, or `None` when it holds none
+    /// (resolved, timed out and refunded, or never made).
+    pub async fn fetch_pending_request(&self, request_id: u64) -> Result<Option<serde_json::Value>> {
+        let request = methods::query::RpcQueryRequest {
+            block_reference: BlockReference::Finality(Finality::Final),
+            request: near_primitives::views::QueryRequest::CallFunction {
+                account_id: self.contract_id.clone(),
+                method_name: "get_request".to_string(),
+                args: json!({ "request_id": request_id }).to_string().into_bytes().into(),
+            },
+        };
+
+        let response = tokio::time::timeout(Self::RPC_TIMEOUT, self.rpc(request))
+            .await
+            .context("NEAR RPC get_request timed out")?
+            .context("Failed to call get_request")?;
+
+        match response.kind {
+            near_jsonrpc_primitives::types::query::QueryResponseKind::CallResult(result) => {
+                view_or_none::<serde_json::Value>(&result.result).context(UnreadableView("get_request"))
+            }
+            _ => Err(anyhow::Error::new(UnreadableView("get_request"))),
+        }
+    }
+
     /// `hos_agent_status(extension)` on an Agent Connect asset account.
     ///
     /// Read from the CHAIN rather than taken from the task: the value decides an

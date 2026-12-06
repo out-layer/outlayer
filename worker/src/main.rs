@@ -626,8 +626,8 @@ async fn main() -> Result<()> {
     // Main worker loop
     info!("Starting worker loop...");
     let iteration_timeout = tokio::time::Duration::from_secs(iteration_timeout_seconds(&config));
-    info!("⏱️ Iteration timeout: {}s (poll={}s + cap={}s + contract call={}s + overhead={}s)",
-        iteration_timeout.as_secs(), config.poll_timeout_seconds, config.max_execution_seconds_cap,
+    info!("⏱️ Iteration timeout: {}s (poll={}s + pre-claim reads={}s + cap={}s + contract call={}s + overhead={}s)",
+        iteration_timeout.as_secs(), config.poll_timeout_seconds, PRE_CLAIM_READS.as_secs(), config.max_execution_seconds_cap,
         NearClient::CALL_BUDGET.as_secs(), config.iteration_overhead_seconds);
     loop {
         // Checked before the poll, never during it: an iteration that started
@@ -690,13 +690,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The hard timeout of one worker iteration: the long poll, the execution
-/// cap, one contract call followed to its execution, and the overhead for the
+/// The hard timeout of one worker iteration: the long poll, the chain reads
+/// before the claim, the execution cap, one contract call followed to its execution, and the overhead for the
 /// other RPC, download and upload work. The contract call is counted in full,
 /// so a send that is still being followed is never cut off with its job left
 /// in progress.
 fn iteration_timeout_seconds(config: &Config) -> u64 {
     config.poll_timeout_seconds
+        + PRE_CLAIM_READS.as_secs()
         + config.max_execution_seconds_cap
         + NearClient::CALL_BUDGET.as_secs()
         + config.iteration_overhead_seconds
@@ -845,6 +846,41 @@ async fn worker_iteration(
         Ok(ResolvedProject { code_source, project_uuid })
     }
 
+    // A request from the chain runs only as the contract holds it. The queue is
+    // fed by more than the relay: a preparation job's completion queues the
+    // request it names with the code, input and limits that job was claimed
+    // with, and a worker token without a TEE session can claim and complete
+    // one. The contract resolves the request by its id alone, so a task that is
+    // not the pending request is not run and not claimed; it is dropped, and
+    // the request is answered by the task that is. A request the contract no
+    // longer holds is read again over the pauses: the RPC's final block may be
+    // a block behind the one the relay read.
+    if !is_https_call {
+        let pending = tokio::time::timeout(
+            PRE_CLAIM_READS,
+            read_until_answered(&PROJECT_READ_PAUSES, || async {
+                near_client
+                    .fetch_pending_request(request_id)
+                    .await?
+                    .ok_or_else(|| anyhow::Error::new(NotPending(request_id)))
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the chain did not answer within {:?}", PRE_CLAIM_READS)));
+        let refusal = match &pending {
+            Ok(pending) => event_monitor::chain_task_mismatch(&execution_request, pending),
+            Err(e) if e.downcast_ref::<near_client::UnreadableView>().is_some() || e.downcast_ref::<NotPending>().is_some() => {
+                Some(format!("{:#}", e))
+            }
+            Err(_) => None,
+        };
+        if let Some(why) = refusal {
+            error!("❌ Task for request_id={} data_id={} dropped before its claim: {}", request_id, data_id, why);
+            return Ok(true);
+        }
+        pending?;
+    }
+
     // Resolve code_source: either from request directly, or from project_id via contract
     // Also resolve project_uuid if resolving from project
     // Code is resolved from the CHAIN (§C3). An HTTPS job's own `code_source` is
@@ -870,7 +906,13 @@ async fn worker_iteration(
                 }
             };
 
-            let resolved = match resolve_code_source_from_project(near_client, project_id, execution_request.version_key.as_deref()).await {
+            let resolved = match tokio::time::timeout(
+                PRE_CLAIM_READS,
+                resolve_code_source_from_project(near_client, project_id, execution_request.version_key.as_deref()),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the chain did not answer within {:?}", PRE_CLAIM_READS)))
+            {
                 Ok(resolved) => {
                     info!("✅ Resolved project_uuid={} from project_id={}", resolved.project_uuid, project_id);
                     resolved
@@ -921,12 +963,6 @@ come from the coordinator's own flow. contract={:?} task={:?}",
         }
     };
 
-    // TODO(second line of defence, not urgent): before claiming an on-chain
-    // task, ask the contract for it (`get_request(request_id)`: it exists, its
-    // data_id and sender match the task) so a task the contract never created
-    // is refused even if a worker token leaks. Today the queue is fed only by
-    // workers with a TEE session (`/executions/create`), which closes that
-    // path; the check would add an RPC call to every on-chain task.
     // Claim jobs for this task with worker capabilities
     let has_compile_result = compile_result.is_some();
 
@@ -2140,7 +2176,10 @@ async fn handle_execute_job(
     // (a request from the chain it could not hold to the contract) asks the
     // keystore nothing: a run that names a secret row is refused here with the
     // reason, and any other runs with no keystore.
-    let job_keystore = match keystore_use(keystore_client.is_some(), job.ticket.as_deref(), secrets_ref.is_some() || !extra_rows.is_empty()) {
+    // A job that carries its preparation's failure only reports it: it opens
+    // no row, whatever the request names.
+    let opens_secret_rows = job.compile_error.is_none() && (secrets_ref.is_some() || !extra_rows.is_empty());
+    let job_keystore = match keystore_use(keystore_client.is_some(), job.ticket.as_deref(), opens_secret_rows) {
         KeystoreUse::Ticketed(ticket) => keystore_client.map(|keystore| keystore.for_job(ticket)),
         KeystoreUse::None => {
             if keystore_client.is_some() {
@@ -4928,14 +4967,33 @@ struct TopUpResult {
     statement: Option<keystore_client::PaymentKeyStatement>,
 }
 
-/// Pauses before asking the chain again for the project an HTTPS job names.
-/// A job dropped because a read failed has nothing to claim with, and its call
-/// waits out its window, or the stale sweep when it is asynchronous.
+/// Pauses before asking the chain again: for the project an HTTPS job names,
+/// and for the pending request a task from the chain stands for. An HTTPS job
+/// dropped because a read failed has nothing to claim with, and its call waits
+/// out its window, or the stale sweep when it is asynchronous.
 const PROJECT_READ_PAUSES: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(1),
     std::time::Duration::from_secs(2),
     std::time::Duration::from_secs(4),
 ];
+
+/// The most the chain reads before a claim take — a task from the chain held
+/// to its pending request, or the project an HTTPS job names — counted in the
+/// iteration's timeout. Nothing is claimed while they run, so a read cut off
+/// here leaves nothing in progress.
+const PRE_CLAIM_READS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The contract holds no pending request under this id.
+#[derive(Debug)]
+struct NotPending(u64);
+
+impl std::fmt::Display for NotPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request {} is not pending on the contract", self.0)
+    }
+}
+
+impl std::error::Error for NotPending {}
 
 /// Ask the chain until the RPC answers: a read the RPC failed is repeated
 /// after `pauses[i]`, the `i`-th time. An answer — a project or none — is the
@@ -6451,6 +6509,34 @@ mod job_ticket_tests {
         assert!(answer.unwrap_err().downcast_ref::<near_client::UnreadableView>().is_some());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert!(include_str!("main.rs").contains("read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project(project_id))"));
+    }
+
+    /// A task from the chain is held to the contract's pending request before
+    /// anything is claimed: the check comes before the claim in the handler,
+    /// only an HTTPS call skips it, and a request the contract does not hold is
+    /// read again over the pauses before the task is dropped.
+    #[tokio::test]
+    async fn a_task_from_the_chain_is_checked_against_the_contract_before_its_claim() {
+        let source = include_str!("main.rs");
+        let check = source.find("if !is_https_call {\n        let pending = tokio::time::timeout(\n            PRE_CLAIM_READS,\n            read_until_answered(&PROJECT_READ_PAUSES").expect("the check");
+        assert!(source.contains("+ PRE_CLAIM_READS.as_secs()"), "the reads are counted in the iteration's timeout");
+        assert!(
+            source.contains("let opens_secret_rows = job.compile_error.is_none() &&"),
+            "a failed preparation is reported, not refused for want of a ticket"
+        );
+        let mismatch = source.find("event_monitor::chain_task_mismatch(&execution_request, pending)").expect("the comparison");
+        let claim = source.find("    let claim_response = match api_client\n        .claim_job(").expect("the claim");
+        assert!(check < mismatch && mismatch < claim);
+
+        let pauses = [std::time::Duration::ZERO; 3];
+        let asked = AtomicUsize::new(0);
+        let answer: Result<serde_json::Value> = read_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::Error::new(NotPending(5)))
+        })
+        .await;
+        assert!(answer.unwrap_err().downcast_ref::<NotPending>().is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), pauses.len() + 1, "a request not yet final is asked again");
     }
 }
 
