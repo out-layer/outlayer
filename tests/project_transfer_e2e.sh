@@ -4,7 +4,7 @@
 # receiving account gave for exactly that project and that owner; names are
 # ASCII. Against the DEPLOYED contract.
 #
-#   T0  the contract is on storage version 11 (otherwise every probe SKIPs)
+#   T0  the deployed contract prices an acceptance (otherwise every probe SKIPs)
 #   T1  alice creates `alice/<name>`
 #   T2  alice transfers it to bob with no acceptance → "has not accepted project"
 #   T3  bob accepts `alice/<name>`, paying what estimate_transfer_acceptance_cost
@@ -102,14 +102,14 @@ fi
 note "RPC: $(rpc_url_public)"
 for tool in near jq curl python3; do command -v "$tool" >/dev/null || { echo "✗ missing $tool" >&2; exit 1; }; done
 
-log "T0 storage version"
-VERSION=$(view get_storage_version '{}')
-if [[ "$VERSION" != '"11"' ]]; then
-  skip "contract is on storage version $VERSION, not 11 — the acceptance deploy is pending; nothing to probe"
+log "T0 the contract prices an acceptance"
+T0_QUOTE=$(view estimate_transfer_acceptance_cost "$(jq -nc --arg t "$TAKER" --arg f "$OWNER" --arg n "$NAME" '{new_owner:$t, from:$f, name:$n}')" | tr -d '"')
+if [[ ! "$T0_QUOTE" =~ ^[0-9]+$ ]]; then
+  skip "the deployed contract does not price an acceptance (estimate_transfer_acceptance_cost answered '$(head -c 80 <<<"$T0_QUOTE")') — nothing to probe"
   echo "PASS=$PASS FAILED=$FAILED SKIPPED=$SKIPPED" >&2
   exit 0
 fi
-pass "storage version 11"
+pass "estimate_transfer_acceptance_cost quotes $T0_QUOTE yoctoNEAR"
 
 log "T1 $OWNER creates $OWNER/$NAME"
 tx "$OWNER" create_project "$(jq -nc --arg n "$NAME" --argjson s "$SOURCE" '{name:$n, source:$s}')" '0.05 NEAR'

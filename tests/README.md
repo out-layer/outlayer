@@ -143,8 +143,7 @@ and checks that the state reads the same; nothing is sent to testnet or mainnet.
 | Script | What it does |
 |---|---|
 | `e2e.sh` | One `request_execution` on `outlayer.testnet` for `out-layer/random-example`; result checked by hand |
-| `transactions.sh` | Sends the requests in `worker/test_transactions.txt` to the testnet contract |
-| `parallel_execution.sh`, `parallel_ai_execution.sh` | Concurrent requests across several workers |
+| `parallel_execution_e2e.sh` | Requests from the chain by several signers at once, each judged on its completion event and its echo |
 | `verify_jobs.sh` | Job statistics, timings, cache use and duplicate detection from the coordinator DB; `PSQL_CMD=<wrapper> ./verify_jobs.sh` |
 
 ## Vault contract tests (no live stack)
