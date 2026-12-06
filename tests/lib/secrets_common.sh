@@ -171,7 +171,7 @@ set_access() { # set_access <project> <profile> <access-json>
 # same empty string as a deleted row.
 row_is_gone() {
   local r; r=$(row_of "$1" "$2")
-  jq empty >/dev/null 2>&1 <<<"$r" || return 1
+  [[ -n "$r" ]] && jq empty >/dev/null 2>&1 <<<"$r" || return 1
   [[ -z "$(jq -r '.encrypted_secrets // empty' <<<"$r")" ]]
 }
 

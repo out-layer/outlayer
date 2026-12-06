@@ -53,12 +53,12 @@ prep() {
   body=$(jq -nc --arg wid "$(wallet_address "$seed" | cut -d' ' -f1)" --argjson p "$(policy "$2")" '$p + {wallet_id:$wid}')
   throttle
   enc=$(curl -sS -X POST "$COORDINATOR_URL/wallet/v1/encrypt-policy" --max-time 60 \
-    -H "$(AUTH_FOR "$seed")" -H 'Content-Type: application/json' -d "$body")
+    -H @<(AUTH_FOR "$seed") -H 'Content-Type: application/json' -d "$body")
   ENC=$(jq -r '.encrypted_base64 // empty' <<<"$enc")
   [[ -n "$ENC" ]] || { warn "encrypt-policy failed: $(head -c 200 <<<"$enc")"; return 1; }
   throttle
   sg=$(curl -sS -X POST "$COORDINATOR_URL/wallet/v1/sign-policy" --max-time 60 \
-    -H "$(AUTH_FOR "$seed")" -H 'Content-Type: application/json' \
+    -H @<(AUTH_FOR "$seed") -H 'Content-Type: application/json' \
     -d "$(jq -nc --arg ed "$ENC" --arg c "$PARENT" '{encrypted_data:$ed, caller:$c}')")
   SIG=$(jq -r '.signature_hex // empty' <<<"$sg")
   POLICY_VERSION=$(jq -r '.version // empty' <<<"$sg")

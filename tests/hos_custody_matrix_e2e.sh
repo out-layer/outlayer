@@ -204,7 +204,7 @@ if [[ -n "$WID_L" ]]; then
     BEFORE_L=$(account_field "$WL" amount)
     for i in 1 2 3; do
       ( curl -sS -o "/tmp/hos_toctou_$i.json" -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/transfer" \
-          -H "$(AUTH_FOR "$SEED_L")" -H 'Content-Type: application/json' --max-time 90 \
+          -H @<(AUTH_FOR "$SEED_L") -H 'Content-Type: application/json' --max-time 90 \
           -d "$(jq -nc --arg t "$WL" --arg a "$TINY" '{chain:"near", to:$t, amount:$a}')" > "/tmp/hos_toctou_$i.code" 2>/dev/null ) &
     done
     wait
@@ -245,8 +245,8 @@ log "M signing capabilities on a wallet of its own"
 SEED_M="hos-caps-$(date +%s)-$$"
 read -r WID_M _ < <(wallet_address "$SEED_M")
 SIG_VERIFY="$HOS_LIB_DIR/sig_verify.py"
-# An EIP-1559 transfer on chain 1 (0x02 ‖ rlp(chainId, nonce, fees, gas, to, value, data, [])).
-EVM_TX="0x02f86c0180843b9aca00851bf08eb00082520894abababababababababababababababababababab880de0b6b3a764000080c0"
+# An EIP-1559 transaction on chain 1 with value 0 (0x02 ‖ rlp(chainId, nonce, fees, gas, to, value, data, [])): nothing moves if it is ever broadcast.
+EVM_TX="0x02e80180843b9aca00851bf08eb00082520894abababababababababababababababababababab8080c0"
 # A legacy Solana message: 1 signer, 2 static keys, 1 instruction.
 SOL_TX=$(python3 -I -c '
 import base64

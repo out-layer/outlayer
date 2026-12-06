@@ -436,7 +436,7 @@ CONF_HDR=$(mktemp -t hos_conf.XXXXXX); CONF_BODY=$(mktemp -t hos_confb.XXXXXX)
 throttle
 CONF_HTTP=$(curl -sS -o "$CONF_BODY" -D "$CONF_HDR" -w '%{http_code}' -X GET \
   "$COORDINATOR_URL/wallet/v1/confidential/balance" \
-  -H "$(AUTH_FOR "$SEED")" --max-time 60 2>/dev/null)
+  -H @<(AUTH_FOR "$SEED") --max-time 60 2>/dev/null)
 CONF_TEXT=$(tr -d '\n' < "$CONF_BODY")
 if [[ "$CONF_HTTP" == "503" ]]; then
   pass "E16 the route answers 503 on a deployment without confidential credentials"
@@ -476,7 +476,7 @@ log "E17 replaying an idempotency key"
 idem_send() { # idem_send <key> — echoes the raw body
   throttle
   curl -sS -X POST "$COORDINATOR_URL/wallet/v1/binding/transfer" \
-    -H "$(AUTH_FOR "$SEED")" -H 'Content-Type: application/json' \
+    -H @<(AUTH_FOR "$SEED") -H 'Content-Type: application/json' \
     -H "X-Idempotency-Key: $1" --max-time 90 \
     -d "$(jq -nc --arg t "$WL" '{to:$t, amount:"100000000000000000000"}')" 2>/dev/null
 }
@@ -533,7 +533,7 @@ for MB in 2 8; do
   python3 -c "import json,sys; sys.stdout.write(json.dumps({'asset_account_id':'nonexistent-e14-$MB.testnet','kind':'personal_account','pad':'x'*($MB*1000000)}))" > "$BIG"
   throttle
   H=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT "$COORDINATOR_URL/wallet/v1/binding" \
-    -H "$(AUTH_FOR "$SEED_BODY")" -H 'Content-Type: application/json' --data-binary "@$BIG" --max-time 120 2>/dev/null)
+    -H @<(AUTH_FOR "$SEED_BODY") -H 'Content-Type: application/json' --data-binary "@$BIG" --max-time 120 2>/dev/null)
   rm -f "$BIG"
   note "${MB} MB → HTTP $H"
   if [[ "$MB" == "8" ]]; then

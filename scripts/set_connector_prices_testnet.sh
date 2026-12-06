@@ -179,7 +179,8 @@ EOF
 # subkey-probe — the wallet-importing connector: EVM sub-keys end to end.
 #
 # `address` and `foreign_label` are free (derivations and refusals, no
-# signature); `sign` is priced so a paid signing operation is on the ledger.
+# signature); `sign` and `sign_typed` are priced so a paid signing operation is
+# on the ledger.
 # ---------------------------------------------------------------------------
 near_call set_project_pricing "$(cat <<EOF
 {
@@ -189,7 +190,8 @@ near_call set_project_pricing "$(cat <<EOF
     "operations": [
       {"operation": "address",       "price_usd": "0",     "developer_share_bp": 0},
       {"operation": "sign",          "price_usd": "10000", "developer_share_bp": 0},
-      {"operation": "foreign_label", "price_usd": "0",     "developer_share_bp": 0}
+      {"operation": "foreign_label", "price_usd": "0",     "developer_share_bp": 0},
+      {"operation": "sign_typed",    "price_usd": "10000", "developer_share_bp": 0}
     ]
   }
 }

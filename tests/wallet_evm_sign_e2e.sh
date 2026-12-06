@@ -219,7 +219,7 @@ echo ""
 
 echo "4. POST /wallet/v1/evm/sign-transaction (serialized unsigned EIP-1559 tx)"
 # 0x02 ‖ rlp(chainId, nonce, maxPrio, maxFee, gas, to, value, data, accessList[])
-UNSIGNED_TX="0x02f86c0180843b9aca00851bf08eb00082520894abababababababababababababababababababab880de0b6b3a764000080c0"
+UNSIGNED_TX="0x02e80180843b9aca00851bf08eb00082520894abababababababababababababababababababab8080c0"
 # Build the body in a variable (printf) so the `{...,...}` literal can't undergo
 # bash brace/word-splitting — same safe pattern as the typed-data body above.
 TX_BODY=$(printf '{"chain":"polygon","unsigned_tx":"%s"}' "$UNSIGNED_TX")

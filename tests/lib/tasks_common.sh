@@ -18,12 +18,17 @@ TASKS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # owner_as <account> <key-file> <command> [args…] — an owner's page; leaves
 # its one JSON document in OWN.
+#
+# A device signs in for SESSION_SECONDS, 4 hours unless the suite says
+# otherwise: a suite on a busy testnet runs past an hour, and a session that
+# ends midway answers every owner row after it 401 session_required.
 OWN=""
 owner_as() {
   local account=$1 key_file=$2; shift 2
   throttle
   OWN=$(INBOX_URL="$COORDINATOR_URL" OWNER="$account" OWNER_KEY_FILE="$key_file" RECIPIENT="$CONTRACT_ID" \
-        STATE_DIR="$STATE_DIR" node "$TASKS_LIB_DIR/tasks_owner.mjs" "$@" 2>/dev/null)
+        STATE_DIR="$STATE_DIR" SESSION_SECONDS="${SESSION_SECONDS:-14400}" \
+        node "$TASKS_LIB_DIR/tasks_owner.mjs" "$@" 2>/dev/null)
   [[ -n "$OWN" ]] || OWN='{"failed":"the page gave no answer"}'
 }
 # owner <command> [args…] — the page of the owner under test.
