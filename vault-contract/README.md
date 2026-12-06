@@ -171,17 +171,15 @@ Key timing constants (mainnet — see `lib.rs` for `--features test-timing` over
 
 ---
 
-## Events emitted (matched by `outlayer-monitor`)
+## Events emitted
 
-The contract emits unstructured log lines that the indexer
-([`outlayer-monitor/src/source.rs`](../outlayer-monitor/src/source.rs))
-parses to drive keystore eviction and operator alerts:
+The contract emits unstructured log lines:
 
 | Log line | Site | Meaning |
 |---|---|---|
 | `recovery_initiated_cessation` | `initiate_recovery` callback success | DAO cessation recovery clock started |
 | `recovery_initiated_unilateral` | `unilateral_initiate_recovery` | Parent-driven exit clock started |
-| `recovery_finalized_cessation` | `callback_after_swap` (cessation) | Atomic swap committed → triggers `/admin/evict-customer` on keystore |
+| `recovery_finalized_cessation` | `callback_after_swap` (cessation) | Atomic swap committed; the vault is unlocked and the keystore's serving gate refuses it |
 | `recovery_finalized_unilateral` | `callback_after_swap` (unilateral) | Same as above for unilateral path |
 | `recovery_finalize_swap_failed` | `callback_after_swap` rollback | Swap Promise panicked; vault still locked, retry possible |
 | `recovery_finalize_failed_dao_call` | `callback_finalize` error | Cessation DAO view-call failed |

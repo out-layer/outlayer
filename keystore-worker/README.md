@@ -140,7 +140,6 @@ re-registers and retries.
 | `POST /derive-vault-tee-key` | coordinator or worker token | public key a vault must carry for the keystore |
 | `POST /tee-challenge`, `/register-tee` | coordinator or worker token | TEE session |
 | `GET /admin/loaded-vaults` | coordinator or worker token | vault masters currently in memory, TEE sessions held, and `job_tickets`: what the ticket door served and refused since this instance started |
-| `POST /admin/evict-customer`, `/admin/ban-vault` | ops token (`ALLOWED_OPS_TOKEN_HASHES`) | drop a vault master; ban a vault on the DAO. A worker's token does not open them |
 
 **A route with no token costs nothing to answer.** The listener is reachable from the
 internet and has no rate limit of its own. The three routes above marked `none` derive or
@@ -214,9 +213,8 @@ membership and ownership are read from the chain. A body that names `signing_key
 | `NEAR_CONTRACT_ID` | yes, to read secrets, except for a production DAO | the contract secrets are read from (`outlayer.near`) |
 | `ALLOWED_WORKER_TOKEN_HASHES` | yes | comma-separated SHA-256 hex of worker tokens |
 | `ALLOWED_COORDINATOR_TOKEN_HASHES` | yes | comma-separated SHA-256 hex of coordinator tokens |
-| `ALLOWED_OPS_TOKEN_HASHES` | for the vault monitor | comma-separated SHA-256 hex of the operator's own services' tokens: `/admin/evict-customer`, `/admin/ban-vault` |
 | `JOB_TICKET_PUBLIC_KEYS` | with `outlayer_tee` | comma-separated Ed25519 public keys, 64 hex each: the public half of the coordinator's `JOB_TICKET_SIGNING_KEY` (two while it rotates). Without it a keystore in the TEE does not start |
-| `TEE_MODE` | no (`none`) | `outlayer_tee` or `none` |
+| `TEE_MODE` | no (`outlayer_tee`) | `outlayer_tee` or `none`; `none` (no TEE session, development only) is set explicitly |
 | `USE_TEE_REGISTRATION` | no (`false`) | `true`: master from MPC after the DAO vote |
 | `OPERATOR_ACCOUNT_ID` | with `outlayer_tee`, except for a production DAO | account whose access keys admit a worker (`worker.outlayer.near`) |
 | `TEE_ALLOWED_KEY_TYPES` | no (`ed25519`) | worker key schemes accepted for sessions, e.g. `ed25519,ml-dsa-65` |
@@ -229,7 +227,6 @@ membership and ownership are read from the chain. A body that names `signing_key
 | `DSTACK_SIMULATOR_ENDPOINT` | no | dstack socket for quotes, `/var/run/dstack.sock` in the CVM |
 | `KEYSTORE_MASTER_SECRET` | non-TEE only | 64-hex master |
 | `KEYSTORE_MASTER_SECRET_OUT_PATH_NON_TEE` | non-TEE only | file a generated master is written to (mode 0600) |
-| `KEYSTORE_ALLOW_INLINE_POLICY` | no | testing only: lets `/wallet/check-policy` take an inline encrypted policy instead of reading it from the chain |
 | `LOG_MASTER_KEY_HASH` | no | `true` logs a SHA-256 of the master and extra registration diagnostics |
 | `RUST_LOG` | no | log filter |
 

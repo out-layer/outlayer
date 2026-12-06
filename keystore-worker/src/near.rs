@@ -259,7 +259,7 @@ pub struct SecretWithVault {
 pub struct NearClient {
     /// JSON-RPC client for queries
     rpc_client: RpcClient,
-    /// Patient client for `broadcast_tx_commit`. `mark_vault_verified` / `ban_vault` are plain
+    /// Patient client for `broadcast_tx_commit`. `mark_vault_verified` / `store_escrow` are plain
     /// calls that normally land in seconds, but giving up early on a transaction that is
     /// already included reports a failure for work that succeeded — and consumes the signer
     /// nonce either way. Waiting for the real answer is strictly more informative.
@@ -895,7 +895,7 @@ impl NearClient {
     /// before it reads back or answers, so a view made after it, by this
     /// client or by the coordinator, sees what it wrote.
     ///
-    /// Used by `/sign-vault-verification` (and future `/admin/ban-vault`)
+    /// Used by `/sign-vault-verification` and the owner escrow write
     /// to land a tx via the worker's approved access key on the
     /// keystore-dao contract. NOT for CKD requests — those go through
     /// `mpc_ckd::MpcCkdClient::request_*_secret`, which hand-decodes
@@ -1345,7 +1345,6 @@ mod tests {
         let api_support = include_str!("api_support.rs");
         let mpc_ckd = include_str!("mpc_ckd.rs");
         for (text, from) in [
-            (api_support, "pub(super) async fn admin_ban_vault_handler("),
             (api_support, "pub(super) async fn sign_vault_verification_handler("),
             (mpc_ckd, "async fn write_owner_escrow("),
         ] {
@@ -1369,7 +1368,7 @@ mod tests {
             assert!(lock < send && send < released, "{from}: the send runs under the lock");
             assert!(released < wait, "{from}: the lock is released before the wait for a final block");
         }
-        assert_eq!(api_support.matches(".submit_function_call(").count(), 2, "a new sender is a new row above");
+        assert_eq!(api_support.matches(".submit_function_call(").count(), 1, "a new sender is a new row above");
         assert_eq!(mpc_ckd.matches(".submit_function_call(").count(), 1, "a new sender is a new row above");
         assert!(!include_str!("api.rs").contains(".submit_function_call("));
     }

@@ -47,8 +47,8 @@
 #      After this the vault is on-chain controlled by your private
 #      key. OutLayer's keystore physically cannot sign
 #      `vault.request_master` anymore (no on-chain access key for it),
-#      and the off-chain master cache is dropped within seconds by
-#      `outlayer-monitor` reacting to the finalize log event.
+#      and the keystore drops its cached master on the vault's next
+#      request, when its serving gate reads `unlocked == true`.
 #
 #   5. Recover the per-vault master via MPC CKD using your new
 #      private key. The master is the secret OutLayer was holding in

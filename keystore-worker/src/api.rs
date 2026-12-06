@@ -244,7 +244,7 @@ fn bearer_token_hash(headers: &axum::http::HeaderMap) -> Option<String> {
 /// **Nonce-lock invariant:** the keystore-worker holds ONE access key
 /// on the keystore-dao contract that's authorised for both
 /// `request_key` (CKD via [`crate::mpc_ckd`]) and
-/// `mark_vault_verified` / `ban_vault` (via
+/// `mark_vault_verified` / `store_escrow` (via
 /// [`crate::near::NearClient::submit_function_call`]). Any tx submitted
 /// with this signer must serialize through `signer_nonce_lock` —
 /// otherwise concurrent callers race to read the same nonce, build
@@ -428,11 +428,10 @@ impl AppState {
     /// delegates straight into [`crate::mpc_ckd::ensure_customer_loaded`],
     /// which calls `assert_serving_allowed` (the
     /// `is_vault_verified` + `get_state().unlocked == false` view-call
-    /// pair) BEFORE checking the in-memory cache. That preserves the
-    /// "sovereign after recovery" property even if the indexer-driven
-    /// `/admin/evict-customer` is delayed: a vault under parent
-    /// FullAccess control will trip the unlocked check and have its
-    /// cached master evicted on the next request. Cost: two view-calls
+    /// pair) BEFORE checking the in-memory cache. That is what holds the
+    /// "sovereign after recovery" property: a vault under parent
+    /// FullAccess control trips the unlocked check and has its cached
+    /// master evicted on the next request. Cost: two view-calls
     /// per signing op, issued concurrently once the vault is loaded, so
     /// ~100-300 ms rather than ~200-600 ms on the hot path; acceptable
     /// on the wallet path.
@@ -779,7 +778,6 @@ impl IntoResponse for ApiError {
 ///   rule where they are mounted
 /// - Worker-only (ALLOWED_WORKER_TOKEN_HASHES): /decrypt, /storage/*, /vrf/generate (each with its
 ///   job's ticket), /payment-key/top-up
-/// - Ops-only (ALLOWED_OPS_TOKEN_HASHES): /admin/evict-customer, /admin/ban-vault
 /// - Coordinator-only (ALLOWED_COORDINATOR_TOKEN_HASHES): /add_generated_secret, /update_user_secrets,
 ///   /encryption-pubkey, /wallet/*
 pub fn create_router(state: AppState) -> Router {
@@ -842,25 +840,12 @@ pub fn create_router(state: AppState) -> Router {
             coordinator_auth_middleware,
         ));
 
-    // Admin routes — the monitoring service's side-channel to drop a
-    // per-customer master from cache and to ban a vault. Their own token list
-    // (`ops_auth_middleware`): a worker's token does not open them.
     // Read-only admin: worker OR coordinator token (see `admin_read_auth_middleware`).
     let admin_read_routes = Router::new()
         .route("/admin/loaded-vaults", get(admin_loaded_vaults_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin_read_auth_middleware,
-        ));
-
-    let admin_routes = Router::new()
-        .route("/admin/evict-customer", post(admin_evict_customer_handler))
-        // Race-attack monitor calls this. It MUTATES on-chain state by
-        // submitting a `ban_vault` tx, so only the ops token opens it.
-        .route("/admin/ban-vault", post(admin_ban_vault_handler))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            ops_auth_middleware,
         ));
 
     // Vault provisioning routes — accept EITHER coordinator OR worker
@@ -922,7 +907,6 @@ pub fn create_router(state: AppState) -> Router {
         .merge(worker_routes)
         .merge(coordinator_routes)
         .merge(admin_read_routes)
-        .merge(admin_routes)
         .merge(vault_sign_routes)
         .merge(vault_derive_routes)
         .merge(tee_routes)
@@ -3596,25 +3580,6 @@ async fn worker_auth_middleware(
     Ok(next.run(req).await)
 }
 
-/// Ops authentication middleware
-///
-/// For the operator's own services: /admin/evict-customer, /admin/ban-vault.
-/// Checks Bearer token against ALLOWED_OPS_TOKEN_HASHES. A worker's token is
-/// not in that list: what runs guest code cannot ban or evict a vault.
-async fn ops_auth_middleware(
-    State(state): State<AppState>,
-    req: axum::http::Request<axum::body::Body>,
-    next: middleware::Next,
-) -> Result<Response, ApiError> {
-    let Some(token_hash) = bearer_token_hash(req.headers()) else {
-        return Err(refuse(&state, "Missing or malformed Authorization header in ops request", None, "Missing Authorization header"));
-    };
-    if !token_hash_allowed_ct(&state.config.allowed_ops_token_hashes, &token_hash) {
-        return Err(refuse(&state, "Unauthorized: token hash not in ops allowed list", Some(&token_hash), "Invalid ops token"));
-    }
-    Ok(next.run(req).await)
-}
-
 /// Coordinator authentication middleware
 ///
 /// For coordinator-only endpoints: /add_generated_secret, /update_user_secrets
@@ -3657,9 +3622,8 @@ async fn coordinator_auth_middleware(
 
 /// Auth for READ-ONLY admin endpoints: accepts a worker OR a coordinator token.
 ///
-/// Deliberately separate from `worker_auth_middleware`, which guards the MUTATING admin routes
-/// (`/admin/evict-customer` drops a vault master and makes that vault pay for a fresh CKD
-/// derivation). Those stay worker-only.
+/// Deliberately separate from `worker_auth_middleware`: a read admits the coordinator, the
+/// worker's routes do not.
 ///
 /// The coordinator is admitted here so it can surface fleet state in its own `/health/detailed`,
 /// which the monitoring collector already relays. The alternative — giving the collector a worker
@@ -6982,36 +6946,9 @@ async fn wallet_check_policy_handler(
         }));
     }
 
-    // Decrypt the policy: inline override (TEST-ONLY) or fetch+decrypt from chain.
-    //
-    // The inline path lets the CALLER supply the policy for this pre-flight decision — a
-    // coordinator-fabricated "allowed" could mislead a UI. It is safe for fund movement
-    // (`/wallet/sign` ALWAYS reads + decrypts the on-chain policy via `load_wallet_policy`
-    // and NEVER accepts an inline policy, so a fabricated check-policy can't authorize a
-    // sign), but to keep this advisory endpoint honest in production it is gated behind an
-    // explicit test flag. Default (prod): inline is rejected, on-chain only.
-    if req.encrypted_policy_data.is_some()
-        && std::env::var("KEYSTORE_ALLOW_INLINE_POLICY").map(|v| v == "1" || v == "true").unwrap_or(false) == false
-    {
-        return Err(ApiError::Forbidden(
-            "inline encrypted_policy_data is disabled (set KEYSTORE_ALLOW_INLINE_POLICY=1 for \
-             local testing); check-policy reads the on-chain policy in production".to_string(),
-        ));
-    }
-    let policy: Option<wallet_policy::Policy> = if let Some(ref inline_data) = req.encrypted_policy_data {
-        let seed = format!("wallet-policy:{}", req.wallet_id);
-        let encrypted_bytes = base64::decode(inline_data)
-            .map_err(|e| ApiError::InternalError(format!("Invalid base64 in encrypted_data: {}", e)))?;
-        let keystore = state.keystore.read().await;
-        let decrypted = keystore
-            .decrypt(customer.as_ref(), &seed, &encrypted_bytes)
-            .map_err(|e| ApiError::InternalError(format!("Policy decryption failed: {}", e)))?;
-        let p: wallet_policy::Policy = serde_json::from_slice(&decrypted)
-            .map_err(|e| ApiError::InternalError(format!("Policy JSON parse failed: {}", e)))?;
-        Some(p)
-    } else {
-        load_wallet_policy(&state, &req.wallet_id, customer.as_ref()).await?
-    };
+    // The policy is the one on chain, read and decrypted the way `/wallet/sign` reads it.
+    let policy: Option<wallet_policy::Policy> =
+        load_wallet_policy(&state, &req.wallet_id, customer.as_ref()).await?;
 
     // No policy on-chain → judged by the stand-in (`policy_to_judge_by`), not a
     // short-circuit to "allowed": `w_execute_extension` is denied for

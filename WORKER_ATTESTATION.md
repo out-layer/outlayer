@@ -238,7 +238,7 @@ revoke and remove keys too. Every such action is a public NEAR transaction. Role
 | Variable | Default | Meaning |
 |---|---|---|
 | `OPERATOR_ACCOUNT_ID` | — | for `dao.outlayer.near` / `dao.outlayer.testnet`, fixed in code as `worker.outlayer.<net>` (the variable may only repeat it); for any other DAO, required with `TEE_MODE=outlayer_tee` |
-| `TEE_MODE` | `none` | `outlayer_tee` requires a session on worker routes |
+| `TEE_MODE` | `outlayer_tee` | `outlayer_tee` requires a session on worker routes; `none` (development only) is set explicitly |
 | `TEE_ALLOWED_KEY_TYPES` | `ed25519` | worker key schemes accepted |
 
 ## Key cleanup

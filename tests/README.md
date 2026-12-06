@@ -142,14 +142,12 @@ and checks that the state reads the same; nothing is sent to testnet or mainnet.
 | `parallel_execution.sh`, `parallel_ai_execution.sh` | Concurrent requests across several workers |
 | `verify_jobs.sh` | Job statistics, timings, cache use and duplicate detection from the coordinator DB; `PSQL_CMD=<wrapper> ./verify_jobs.sh` |
 
-## Vault contract and monitor tests (no live stack)
+## Vault contract tests (no live stack)
 
 ```bash
 cargo test --manifest-path keystore-dao-contract/Cargo.toml --lib
 cargo test --manifest-path vault-contract/Cargo.toml --lib
 cargo test --manifest-path vault-contract/Cargo.toml --features test-timing --test integration   # near-sandbox
-cargo test --manifest-path outlayer-monitor/Cargo.toml --bins
-cargo test --manifest-path outlayer-monitor/Cargo.toml --bins --features lake-source
 cargo test --manifest-path wasi-examples/vault-checker/Cargo.toml --bins
 ```
 

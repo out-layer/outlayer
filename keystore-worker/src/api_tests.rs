@@ -1454,7 +1454,6 @@ mod tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -1602,7 +1601,6 @@ mod tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -1682,39 +1680,13 @@ mod tests {
 
     /// The coordinator reads this to publish fleet state in its own health output, which the
     /// monitoring collector relays. Admitting it here is what lets monitoring see the numbers
-    /// WITHOUT holding a worker token — which would also open `/admin/evict-customer`.
+    /// WITHOUT holding a worker token.
     #[tokio::test]
     async fn loaded_vaults_accepts_the_coordinator_token_too() {
         let state = state_with_worker_token("s3cret");
         let (status, body) = get_loaded_vaults(state, Some("Bearer coordinator-s3cret")).await;
         assert_eq!(status, axum::http::StatusCode::OK, "body: {body}");
         assert!(body.contains("\"count\""), "body: {body}");
-    }
-
-    /// ...and that read access must NOT extend to the mutating admin route. `/admin/evict-customer`
-    /// drops a vault master, forcing that vault to pay for a fresh on-chain CKD derivation — a
-    /// credential that can only read must never be able to trigger it.
-    #[tokio::test]
-    async fn the_coordinator_token_cannot_reach_the_mutating_admin_route() {
-        use tower::ServiceExt;
-        let state = state_with_worker_token("s3cret");
-        let response = create_router(state)
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri("/admin/evict-customer")
-                    .header("Authorization", "Bearer coordinator-s3cret")
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(r#"{"vault_id":"vault.alice.testnet"}"#))
-                    .unwrap(),
-            )
-            .await
-            .expect("router");
-        assert_eq!(
-            response.status(),
-            axum::http::StatusCode::UNAUTHORIZED,
-            "the coordinator token must not be able to evict a vault master"
-        );
     }
 
     /// With the token it reports what is actually in memory — vault ids only, sorted, plus the
@@ -1894,7 +1866,6 @@ mod tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -4635,7 +4606,6 @@ mod signing_keys_at_the_door {
             near_rpc_url: rpc.unwrap_or("http://127.0.0.1:1").into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -6628,7 +6598,6 @@ mod contract_vote_tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -6691,7 +6660,6 @@ mod contract_vote_tests {
             near_rpc_url: url.clone().into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -7025,7 +6993,6 @@ mod payment_check_multisig_tests {
             near_rpc_url: url.clone().into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -7273,7 +7240,6 @@ mod policy_lock_tests {
             near_rpc_url: url.clone().into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -7794,7 +7760,6 @@ mod policy_lock_tests {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -7929,7 +7894,6 @@ mod update_of_a_vault_row {
             near_rpc_url: url.clone().into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -8049,7 +8013,6 @@ mod recovery_tool_vector {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![],
             allowed_coordinator_token_hashes: vec![],
-            allowed_ops_token_hashes: vec![],
             job_ticket_public_keys: vec![],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -8247,7 +8210,6 @@ mod the_ticket_door {
     use tower::ServiceExt;
 
     const WORKER: &str = "worker-token";
-    const OPS: &str = "ops-token";
     const PROJECT: &str = "p0000000000000001";
 
     fn state(signer: &SigningKey) -> AppState {
@@ -8258,7 +8220,6 @@ mod the_ticket_door {
             near_rpc_url: "http://127.0.0.1:1".into(),
             allowed_worker_token_hashes: vec![hash(WORKER)],
             allowed_coordinator_token_hashes: vec![hash("coordinator-token")],
-            allowed_ops_token_hashes: vec![hash(OPS)],
             job_ticket_public_keys: vec![signer.verifying_key().to_bytes()],
             tee_mode: crate::config::TeeMode::None,
             operator_account_id: None,
@@ -8476,21 +8437,6 @@ mod the_ticket_door {
     }
 
     #[tokio::test]
-    async fn the_admin_routes_open_to_the_ops_token_and_not_to_a_workers() {
-        let signer = key();
-        let state = state(&signer);
-        for path in ["/admin/evict-customer", "/admin/ban-vault"] {
-            let (status, _) = post(&state, WORKER, path, None, json!({ "vault_id": "v.near" })).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with a worker's token");
-            let (status, _) = post(&state, OPS, path, None, json!({ "vault_id": "v.near" })).await;
-            assert_ne!(status, StatusCode::UNAUTHORIZED, "{path} with the ops token");
-        }
-        // And the ops token opens nothing a job is served through.
-        let (status, _) = post(&state, OPS, "/storage/encrypt", None, cell(PROJECT, "alice.near")).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
     async fn the_counts_are_read_with_the_loaded_vaults() {
         let signer = key();
         let state = state(&signer);
@@ -8529,42 +8475,14 @@ mod the_ticket_door {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
-    /// The ops token opens the two admin routes and nothing else; the top-up
-    /// route opens to a worker's token only.
+    /// The top-up route opens to a worker's token only.
     #[tokio::test]
-    async fn the_ops_token_opens_nothing_else_and_a_top_up_takes_a_workers_token() {
+    async fn a_top_up_takes_a_workers_token() {
         let signer = key();
-        let wire = issue(&signer, &live());
         let top_up = json!({ "owner": "a.near", "nonce": 0, "amount": "1" });
         // Each refusal is asked of a keystore of its own: a keystore answers a
         // run of refused tokens with a lockout (`auth_guard`), which is another rule.
-        for (path, body) in [
-            ("/decrypt", json!({ "accessor": { "type": "Project", "project_id": "dev.near/app" }, "profile": "p", "owner": "o.near", "user_account_id": "alice.near" })),
-            ("/storage/decrypt", cell(PROJECT, "alice.near")),
-            ("/vrf/generate", json!({ "alpha": "vrf:42:alice.near:s" })),
-            ("/payment-key/top-up", top_up.clone()),
-        ] {
-            let (status, _) = post(&state(&signer), OPS, path, Some(&wire), body).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with the ops token");
-        }
-        let loaded = create_router(state(&signer))
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri("/admin/loaded-vaults")
-                    .header("Authorization", format!("Bearer {OPS}"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(loaded.status(), StatusCode::UNAUTHORIZED, "/admin/loaded-vaults with the ops token");
-        // A vault-scoped `/pubkey` takes one of the keystore's clients' tokens, and the ops token is not one.
-        let scoped = json!({ "seed": "github.com/a/b:a.near", "secrets_json": "{}", "vault_id": "vault.a.near" });
-        let (with_ops, _) = post(&state(&signer), OPS, "/pubkey", None, scoped.clone()).await;
-        let (with_none, _) = post(&state(&signer), "not-a-token", "/pubkey", None, scoped).await;
-        assert_eq!(with_ops, with_none, "the ops token is no more than no token on a vault-scoped /pubkey");
-
-        for token in ["coordinator-token", OPS, "not-a-token"] {
+        for token in ["coordinator-token", "not-a-token"] {
             let (status, _) = post(&state(&signer), token, "/payment-key/top-up", None, top_up.clone()).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "top-up with {token}");
         }

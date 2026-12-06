@@ -13,7 +13,7 @@
 #     cargo deny --manifest-path worker/Cargo.toml --config deny.toml check licenses
 #     cargo deny --manifest-path keystore-worker/Cargo.toml --config deny.toml check licenses
 #     ... and likewise for contract, register-contract, vault-contract,
-#         keystore-dao-contract, outlayer-monitor, dashboard/wasm-verifier, sdk/outlayer
+#         keystore-dao-contract, dashboard/wasm-verifier, sdk/outlayer
 #
 # Install: cargo install cargo-deny --locked
 

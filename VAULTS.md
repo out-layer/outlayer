@@ -39,12 +39,11 @@ full-access key.
 |---|---|---|
 | **Vault contract** | Per-customer NEAR sub-account holding the TEE function-call key, the `request_master` MPC proxy and the recovery state machine | `vault-contract/` |
 | **Keystore-DAO** | Whitelists vault WASM hashes, tracks `verified_vaults`, `banned_vaults`, `ceased_operations` | `keystore-dao-contract/src/lib.rs` |
-| **Keystore-worker** | Per-vault master cache with lazy MPC CKD load and a per-request serving gate; `/derive-vault-tee-key`, `/sign-vault-verification`, `/admin/ban-vault`, `/admin/evict-customer`, `/admin/loaded-vaults` | `keystore-worker/src/mpc_ckd.rs`, `vault_verifier.rs`, `api_support.rs` (router in `api.rs`) |
+| **Keystore-worker** | Per-vault master cache with lazy MPC CKD load and a per-request serving gate; `/derive-vault-tee-key`, `/sign-vault-verification`, `/admin/loaded-vaults` | `keystore-worker/src/mpc_ckd.rs`, `vault_verifier.rs`, `api_support.rs` (router in `api.rs`) |
 | **Vault-checker WASI** | Open-source, independent implementation of the vault checks | `wasi-examples/vault-checker/` |
-| **Coordinator** | `/customer/derive-tee-key`, `/customer/sign-verification`, `/customer/register`, `/register {vault_id}`, `/internal/vault-event`, and the `/call` vault-serving pre-check | `outlayer-coordinator` (private repo): `src/wallet/handlers.rs`, `src/handlers/call.rs` |
+| **Coordinator** | `/customer/derive-tee-key`, `/customer/sign-verification`, `/customer/register`, `/register {vault_id}`, and the `/call` vault-serving pre-check | `outlayer-coordinator` (private repo): `src/wallet/handlers.rs`, `src/handlers/call.rs` |
 | **CLI** | `outlayer vault {init,resume,status,verify,initiate-recovery,initiate-unilateral-recovery,finalize-recovery,set-exit-window,unlocked-add-key}` | [outlayer-cli](https://github.com/out-layer/cli) `src/commands/vault.rs` |
 | **Dashboard** | `/vault` management page; vault scope on the secrets and wallet pages | [dashboard](https://github.com/out-layer/dashboard) `app/vault/page.tsx`, `lib/vault.ts` |
-| **Monitor** | Reads chain events: forwards vault log events to the coordinator, evicts cached masters on finalize, bans a vault on duplicate MPC calls | `outlayer-monitor/` |
 | **Recovery tool** | Customer-side MPC CKD, wallet-key re-derivation, local secret decryption | `scripts/customer-recovery/` |
 
 ## Atomic deploy flow
@@ -262,22 +261,36 @@ that names a vault wallet's address in its own extensions, outside
 OutLayer, hands itself to whoever holds the vault's master after the
 exit — name it only from `parent`'s own account.
 
-### Duplicate-derivation monitor
+### Who can derive a vault's master
 
-`outlayer-monitor` watches `request_app_private_key` receipts to the
-MPC contract. Two receipts with the same `(predecessor vault,
-derivation_path)` within 600 blocks (~10 minutes; configurable) trigger
-the keystore's `/admin/ban-vault` (which submits
-`keystore_dao.ban_vault` and evicts the cached master) and an alert
-(Slack, Telegram or stdout). A banned vault fails `is_vault_verified`
-and is refused by the serving gate; `unban_vault` is DAO-member-only.
+Only the keystore, while the vault is locked, and the parent, after
+it has finalized a recovery:
 
-The same monitor forwards vault log events (`recovery_*`,
-`exit_window_set_*`, …), each re-checked against
-RPC, to the coordinator's `/internal/vault-event`, and on
-`recovery_finalized_*` asks the keystore to evict that vault's master.
-The serving gate refuses an unlocked vault on its own; eviction only
-clears memory sooner.
+* `request_master` is the vault's only path to MPC, and it is a
+  self-call: a transaction from any other account is refused
+  (`vault-contract/src/lib.rs`, `request_master`).
+* The only key that signs as the vault is the TEE function-call key,
+  derived inside the TEE from the vault id. Before a vault is marked
+  verified, and so before its first request, the keystore checks at
+  one final block: the code hash is approved on the DAO, the vault
+  has no full-access key and exactly one key, that key is a
+  function-call key on the vault's own `request_master`, and it is the
+  keystore's derived key (`keystore-worker/src/vault_verifier.rs`,
+  `verify_vault_for_signing`).
+* While locked, the vault has no deploy, migrate or add-key method.
+  The parent receives a full-access key only through
+  `finalize_recovery`, the intended exit; after it, deriving the
+  master is the parent's right.
+* The keystore checks `is_vault_verified` and `unlocked == false` on
+  every request and drops the cached master when either fails
+  (`keystore-worker/src/mpc_ckd.rs`, `assert_serving_allowed`). A
+  vault the DAO bans fails `is_vault_verified`; `unban_vault` is
+  DAO-member-only.
+
+A second derivation for the same vault and path is therefore not a
+sign of attack: a keystore restart re-derives, several keystore
+instances each load the vault, and a request is retried after
+`InvalidNonce`.
 
 ## Recovery procedures
 
@@ -382,15 +395,14 @@ contract itself.
   keystore restart, because the cache lives in enclave memory. A vault
   that cannot cover the prepayment cannot derive its master; top it up.
 - **Webhooks:** `POST /customer/register` takes `webhook_url`. The
-  coordinator sends `vault_registered` and `vault_verified` itself;
-  on-chain transitions (`recovery_initiated_*`, `recovery_finalized_*`,
-  `recovery_window_expired`, `recovery_cancelled_dao_revoked`,
-  `exit_window_set`, `vault_banned`, `vault_unbanned`,
-  `vault_tee_key_added`) arrive through `outlayer-monitor` →
-  `/internal/vault-event`. Every one is signed with OutLayer's Ed25519
-  key; the receiver verifies it with the public keys of
-  `GET /wallet/v1/webhook-keys`
+  coordinator sends `vault_registered` and `vault_verified`, each
+  signed with OutLayer's Ed25519 key; the receiver verifies it with
+  the public keys of `GET /wallet/v1/webhook-keys`
   ([docs/DETERMINISTIC_WALLETS.md](docs/DETERMINISTIC_WALLETS.md#verifying-a-webhook)).
+  On-chain transitions of the vault (recovery, exit window, ban) are
+  not sent as webhooks: they are read from the chain
+  (`outlayer vault status`, the vault's `get_state` and
+  `get_recovery_state`).
 
 ## Cross-references
 

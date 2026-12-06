@@ -533,58 +533,6 @@ pub(super) async fn admin_loaded_vaults_handler(
     }))
 }
 
-/// `POST /admin/evict-customer` request body.
-#[derive(Debug, Deserialize)]
-pub struct AdminEvictCustomerRequest {
-    /// Vault account id whose per-customer master should be dropped
-    /// from cache. Must parse as `AccountId`.
-    pub vault_id: String,
-    /// Free-form reason logged for audit visibility (e.g.
-    /// `"duplicate_mpc_call_after_init"`, `"manual_dao_ban"`). Not
-    /// validated against any whitelist — operators set the
-    /// convention.
-    pub reason: String,
-}
-
-/// `POST /admin/evict-customer` response. `ok = true` always; the
-/// endpoint is idempotent and signals no error states.
-#[derive(Debug, Serialize)]
-pub struct AdminEvictCustomerResponse {
-    pub ok: bool,
-}
-
-/// `POST /admin/ban-vault` request body.
-///
-/// Called by the race-attack monitoring service when it
-/// detects more than one MPC `request_app_private_key` call from the
-/// same vault account within the dedup window. The keystore-worker
-/// submits `keystore_dao.ban_vault(vault_id, reason)` on chain (its
-/// access key on the keystore-DAO contract is approved for this
-/// method) and ALSO evicts the per-customer master from cache so the
-/// ban takes effect within milliseconds rather than waiting for the
-/// next worker restart.
-#[derive(Debug, Deserialize)]
-pub struct AdminBanVaultRequest {
-    pub vault_id: String,
-    /// Free-form reason recorded in the on-chain `vault_banned` log
-    /// event (max 256 bytes per the contract). Operators choose the
-    /// convention; typical values:
-    /// `"duplicate_mpc_call_after_init"`,
-    /// `"manual_admin_action"`,
-    /// `"phase8_monitor_alert_<id>"`.
-    pub reason: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AdminBanVaultResponse {
-    /// Tx hash of the on-chain `ban_vault` submission. `None` if the
-    /// vault is already banned (idempotent short-circuit).
-    pub tx_hash: Option<String>,
-    /// `true` when the keystore short-circuited because
-    /// `is_vault_banned == true` already.
-    pub already_banned: bool,
-}
-
 /// `POST /sign-vault-verification` request body.
 ///
 /// Sent by the public `outlayer.near/vault-checker` WASI agent after
@@ -1107,10 +1055,6 @@ pub struct WalletCheckPolicyRequest {
     /// Stateful usage state (coordinator `current_usage` shape). Absent → stateless only.
     #[serde(default)]
     pub usage: Option<serde_json::Value>,
-    /// Optional: encrypted policy data (base64) for local/test policy override.
-    /// When provided, skips fetching from NEAR contract.
-    #[serde(default)]
-    pub encrypted_policy_data: Option<String>,
     /// See `WalletSignRequest::binding_kind`. The pre-flight check must answer
     /// what the signature would, or a caller could be told "allowed" and then
     /// refused at signing.
@@ -1239,182 +1183,6 @@ pub(super) async fn vrf_pubkey_handler(
     Ok(Json(VrfPublicKeyResponse { vrf_public_key_hex }))
 }
 
-/// `POST /admin/evict-customer` — drop the cached per-customer master.
-///
-/// Called by the monitoring service when it detects a vault should
-/// no longer operate (race-attack ban, manual DAO ban). The next
-/// `derive_*` call for this vault will fail because the lazy-load
-/// gate re-checks `keystore-dao.is_vault_verified` which now
-/// returns false-when-banned.
-///
-/// Without this endpoint a banned vault would continue operating
-/// until the next keystore-worker restart drops the in-memory cache.
-///
-/// **Auth:** worker token. Same boundary as `/decrypt` — anything
-/// inside the operator's TEE network can evict. The endpoint is NOT
-/// exposed to coordinator or external clients.
-///
-/// **Idempotent:** evicting a customer that was never loaded is a
-/// no-op. Returns `{ ok: true }` either way.
-pub(super) async fn admin_evict_customer_handler(
-    State(state): State<AppState>,
-    Json(req): Json<AdminEvictCustomerRequest>,
-) -> Result<Json<AdminEvictCustomerResponse>, ApiError> {
-    let customer: near_primitives::types::AccountId = req.vault_id.parse().map_err(|e| {
-        ApiError::BadRequest(format!("invalid vault_id account: {e}"))
-    })?;
-    let keystore = state.keystore.read().await;
-    keystore.evict_customer(&customer);
-    tracing::info!(
-        vault_id = %customer,
-        reason = %req.reason,
-        "admin: evicted per-customer master from cache"
-    );
-    Ok(Json(AdminEvictCustomerResponse { ok: true }))
-}
-
-/// `POST /admin/ban-vault` — submit `keystore_dao.ban_vault(vault_id,
-/// reason)` and evict the cached per-customer master in one shot.
-///
-/// Called by the race-attack monitoring service when it
-/// detects more than one MPC `request_app_private_key` call for the
-/// same vault within the dedup window. Side effects (in order):
-///   1. Short-circuit if `keystore_dao.is_vault_banned(vault_id)` is
-///      already true — no need to spend another nonce + log line.
-///   2. Submit `ban_vault` via the worker's keystore-DAO function-call
-///      access key (same key that `mark_vault_verified` uses; the DAO
-///      whitelists the method-list). 300 TGas, no deposit. Serialized
-///      through `signer_nonce_lock` so this can run concurrently with
-///      `/sign-vault-verification`.
-///   3. Evict the in-memory per-customer master so the ban takes
-///      effect within ms — the `is_vault_verified` check on the
-///      next-derive-call already returns false-when-banned (the DAO
-///      view reads `verified - banned`).
-///
-/// **Auth:** ops token (`ALLOWED_OPS_TOKEN_HASHES`). Same boundary as `/admin/evict-customer`.
-pub(super) async fn admin_ban_vault_handler(
-    State(state): State<AppState>,
-    Json(req): Json<AdminBanVaultRequest>,
-) -> Result<Json<AdminBanVaultResponse>, ApiError> {
-    if !state.is_ready() {
-        return Err(ApiError::Unauthorized(
-            "Keystore not ready. Waiting for DAO approval and master key from MPC.".to_string(),
-        ));
-    }
-
-    let vault_id: near_primitives::types::AccountId = req.vault_id.parse().map_err(|e| {
-        ApiError::BadRequest(format!("invalid vault_id account: {e}"))
-    })?;
-
-    if req.reason.is_empty() {
-        return Err(ApiError::BadRequest(
-            "reason is required (operators set the convention; see the handler docs)".to_string(),
-        ));
-    }
-    if req.reason.len() > 256 {
-        return Err(ApiError::BadRequest(format!(
-            "reason must be at most 256 bytes (got {})",
-            req.reason.len()
-        )));
-    }
-
-    let ctx = state.mpc_context.get().ok_or_else(|| {
-        ApiError::InternalError(
-            "MPC CKD context not configured — worker booted in non-TEE mode".to_string(),
-        )
-    })?;
-    let near_client = state.near_client.as_ref().ok_or_else(|| {
-        ApiError::InternalError("NEAR client not configured".to_string())
-    })?;
-
-    // 1. Short-circuit if already banned.
-    let is_banned = near_client
-        .view_call_json(
-            &ctx.mpc_ckd_config.keystore_dao_id,
-            "is_vault_banned",
-            serde_json::json!({ "vault_id": vault_id }),
-        )
-        .await
-        .map_err(|e| {
-            ApiError::InternalError(format!("is_vault_banned view-call failed: {e}"))
-        })?;
-    if is_banned.as_bool() == Some(true) {
-        // Still evict — the cache may have stale state if a different
-        // operator banned via DAO vote and this monitor is catching up.
-        let keystore = state.keystore.read().await;
-        keystore.evict_customer(&vault_id);
-        tracing::info!(
-            vault_id = %vault_id,
-            "Skipping ban_vault tx — already banned on chain. Cache evicted."
-        );
-        return Ok(Json(AdminBanVaultResponse {
-            tx_hash: None,
-            already_banned: true,
-        }));
-    }
-
-    // 2. Submit ban_vault tx, serialized through signer_nonce_lock to
-    //    avoid racing /sign-vault-verification on the keystore-DAO
-    //    access key's nonce. The lock covers the send alone; the wait
-    //    for a final block runs after it is released.
-    let sent = {
-        let _guard = ctx.signer_nonce_lock.lock().await;
-        near_client
-            .submit_function_call(
-                &ctx.keystore_dao_signer,
-                &ctx.mpc_ckd_config.keystore_dao_id,
-                "ban_vault",
-                serde_json::json!({ "vault_id": vault_id, "reason": req.reason }),
-                300_000_000_000_000,
-                0,
-            )
-            .await
-    };
-    let outcome = match sent {
-        Ok(executed) => near_client.wait_until_final(executed).await,
-        Err(e) => Err(e),
-    }
-    .map_err(|e| {
-        tracing::error!(
-            vault_id = %vault_id,
-            reason = %req.reason,
-            error = %e,
-            "ban_vault tx submission failed"
-        );
-        let msg = format!("{e:#}");
-        // Concurrent ban via DAO vote = treat as "already banned"
-        // (idempotent end state). The contract panics with a generic
-        // require! message so we match permissively.
-        if msg.contains("already") {
-            ApiError::Forbidden(format!("vault {} already banned (race): {}", vault_id, msg))
-        } else {
-            ApiError::InternalError(format!("tx submission failed: {msg}"))
-        }
-    })?;
-
-    // 3. Evict the cached master so existing in-flight derive_* calls
-    //    on this vault stop succeeding immediately. Does not need the
-    //    on-chain tx to land first — the lazy-load gate re-checks
-    //    `is_vault_verified` (which factors in `banned_vaults`) on the
-    //    NEXT call after eviction, by which point the tx is final.
-    {
-        let keystore = state.keystore.read().await;
-        keystore.evict_customer(&vault_id);
-    }
-
-    tracing::warn!(
-        vault_id = %vault_id,
-        reason = %req.reason,
-        tx_hash = %outcome.tx_hash,
-        "ban_vault tx landed; per-customer master evicted from cache"
-    );
-
-    Ok(Json(AdminBanVaultResponse {
-        tx_hash: Some(outcome.tx_hash),
-        already_banned: false,
-    }))
-}
-
 /// `POST /sign-vault-verification` — re-verify a vault and submit
 /// `mark_vault_verified` on chain.
 ///
@@ -1530,7 +1298,7 @@ pub(super) async fn sign_vault_verification_handler(
 
     // 2. Submit mark_vault_verified tx, serializing through the
     //    per-signer nonce lock so concurrent /sign-vault-verification
-    //    calls (and /admin/ban-vault) don't race for the same nonce.
+    //    calls (and the owner escrow write) don't race for the same nonce.
     //    The lock covers the send alone; the answer waits, without it,
     //    until the transaction is final: two or three blocks after it
     //    executed. 300 TGas, no deposit.
@@ -1599,11 +1367,9 @@ pub(super) async fn sign_vault_verification_handler(
 /// so the worker can answer this query without any state — it's
 /// read-only and doesn't trigger MPC CKD.
 ///
-/// **Auth:** worker token (admin lane). The CLI is operator-bundled
-/// or run by the customer through coordinator's auth proxy; either
-/// way the caller has the worker token (or a coordinator token,
-/// per the same `worker_auth_middleware` allowlist as
-/// `/admin/evict-customer` and `/sign-vault-verification`).
+/// **Auth:** a worker or a coordinator token
+/// (`tee_registration_auth_middleware`). The CLI reaches it through
+/// the coordinator's auth proxy.
 ///
 /// **Idempotent / pure:** does NOT touch the keystore_dao_signer,
 /// does NOT acquire any locks. Two concurrent calls for the same
