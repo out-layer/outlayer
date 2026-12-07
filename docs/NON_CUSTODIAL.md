@@ -204,6 +204,25 @@ refused, asking or not:
 A payment that asks is held to everything else first — its type, its token,
 the limits — and neither rule raises a limit.
 
+`rules.recipients` gives an address terms of its own. `exempt: true` takes a
+payment to it on NEAR (`transfer`, `withdraw`, `intents_transfer`) out of the
+general limits, the hourly count and the approval trigger; a withdrawal to
+another chain, a call or any other kind aimed at it is judged as before — an
+address names no chain, and the same string elsewhere is another holder.
+`limits` are the address's own caps, counted over every operation whose
+destination is the address (a delete naming it is refused; what a call's
+arguments send is not seen), and `over` says what happens past one: `refuse` (the default) or `ask`,
+which waits for the approvers whatever `auto_up_to` says. A rule does not list
+an address: the address filter still applies, and the policy is refused when
+stored if a rule names an address the filter refuses.
+
+The coordinator records every spend under its recipient as well as in the
+wallet's total; the engine takes the payments to exempt addresses off the total
+before it compares it with a limit, and reads an address's own caps from its
+part. The policy stays in the keystore: the coordinator does not know which
+addresses are exempt. When the breakdown cannot be read, an address's own cap
+refuses and nothing is taken off the total.
+
 With this policy in place:
 
 - An API key can **propose** a transfer. The response is a pending

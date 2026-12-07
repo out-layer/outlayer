@@ -33,7 +33,7 @@ work needs and returns the rest. One policy and one set of limits cover both.
 | Kinds | transfer, contract call, swap, withdrawal to another chain |
 | Tokens | which tokens each kind may move |
 | Limits | per transaction, and per hour, day and month, per token |
-| Receivers | an allowlist or a blocklist |
+| Receivers | an allowlist or a blocklist; an address can have terms of its own: left out of the limits, limits of its own, refused or asked past them |
 | Approvals | M of N approvers sign the exact operation above an amount; an amount per period runs without them; a payment to an unlisted address can wait for them instead of being refused |
 | Lock | a change of the policy, the lifting of a freeze and the owner's exit need the same approvers, of whom the owner is not one (checked when the lock is stored) |
 | Freeze | one transaction from the owner stops new operations at once; under a lock it is lifted only by a policy change the approvers approve, and the lock stays |
