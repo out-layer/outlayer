@@ -34,7 +34,8 @@
 #                                                # only the named suites
 #
 # Inputs (each suite states its own; supply what you have):
-#   PARENT           a testnet account with a keychain credential and ~5 NEAR
+#   PARENT           a testnet account with a keychain credential and ~5 NEAR,
+#                    ~10 NEAR with on-chain-custody
 #   PSQL_CMD         wrapper taking one SQL statement — the coordinator's
 #                    database is not reachable off its host
 #   FUNDER EXECUTOR RECIPIENT   three accounts, for the contract-level probes
@@ -64,9 +65,12 @@ export OUTLAYER_NETWORK="${OUTLAYER_NETWORK:-$NETWORK}"
 GAP="${GAP:-75}"
 
 # `gtimeout` on macOS with coreutils, `timeout` on Linux, nothing otherwise.
-if command -v timeout >/dev/null 2>&1;      then TIMEOUT="timeout --foreground ${SUITE_TIMEOUT:-1800}"
-elif command -v gtimeout >/dev/null 2>&1;   then TIMEOUT="gtimeout --foreground ${SUITE_TIMEOUT:-1800}"
-else TIMEOUT=""; fi
+if command -v timeout >/dev/null 2>&1;      then TIMEOUT_BIN=timeout
+elif command -v gtimeout >/dev/null 2>&1;   then TIMEOUT_BIN=gtimeout
+else TIMEOUT_BIN=""; fi
+# How long a suite may run: SUITE_TIMEOUT, or 30 minutes; on-chain-custody waits out two
+# requests' ten minutes, two DAO votes and two exit windows, so it is given 90.
+limit_for() { [[ "$1" == on-chain-custody ]] && echo "${SUITE_TIMEOUT:-5400}" || echo "${SUITE_TIMEOUT:-1800}"; }
 
 log()  { printf '\n\033[36m▶ %s\033[0m\n' "$*" >&2; }
 note() { printf '\033[35m• %s\033[0m\n' "$*" >&2; }
@@ -95,6 +99,8 @@ SUITES=(
   "unified-vault|unified_vault_e2e.sh|PARENT|vault isolation and the sovereign exit — V1 is the real multi-customer isolation test"
   "vault-recovery|vault_recovery_e2e.sh|PARENT|recovery procedures"
   "pricing|connector_pricing_e2e.sh|CALLER|connector prices on chain and the coordinator's cache"
+  "owner-exit|owner_exit_e2e.sh|PARENT|the owner's exit through the DAO: registration, the window, wallets of a generation, the claim through NEAR MPC, and the owner's keys with no OutLayer service"
+  "on-chain-custody|on_chain_custody_e2e.sh|PARENT|Agent On-chain custody: the setup, two ML-DSA-65 signatures on every move, the owner's policy, approvals, the lock, the freezes, the owner's exit (about 4.5 NEAR of PARENT's)"
 )
 
 missing_for() { # missing_for "VAR1 VAR2" → prints the ones that are unset/empty
@@ -129,7 +135,7 @@ if [[ "$APPLY" != true ]]; then
   if [[ -z "${BINDING_SEED:-}" || -z "${ASSET:-}" ]]; then
     note "BINDING_SEED/ASSET are unset: --apply mints one binding first and hands it to the suites above that ask for it, so they will run rather than skip."
   fi
-  [[ -z "$TIMEOUT" ]] && note "No timeout(1) here — a wedged suite will hold the run. Install coreutils for a watchdog."
+  [[ -z "$TIMEOUT_BIN" ]] && note "No timeout(1) here — a wedged suite will hold the run. Install coreutils for a watchdog."
   note "Pass --apply to run. Expect roughly an hour with the ${GAP}s gaps, and real testnet NEAR to move."
   exit 0
 fi
@@ -215,7 +221,8 @@ for entry in "${SUITES[@]}"; do
   # `timeout` unless coreutils is installed, so this is best-effort rather than
   # a requirement — refusing to run for want of a watchdog would be worse than
   # running without one.
-  if $TIMEOUT "$SCRIPT_DIR/$script" --apply; then
+  LIMIT=$(limit_for "$name")
+  if ${TIMEOUT_BIN:+$TIMEOUT_BIN --foreground "$LIMIT"} "$SCRIPT_DIR/$script" --apply; then
     PASSED+=("$name")
   else
     rc=$?
@@ -230,7 +237,7 @@ for entry in "${SUITES[@]}"; do
     else
       FAILED+=("$name")
       (( rc == 124 )) \
-        && warn "$name TIMED OUT after ${SUITE_TIMEOUT:-1800}s — continuing" \
+        && warn "$name TIMED OUT after ${LIMIT}s — continuing" \
         || warn "$name FAILED ($rc) — continuing; the rest are independent"
     fi
   fi

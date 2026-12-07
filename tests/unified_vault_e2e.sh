@@ -122,14 +122,13 @@ SECRET_PROJECT="${SECRET_PROJECT:-}"
 # operator last logged into, which on the paying paths decides which chain a
 # full access key signs against.
 export OUTLAYER_NETWORK="$NETWORK"
-# MPC-CKD signer config for vault mode (V1–V5). NOT secret (public key + contract id + domain — per
-# user "это не секрет, можно хранить"). TESTNET defaults (this suite is testnet — override all three for
+# MPC-CKD signer config for vault mode (V1–V5). NOT secret (public key + contract id — per
+# user "это не секрет, можно хранить"). TESTNET defaults (this suite is testnet — override both for
 # mainnet). EXPORTED so the `outlayer` CLI (vault init/recovery) AND customer-recovery (--mpc-contract /
 # --from-chain) both see them. Unset MPC_PUBLIC_KEY (MPC_PUBLIC_KEY= ./...) → default-vault mode (V1–V5 SKIP).
 MPC_PUBLIC_KEY="${MPC_PUBLIC_KEY:-bls12381g2:xeYho48G2Sr9oJz4gw9sLGZGspeeKpHZvMDAwWvoNTRnVMFJH96GxX98TT2MRhTtsot1wcGR1Ti2Xh8PCsbYJ2enbLNdJXDvTYSK8aTE3nJ5NZXU7Kt1F6mFtReWs5pR4kj}"
 MPC_CONTRACT_ID="${MPC_CONTRACT_ID:-v1.signer-prod.testnet}"
-MPC_DOMAIN_ID="${MPC_DOMAIN_ID:-2}"
-export MPC_PUBLIC_KEY MPC_CONTRACT_ID MPC_DOMAIN_ID
+export MPC_PUBLIC_KEY MPC_CONTRACT_ID
 ONLY="${ONLY:-}"
 # Per-run tag → V3/V4/V5 deploy FRESH throwaway vaults each run (v3v<RUN_TAG>.$PARENT etc.). The recovery
 # tests finalize/dirty their vault irreversibly, so reusing a prior run's vault would fail re-initiate
@@ -705,13 +704,14 @@ deploy_throwaway_vault() {
 }
 
 # recover_master <vault_id> <new-parent-private-key> <label> → MASTER (empty on failure): the per-vault
-# master through MPC CKD. The key and the keyed RPC go through the environment, and the tool's output —
-# which holds the master — is never shown: a failed run leaves it in a 0600 file.
+# master through MPC CKD. The key and the keyed RPC go through the environment; the tool writes the
+# master to a 0600 file of its own, read here and removed, and its output is never shown: a failed run
+# leaves it in a 0600 file.
 recover_master() {
-  local out rc=0; out=$(mktemp -t vault_recover.XXXXXX); chmod 600 "$out"; MASTER=""
-  VAULT_PRIVATE_KEY="$2" RPC_URL="$RPC_URL" "$RECOVERY_BIN" --vault-id "$1" --from-chain \
+  local out kept rc=0; out=$(mktemp -t vault_recover.XXXXXX); chmod 600 "$out"; kept="$out.master"; MASTER=""
+  VAULT_PRIVATE_KEY="$2" RPC_URL="$RPC_URL" "$RECOVERY_BIN" --vault-id "$1" --from-chain --master-file "$kept" \
     --mpc-contract "$MPC_CONTRACT_ID" --nearblocks-url "$NEARBLOCKS_URL" >"$out" 2>&1 || rc=$?
-  [[ $rc -eq 0 ]] && MASTER=$(grep -oE '^master_hex=[0-9a-f]{64}$' "$out" | cut -d= -f2)
+  [[ $rc -eq 0 && -f "$kept" ]] && MASTER=$(<"$kept"); rm -f -- "$kept"
   if [[ -n "$MASTER" ]]; then rm -f -- "$out"; pass "$3 per-vault master recovered locally (64 hex chars)"
   else fail "$3 customer-recovery gave no master (rc=$rc; its output is in $out, mode 0600)"; return 1; fi
 }
@@ -996,7 +996,8 @@ if want V3; then
         assert_recovery_in_flight "$V3_VAULT" "V3b"
         wait_finalizable "$V3_VAULT" "V3"
         # Customer generates the sovereign parent key that finalize installs (replaces all TEE keys).
-        V3_KEY=$("$RECOVERY_BIN" generate-key)
+        V3_KF=$(mktemp -u -t vault_newkey.XXXXXX); "$RECOVERY_BIN" generate-key --key-file "$V3_KF" >/dev/null
+        V3_KEY=""; [[ -f "$V3_KF" ]] && { V3_KEY=$(<"$V3_KF"); rm -f -- "$V3_KF"; }
         V3_NEWPUB=$(echo "$V3_KEY" | jq -r '.public_key'); V3_NEWPRIV=$(echo "$V3_KEY" | jq -r '.private_key')
         [[ -n "$V3_NEWPUB" && -n "$V3_NEWPRIV" ]] || fail "V3 generate-key produced no keypair"
         finalize_and_assert_unlocked "$V3_VAULT" "$V3_NEWPUB" "V3b" || true
@@ -1089,7 +1090,8 @@ if want V4; then
       vault_initiate_retry "$V4_VAULT" "V4"
       assert_recovery_in_flight "$V4_VAULT" "V4b"
       wait_finalizable "$V4_VAULT" "V4"
-      V4_KEY=$("$RECOVERY_BIN" generate-key)
+      V4_KF=$(mktemp -u -t vault_newkey.XXXXXX); "$RECOVERY_BIN" generate-key --key-file "$V4_KF" >/dev/null
+      V4_KEY=""; [[ -f "$V4_KF" ]] && { V4_KEY=$(<"$V4_KF"); rm -f -- "$V4_KF"; }
       V4_NEWPUB=$(echo "$V4_KEY" | jq -r '.public_key'); V4_NEWPRIV=$(echo "$V4_KEY" | jq -r '.private_key')
       [[ -n "$V4_NEWPUB" && -n "$V4_NEWPRIV" ]] || fail "V4 generate-key produced no keypair"
       finalize_and_assert_unlocked "$V4_VAULT" "$V4_NEWPUB" "V4b" || true
@@ -1173,7 +1175,8 @@ if want V5; then
       vault_initiate_retry "$V5_VAULT" "V5"
       assert_recovery_in_flight "$V5_VAULT" "V5b"
       wait_finalizable "$V5_VAULT" "V5"
-      V5_KEY=$("$RECOVERY_BIN" generate-key)
+      V5_KF=$(mktemp -u -t vault_newkey.XXXXXX); "$RECOVERY_BIN" generate-key --key-file "$V5_KF" >/dev/null
+      V5_KEY=""; [[ -f "$V5_KF" ]] && { V5_KEY=$(<"$V5_KF"); rm -f -- "$V5_KF"; }
       V5_NEWPUB=$(echo "$V5_KEY" | jq -r '.public_key'); V5_NEWPRIV=$(echo "$V5_KEY" | jq -r '.private_key')
       [[ -n "$V5_NEWPUB" && -n "$V5_NEWPRIV" ]] || fail "V5 generate-key produced no keypair"
       finalize_and_assert_unlocked "$V5_VAULT" "$V5_NEWPUB" "V5b" || true
@@ -1189,8 +1192,9 @@ if want V5; then
       # derived near_address == the keystore's near_account_id → REAL send-near signed by the LOCAL key.
       log "V5d recover per-vault master via MPC CKD + re-derive wallet key + sovereign on-chain tx"
       if recover_master "$V5_VAULT" "$V5_NEWPRIV" "V5d"; then
-        V5_DERIVED=$(CUSTOMER_RECOVERY_MASTER="$MASTER" "$RECOVERY_BIN" derive-wallet-key --wallet-id "$V5_WID"); MASTER=""
-        V5_DER_ADDR=$(echo "$V5_DERIVED" | jq -r '.near_address')
+        V5_DKF=$(mktemp -u -t vault_derived.XXXXXX)
+        V5_DER_ADDR=$(CUSTOMER_RECOVERY_MASTER="$MASTER" "$RECOVERY_BIN" derive-wallet-key --wallet-id "$V5_WID" --keys-file "$V5_DKF" | jq -r '.near_address'); MASTER=""
+        V5_DERIVED=""; [[ -f "$V5_DKF" ]] && { V5_DERIVED=$(<"$V5_DKF"); rm -f -- "$V5_DKF"; }
         # near-cli signs with the derived key from a 0600 key file, never from its command line. The file is
         # removed once the wallet is drained; a failure before that leaves it as the way to the funds.
         V5_KEY_FILE="$CREDS_DIR/$V5_ADDR.json"

@@ -110,8 +110,7 @@ SEED="user-$(date +%s)-$$"
 SUB_KEY=$(new_sub_key)
 
 log "2. sign-api-key-claim (seed=$SEED, vault_id=$VAULT_A_ID)"
-BODY=$("$RECOVERY_BIN" sign-api-key-claim \
-  --private-key "$PARENT_PRIVKEY" \
+BODY=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$PARENT_PRIVKEY" "$RECOVERY_BIN" sign-api-key-claim \
   --account-id "$PARENT" \
   --seed "$SEED" \
   --sub-key "$SUB_KEY" \
@@ -172,8 +171,7 @@ pass "sub-wallet signature verifies under $PUB"
 SUB_KEY_B=$(new_sub_key)
 
 log "4. PUT same seed with vault_id=$VAULT_B_ID + fresh sub-key — must succeed under v2 (distinct wallet_id)"
-BODY_B=$("$RECOVERY_BIN" sign-api-key-claim \
-  --private-key "$PARENT_PRIVKEY" \
+BODY_B=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$PARENT_PRIVKEY" "$RECOVERY_BIN" sign-api-key-claim \
   --account-id "$PARENT" \
   --seed "$SEED" \
   --sub-key "$SUB_KEY_B" \
@@ -226,8 +224,7 @@ fi
 SUB_KEY_NV=$(new_sub_key)
 
 log "6. PUT same seed, NO vault_id + fresh sub-key — must succeed under v2 (distinct wallet_id)"
-BODY_NOVAULT=$("$RECOVERY_BIN" sign-api-key-claim \
-  --private-key "$PARENT_PRIVKEY" \
+BODY_NOVAULT=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$PARENT_PRIVKEY" "$RECOVERY_BIN" sign-api-key-claim \
   --account-id "$PARENT" \
   --seed "$SEED" \
   --sub-key "$SUB_KEY_NV")
@@ -251,8 +248,7 @@ fi
 SEED2="user2-$(date +%s)-$$"
 SUB_KEY2=$(new_sub_key)
 log "7. Fresh seed → must succeed (sanity that the gate isn't blanket-blocking)"
-BODY2=$("$RECOVERY_BIN" sign-api-key-claim \
-  --private-key "$PARENT_PRIVKEY" \
+BODY2=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$PARENT_PRIVKEY" "$RECOVERY_BIN" sign-api-key-claim \
   --account-id "$PARENT" \
   --seed "$SEED2" \
   --sub-key "$SUB_KEY2" \
@@ -295,8 +291,8 @@ build_bearer_near() {
   # Reuse sign-api-key-claim's signing (it emits .signature + .pubkey
   # for the same raw-ed25519 over a message — same primitive).
   # Easier: ask customer-recovery directly.
-  "$RECOVERY_BIN" sign-bearer-near \
-    --private-key "$privkey" --account-id "$acct" --seed "$seed" \
+  CUSTOMER_RECOVERY_PRIVATE_KEY="$privkey" "$RECOVERY_BIN" sign-bearer-near \
+    --account-id "$acct" --seed "$seed" \
     --timestamp "$ts" \
     ${vault:+--vault-id "$vault"} 2>/dev/null
 }
@@ -591,8 +587,7 @@ if [[ -f "$ALT_CREDS_FILE" ]]; then
 
   # Real signature from zavodil.testnet's key, claiming VAULT_A
   # (which belongs to zavodil2.testnet, NOT zavodil.testnet).
-  ATTACK_TOKEN=$("$RECOVERY_BIN" sign-bearer-near \
-    --private-key "$ALT_PRIVKEY" \
+  ATTACK_TOKEN=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$ALT_PRIVKEY" "$RECOVERY_BIN" sign-bearer-near \
     --account-id "$ALT_ACCOUNT" \
     --seed "attack-$(date +%s)" \
     --vault-id "$VAULT_A_ID")
@@ -613,8 +608,7 @@ if [[ -f "$ALT_CREDS_FILE" ]]; then
   # is allowed to derive its own default-master wallets — the gate
   # only applies when claiming a vault scope).
   log "14.1 Same alt account, no vault_id → succeeds (default-master path)"
-  NV_TOKEN=$("$RECOVERY_BIN" sign-bearer-near \
-    --private-key "$ALT_PRIVKEY" \
+  NV_TOKEN=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$ALT_PRIVKEY" "$RECOVERY_BIN" sign-bearer-near \
     --account-id "$ALT_ACCOUNT" \
     --seed "alt-nv-$(date +%s)")
   NV_RESP=$(curl -sS -G "$COORDINATOR_URL/wallet/v1/address" \
@@ -741,8 +735,8 @@ bn_sign_message_capture() {
   # exact bytes the server hashed).
   local seed=$1 vault=$2 msg=$3
   local token resp
-  token=$("$RECOVERY_BIN" sign-bearer-near \
-    --private-key "$PARENT_PRIVKEY" --account-id "$PARENT" --seed "$seed" \
+  token=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$PARENT_PRIVKEY" "$RECOVERY_BIN" sign-bearer-near \
+    --account-id "$PARENT" --seed "$seed" \
     ${vault:+--vault-id "$vault"})
   resp=$(curl -sS -X POST "$COORDINATOR_URL/wallet/v1/sign-message" \
     -H "Authorization: Bearer near:$token" \

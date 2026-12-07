@@ -26,9 +26,9 @@
 #        AddFullAccessKey(new_parent_pubkey)
 #   8. `POST /wallet/v1/sign-message` — POST-RECOVERY: keystore MUST
 #                                       refuse (vault.unlocked == true)
-#   9. `customer-recovery --from-chain --signer-private-key $NEW_KEY`
-#      → MPC CKD round-trip, prints `master_hex=...`
-#  10. `customer-recovery derive-wallet-key --master <hex> --wallet-id`
+#   9. `VAULT_PRIVATE_KEY=$NEW_KEY customer-recovery --from-chain`
+#      → MPC CKD round-trip, writes the master to `--master-file`
+#  10. `CUSTOMER_RECOVERY_MASTER=<hex> customer-recovery derive-wallet-key --wallet-id`
 #      → outputs the wallet's NEAR private key + implicit address
 #  11. Sanity: the locally-derived `near_address` MUST equal the
 #      `near_account_id` returned in step 2 (proves the customer can
@@ -365,8 +365,8 @@ KEY_DIR="${KEY_DIR:-/tmp/sovereignty-e2e}"
 mkdir -p "$KEY_DIR"
 chmod 700 "$KEY_DIR"
 KEY_FILE="$KEY_DIR/$VAULT_ID.json"
-"$RECOVERY_BIN" generate-key > "$KEY_FILE"
-chmod 600 "$KEY_FILE"
+rm -f -- "$KEY_FILE"
+"$RECOVERY_BIN" generate-key --key-file "$KEY_FILE" >/dev/null
 NEW_PARENT_PUBKEY=$(jq -r '.public_key'  "$KEY_FILE")
 NEW_PARENT_PRIVKEY=$(jq -r '.private_key' "$KEY_FILE")
 pass "new_parent_pubkey=$NEW_PARENT_PUBKEY (private key in $KEY_FILE)"
@@ -454,27 +454,29 @@ log "9. Recovering per-vault master locally via MPC CKD"
 # swallowed the binary's panic output because `set -e` killed the
 # script before the success echo could run.
 RECOVERY_RC=0
+MASTER_FILE=$(mktemp -u -t recovered_master.XXXXXX)
 RECOVERY_OUT=$(VAULT_PRIVATE_KEY="$NEW_PARENT_PRIVKEY" "$RECOVERY_BIN" \
   --vault-id "$VAULT_ID" \
   --from-chain \
+  --master-file "$MASTER_FILE" \
   --rpc-url "$RPC_URL" \
   --mpc-contract "$MPC_CONTRACT_ID" \
   --nearblocks-url "$NEARBLOCKS_URL" 2>&1) || RECOVERY_RC=$?
 echo "$RECOVERY_OUT" >&2
 [[ $RECOVERY_RC -eq 0 ]] || fail "customer-recovery exited $RECOVERY_RC (output above)"
-MASTER_HEX=$(echo "$RECOVERY_OUT" | awk -F= '/^master_hex=/{print $2; exit}')
-[[ -n "$MASTER_HEX" ]] || fail "MPC CKD did not return a master_hex"
+MASTER_HEX=""; [[ -f "$MASTER_FILE" ]] && { MASTER_HEX=$(<"$MASTER_FILE"); rm -f -- "$MASTER_FILE"; }
+[[ -n "$MASTER_HEX" ]] || fail "MPC CKD did not return a master"
 pass "per-vault master recovered locally (${#MASTER_HEX} hex chars; expect 64)"
 
 # ─── 10. Derive the wallet's NEAR keypair locally ────────────────────
 
 log "10. Re-deriving the wallet keypair from master + wallet_id"
-DERIVED_JSON=$("$RECOVERY_BIN" derive-wallet-key \
-  --master "$MASTER_HEX" \
-  --wallet-id "$WALLET_ID")
+DERIVED_FILE="$KEY_DIR/$WALLET_ID.keys.json"; rm -f -- "$DERIVED_FILE"
+DERIVED_JSON=$(CUSTOMER_RECOVERY_MASTER="$MASTER_HEX" "$RECOVERY_BIN" derive-wallet-key \
+  --wallet-id "$WALLET_ID" --keys-file "$DERIVED_FILE")
 echo "$DERIVED_JSON" | jq . >&2
 DERIVED_ADDR=$(echo "$DERIVED_JSON" | jq -r '.near_address')
-DERIVED_PRIVKEY=$(echo "$DERIVED_JSON" | jq -r '.private_key')
+DERIVED_PRIVKEY=$(jq -r '.private_key' "$DERIVED_FILE")
 DERIVED_PUBKEY=$(echo "$DERIVED_JSON" | jq -r '.public_key')
 
 # ─── 11. Sanity: derived address must match the wallet ───────────────
@@ -538,8 +540,7 @@ pass "fetched on-chain ciphertext (${#ENCRYPTED_B64} chars base64) for ($SECRET_
 
 SECRET_SEED="project:${SECRET_PROJECT}:${SECRET_PROJECT_OWNER}"
 log "14. Decrypting locally (seed=$SECRET_SEED)"
-DECRYPTED=$("$RECOVERY_BIN" decrypt-secret \
-  --master "$MASTER_HEX" \
+DECRYPTED=$(CUSTOMER_RECOVERY_MASTER="$MASTER_HEX" "$RECOVERY_BIN" decrypt-secret \
   --seed "$SECRET_SEED" \
   --ciphertext-base64 "$ENCRYPTED_B64") || \
   fail "customer-recovery decrypt-secret failed — \
@@ -559,7 +560,7 @@ pass "ALL CHECKS PASSED. End-to-end sovereignty cutoff verified on $NETWORK."
 echo
 warn "Recovered artifacts (back these up offline; OutLayer cannot regenerate them):"
 warn "  vault parent key:  $KEY_FILE"
-warn "  per-vault master:  master_hex=$MASTER_HEX"
-warn "  wallet private:    $DERIVED_PRIVKEY (account $NEAR_ACCOUNT_ID)"
+warn "  per-vault master:  recovered (${#MASTER_HEX} hex chars), not shown"
+warn "  wallet private:    $DERIVED_FILE (account $NEAR_ACCOUNT_ID)"
 warn "  pre-tx (keystore): $PRE_TX_HASH"
 warn "  secret:            $SECRET_PROJECT [profile=$SECRET_PROFILE]"

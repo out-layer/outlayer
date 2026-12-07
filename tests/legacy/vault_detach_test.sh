@@ -20,7 +20,7 @@
 #   6. Wait for `unlocked == true` at FINAL finality.
 #   7. POST-RECOVERY: same `/call` must FAIL.
 #   8. Fetch on-chain ciphertext via `get_secrets` view.
-#   9. `customer-recovery --from-chain` → master_hex.
+#   9. `customer-recovery --from-chain --master-file` → the master.
 #  10. Compute local chacha_key for the project seed and compare with
 #      step 0's keystore pubkey. Same bytes ⇒ derivation chain is
 #      correct. Different bytes ⇒ encryption-side bug — pin it
@@ -212,8 +212,8 @@ KEY_DIR="${KEY_DIR:-/tmp/vault-detach-test}"
 mkdir -p "$KEY_DIR"
 chmod 700 "$KEY_DIR"
 KEY_FILE="$KEY_DIR/$VAULT_ID.json"
-"$RECOVERY_BIN" generate-key > "$KEY_FILE"
-chmod 600 "$KEY_FILE"
+rm -f -- "$KEY_FILE"
+"$RECOVERY_BIN" generate-key --key-file "$KEY_FILE" >/dev/null
 NEW_PARENT_PUBKEY=$(jq -r '.public_key'  "$KEY_FILE")
 NEW_PARENT_PRIVKEY=$(jq -r '.private_key' "$KEY_FILE")
 log "4. new_parent_pubkey=$NEW_PARENT_PUBKEY (privkey in $KEY_FILE)"
@@ -278,23 +278,24 @@ pass "fetched ${#ENCRYPTED_B64} chars base64 of ciphertext"
 
 log "9. customer-recovery --from-chain"
 RECOVERY_RC=0
+MASTER_FILE=$(mktemp -u -t recovered_master.XXXXXX)
 RECOVERY_OUT=$(VAULT_PRIVATE_KEY="$NEW_PARENT_PRIVKEY" "$RECOVERY_BIN" \
   --vault-id "$VAULT_ID" \
   --from-chain \
+  --master-file "$MASTER_FILE" \
   --rpc-url "$RPC_URL" \
   --mpc-contract "$MPC_CONTRACT_ID" \
   --nearblocks-url "$NEARBLOCKS_URL" 2>&1) || RECOVERY_RC=$?
 echo "$RECOVERY_OUT" >&2
 [[ $RECOVERY_RC -eq 0 ]] || fail "customer-recovery failed ($RECOVERY_RC)"
-MASTER_HEX=$(echo "$RECOVERY_OUT" | awk -F= '/^master_hex=/{print $2; exit}')
-[[ -n "$MASTER_HEX" ]] || fail "no master_hex in recovery output"
-pass "master_hex=$MASTER_HEX"
+MASTER_HEX=""; [[ -f "$MASTER_FILE" ]] && { MASTER_HEX=$(<"$MASTER_FILE"); rm -f -- "$MASTER_FILE"; }
+[[ -n "$MASTER_HEX" ]] || fail "customer-recovery wrote no master"
+pass "per-vault master recovered locally (${#MASTER_HEX} hex chars; expect 64)"
 
 # ─── 10. Compare locally-derived chacha_key with keystore pubkey ────
 
 log "10. Comparing locally-derived chacha_key with the captured keystore pubkey"
-DERIVE_PROBE=$("$RECOVERY_BIN" derive-wallet-key \
-  --master "$MASTER_HEX" \
+DERIVE_PROBE=$(CUSTOMER_RECOVERY_MASTER="$MASTER_HEX" "$RECOVERY_BIN" derive-wallet-key \
   --wallet-id "__seed_probe__:$SECRET_SEED" 2>/dev/null || echo '{}')
 # derive-wallet-key uses seed = "wallet:{wallet_id}:near" — different
 # shape from the secrets seed. So we can't reuse it directly to
@@ -308,8 +309,7 @@ echo "(derive-probe output suppressed — not the right seed shape for project s
 
 log "11. customer-recovery decrypt-secret (seed=$SECRET_SEED)"
 DECRYPT_RC=0
-DECRYPTED=$("$RECOVERY_BIN" decrypt-secret \
-  --master "$MASTER_HEX" \
+DECRYPTED=$(CUSTOMER_RECOVERY_MASTER="$MASTER_HEX" "$RECOVERY_BIN" decrypt-secret \
   --seed "$SECRET_SEED" \
   --ciphertext-base64 "$ENCRYPTED_B64" 2>&1) || DECRYPT_RC=$?
 echo "decrypt output: $DECRYPTED" >&2
@@ -317,7 +317,7 @@ echo "decrypt output: $DECRYPTED" >&2
 if [[ $DECRYPT_RC -ne 0 ]]; then
   warn "decrypt-secret failed. Captured artifacts for offline debugging:"
   warn "  keystore_pubkey (encrypt-side ground truth): $KEYSTORE_PUBKEY"
-  warn "  master_hex:                                  $MASTER_HEX"
+  warn "  master:                                      ${#MASTER_HEX} hex chars, not shown"
   warn "  seed:                                        $SECRET_SEED"
   warn "  ciphertext_b64:                              $ENCRYPTED_B64"
   fail "local decrypt does not yield plaintext — derivation chain has a gap. Compare KEYSTORE_PUBKEY to what HMAC(master, '${SECRET_SEED}')→ed25519 produces."

@@ -61,6 +61,7 @@ docker/.phala
 docker/.env.*
 .ignore
 package-lock.json
+!tests/package-lock.json
 .research
 multi-keystore-research.md
 cloudflare-account-migration.md

@@ -57,6 +57,14 @@ and the rules every live run follows.
 | `run_hos_suite.sh` | Every HoS Agent Connect suite, sequentially, with a coverage report |
 | `run_tests.py` | Runs suites under a pty (for keychain prompts); env from `tests/.env.tests` (gitignored): `MPC_PUBLIC_KEY`, `PARENT`, `APPROVER`, `NETWORK`; `--list`, `--group`, `--all` |
 
+`on_chain_custody_e2e.sh` drives a test agent written in JavaScript
+(`lib/custody_agent.mjs`), whose ML-DSA-65 and X-Wing come from
+`@noble/post-quantum` at the version `tests/package.json` pins. Install it from
+the lockfile, with no install script run: `npm ci --ignore-scripts` in `tests/`.
+The suite refuses to start on another version, and
+`node lib/custody_agent.mjs selftest <path to custody-core/vectors>` holds the agent to custody-core's vectors
+with no network.
+
 ## Suites by area
 
 Network is the suite's default; most take `NETWORK` / `COORDINATOR_URL`.
