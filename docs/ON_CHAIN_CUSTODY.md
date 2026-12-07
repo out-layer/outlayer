@@ -1,8 +1,9 @@
 # On-chain custody: an agent with a wallet contract
 
-> **On testnet now** (`https://testnet-api.outlayer.ai`); on mainnet with the
-> next release. Until then `api.outlayer.ai` answers `404` on every route
-> below.
+> Both networks: `https://api.outlayer.ai` (mainnet, keystore DAO
+> `dao.outlayer.near`) and `https://testnet-api.outlayer.ai` (testnet,
+> `dao.outlayer.testnet`). A request's `chain_id` names its network. Operations
+> inside NEAR Intents are mainnet only.
 
 An agent with on-chain custody keeps its main balance in a **wallet contract**:
 a NEAR account that runs the
@@ -450,8 +451,8 @@ does, so the agent takes nothing of the answer on its word. It:
    returns a given pair, and the API names the account. An account of the
    owner's is the owner's to keep: what else runs there, and which keys it
    holds, is trusted with the owner. The SDK holds a `0s` address to its
-   builds; the CLI also reads the code hash of an owner's account or a
-   sub-account from the chain and refuses a build outside its list;
+   builds; the SDK and the CLI also read the code hash of an owner's account
+   or a sub-account from the chain and refuse a build outside their list;
 7. reads `w_public_key` of `account_id` from the chain: it has to be exactly
    the hash of the agent's key followed by the hash of the enclave's;
 8. stores its seed, reads it back, and only then posts
