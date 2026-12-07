@@ -84,7 +84,8 @@ secret issued by the NEAR MPC network. All endpoints except `/register` require
 | POST | `/wallet/v1/intents/deposit/cross-chain` | Cross-chain deposit via 1Click (alias `/wallet/v1/deposit-intent`); `/cross-chain/status` + `/cross-chain/list` available · **mainnet only** |
 | POST/GET | `/wallet/v1/limit-orders` | Create / list limit orders (via 1Click); `/{id}`, `/{id}/cancel`, `/cancel-all` |
 | POST | `/wallet/v1/create-payment-key` | A key with money on it — no call limit (USDC or NEAR deposit) |
-| GET | `/wallet/v1/policy` | The wallet's policy |
+| GET | `/wallet/v1/policy` | The wallet's policy. Also under the owner's session (`Bearer os_…`) with `X-Wallet-Id`, as `encrypt-policy`, `sign-policy`, `open-policy` and the status of a policy write are |
+| GET | `/wallet/v1/owner/wallets` | The wallets the signed-in owner holds (owner's session), with their wallet contracts and generations |
 | POST | `/wallet/v1/sign-policy` · `/encrypt-policy` | Prepare a policy for storing on chain (spend limits, allowlists). `encrypt-policy` answers the ciphertext with its plaintext and the keystore's signed statement over the two, for the owner to verify before signing |
 | POST | `/wallet/v1/open-policy` | The plaintext of a policy's ciphertext (as the contract holds it) with the keystore's signed statement over the two: a stored policy read without trusting the API |
 | GET/POST | `/wallet/v1/approval/{id}` · `/approve/{id}` · `/reject/{id}` · `/pending_approvals` | Multisig approval flow |
