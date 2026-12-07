@@ -45,7 +45,7 @@ const DAL: &str = include_str!("fixtures/keystore_dal.json");
 const COLLATERALS: &str = include_str!("fixtures/collaterals.json");
 
 /// The wallet contract build the rehearsal approves.
-const WALLET_CODE_HASH: &str = "651XC7DH8J4Xczf8JKXH9pyveBY8ZuNCfy5HZ3SvuSiL";
+const WALLET_CODE_HASH: &str = "7kAGM1qsPXaU2dL7vaUxwM3K4UhHmsq68HPtpbuUvga9";
 /// The delay `dao.outlayer.testnet` runs with.
 const GOV_DELAY_SEC: u64 = 60;
 /// Composes `dao.outlayer.testnet` has approved.

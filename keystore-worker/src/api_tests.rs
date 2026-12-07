@@ -362,6 +362,8 @@ mod wallet_sign_tests {
             // vault's TEE key (`mpc_ckd.rs`).
             "vrf-key".to_string(),
             format!("outlayer.near:{}", "vault.alice.near"),
+            // The TEE key of a wallet contract (`custody.rs`).
+            shared_tee_helpers::custody_core::keys::tee_key_seed(id),
         ];
         // The strings an attacker holding the exporter would try, including
         // the ones that spell a sub-key path verbatim.
@@ -3285,7 +3287,6 @@ mod a_top_up_reads_the_chains_row_and_never_answers_the_key {
             state.set_mpc_context(
                 crate::mpc_ckd::MpcCkdConfig {
                     mpc_contract_id: "v1.signer.test".parse().unwrap(),
-                    mpc_domain_id: 2,
                     mpc_public_key: "unused".into(),
                     near_rpc_url: url,
                     keystore_dao_id: DAO.parse().unwrap(),
@@ -3468,7 +3469,6 @@ mod a_top_up_reads_the_chains_row_and_never_answers_the_key {
         state.set_mpc_context(
             crate::mpc_ckd::MpcCkdConfig {
                 mpc_contract_id: "v1.signer.test".parse().unwrap(),
-                mpc_domain_id: 2,
                 mpc_public_key: "unused".into(),
                 near_rpc_url: url,
                 keystore_dao_id: DAO.parse().unwrap(),
@@ -3912,12 +3912,25 @@ mod the_substitution_is_made_in_one_place {
         // api.rs holds production code only — the tests live in api_tests.rs —
         // so the assertions below cannot count the very strings they quote.
         let product = src;
-        // The signing path and the /wallet/check-policy pre-flight.
+        // The engine is asked in one place, against the stand-in, and the
+        // signing path and the /wallet/check-policy pre-flight both go there.
         assert_eq!(
-            product.matches("policy_to_judge_by(policy.as_ref())").count(),
-            2,
-            "a policy door stopped using policy_to_judge_by"
+            product.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains("wallet_policy::evaluate(")).count(),
+            1,
+            "the engine is asked somewhere else than in the one judgement"
         );
+        assert_eq!(
+            product
+                .matches("wallet_policy::evaluate(policy_to_judge_by(stated.as_ref()).as_ref(), op, usage.as_ref(), now)")
+                .count(),
+            1,
+            "the judgement stopped using policy_to_judge_by"
+        );
+        for door in ["async fn wallet_sign_handler(", "async fn wallet_check_policy_handler("] {
+            let body = &product[product.find(door).expect("the door")..];
+            let body = &body[..body.find("\n}\n").expect("the door's end")];
+            assert!(body.contains("policy_verdict("), "{door} stopped going through the one judgement");
+        }
         // An empty policy is never a stand-in.
         assert_eq!(
             product.matches("Policy::default()").count(),
@@ -5334,7 +5347,6 @@ mod signing_keys_at_the_door {
         state.set_mpc_context(
             crate::mpc_ckd::MpcCkdConfig {
                 mpc_contract_id: "v1.signer.test".parse().unwrap(),
-                mpc_domain_id: 2,
                 mpc_public_key: "unused".into(),
                 near_rpc_url: state.config.near_rpc_url.as_str().to_string(),
                 keystore_dao_id: "dao.test".parse().unwrap(),
@@ -7907,7 +7919,6 @@ mod update_of_a_vault_row {
         state.set_mpc_context(
             crate::mpc_ckd::MpcCkdConfig {
                 mpc_contract_id: "v1.signer.test".parse().unwrap(),
-                mpc_domain_id: 2,
                 mpc_public_key: "unused".into(),
                 near_rpc_url: url,
                 keystore_dao_id: "dao.test".parse().unwrap(),
@@ -8181,19 +8192,28 @@ mod extension_principal {
 
     /// Both the signature and its pre-flight refuse, before the policy is read: the rule is
     /// not the owner's to relax, and a pre-flight that allowed it would mint an approval
-    /// that cannot be signed.
+    /// that cannot be signed. The rule and the policy read are in the one judgement both
+    /// doors call, in that order; neither door reads the policy on its own.
     #[test]
     fn sign_and_check_policy_refuse_before_the_policy_is_read() {
         let src = include_str!("api.rs");
+        let body_of = |start: &str| {
+            let body = &src[src.find(start).unwrap_or_else(|| panic!("{start} is not there"))..];
+            &body[..body.find("\n}\n").expect("the function's end")]
+        };
+        let judgement = body_of("pub(crate) async fn policy_verdict(");
+        let rule = judgement
+            .find("extension_beyond_principal(customer, principal, op)")
+            .expect("the judgement does not apply the rule");
+        let policy = judgement.find("load_wallet_policy_with_owner(").expect("the policy read");
+        assert!(rule < policy, "the rule runs after the policy is read");
         for handler in ["async fn wallet_sign_handler(", "async fn wallet_check_policy_handler("] {
-            let body = &src[src.find(handler).expect("the handler")..];
-            let body = &body[..body.find("\n}\n").expect("the handler's end")];
+            let body = body_of(handler);
             let load = body.find("let principal = state\n        .ensure_customer_loaded(").expect("the principal");
-            let rule = body
-                .find("extension_beyond_principal(customer.as_ref(), principal.as_ref(), &req.op)")
-                .unwrap_or_else(|| panic!("{handler} does not apply the rule"));
-            let policy = body.find("load_wallet_policy(").expect("the policy read");
-            assert!(load < rule && rule < policy, "{handler}: the rule runs out of order");
+            let judged = body.find("policy_verdict(").unwrap_or_else(|| panic!("{handler} does not go through the judgement"));
+            assert!(load < judged, "{handler}: judged before the principal is known");
+            assert!(body.contains("principal.as_ref(),"), "{handler} does not hand the principal to the judgement");
+            assert!(!body.contains("load_wallet_policy"), "{handler} reads the policy on its own");
         }
     }
 }

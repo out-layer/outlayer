@@ -134,7 +134,7 @@ re-registers and retries.
 | `POST /add_generated_secret`, `/update_user_secrets` | coordinator token | secrets generated inside the keystore; secret updates |
 | `POST /encryption-pubkey` | coordinator token | public key a client seals an input to (`outlayer:encryption-keys`, `open`) |
 | `POST /wallet/*` (derive-address, sign, evm/*, solana/*, sign-policy, sign-secret-store, sign-secret-delete, check-policy, encrypt-policy, decrypt-policy, open-policy, derive-ephemeral-key) | coordinator token | custody wallets. `encrypt-policy` and `open-policy` answer a policy's ciphertext and plaintext with the `OUTLAYER_WALLET_POLICY/V1` statement (`dao`, `wallet`, `blob`, `policy`, `vote`) signed by the ed25519 registration key in the keystore DAO; without that key, or for a plaintext that is not JSON, they refuse |
-| `POST /wallet/contract/key`, `/wallet/contract/prepare`, `/wallet/contract/relay` | coordinator token | on-chain custody: the TEE's public key of a wallet, with a statement signed by the registration key; its half of a request the owner's policy allows, judged against the coordinator's whole usage document (`daily`, `hourly`, `monthly`, `hourly_tx_count`; any other shape is refused); the relaying transaction ([docs/ON_CHAIN_CUSTODY.md](../docs/ON_CHAIN_CUSTODY.md)) |
+| `POST /wallet/contract/key`, `/wallet/contract/prepare`, `/wallet/contract/relay` | coordinator token | on-chain custody: the hash of the TEE's key of a wallet with its standard and root, in a statement signed by the registration key; its half of a request (the agent's public key comes with it and is held to the hash on chain) the owner's policy allows, judged against the coordinator's whole usage document (`daily`, `hourly`, `monthly`, `hourly_tx_count`; any other shape is refused); the relaying transaction ([docs/ON_CHAIN_CUSTODY.md](../docs/ON_CHAIN_CUSTODY.md)) |
 | `POST /wallet/contract/identity` | worker token | whether a caller's wallet is the one an account is the wallet contract of, before a program runs as that account |
 | `POST /sign-vault-verification` | coordinator token | verifies a vault and submits `mark_vault_verified` on the DAO |
 | `POST /derive-vault-tee-key` | coordinator or worker token | public key a vault must carry for the keystore |
@@ -222,7 +222,6 @@ membership and ownership are read from the chain. A body that names `signing_key
 | `KEYSTORE_DAO_CONTRACT` | with TEE registration | `dao.outlayer.near` |
 | `INIT_ACCOUNT_ID`, `INIT_ACCOUNT_PRIVATE_KEY` | with TEE registration | pays for `submit_keystore_registration` (`init-keystore.outlayer.near`) |
 | `MPC_CONTRACT_ID` | with TEE registration | `v1.signer` (mainnet), `v1.signer-prod.testnet` |
-| `MPC_DOMAIN_ID` | with TEE registration | BLS12-381 domain, `2` |
 | `MPC_PUBLIC_KEY` | with TEE registration | the domain's `bls12381g2:` public key; CKD responses are verified against it |
 | `DSTACK_SIMULATOR_ENDPOINT` | no | dstack socket for quotes, `/var/run/dstack.sock` in the CVM |
 | `KEYSTORE_MASTER_SECRET` | non-TEE only | 64-hex master |
@@ -292,6 +291,8 @@ approved image.
 Every key this keystore holds is `HMAC-SHA256(master, seed)` over a seed
 STRING, and the two curves — ed25519 (`derive_keypair`) and secp256k1
 (`derive_secp256k1_keypair`) — feed the seed into the HMAC without a curve tag.
+`derive_seed` is the same HMAC for the ML-DSA-65 TEE key of a wallet contract,
+and takes no string outside the root `wallet-contract:`.
 So two seeds that are the same string are the same key, whatever curve or
 endpoint asked for it. The seed namespace is flat, and what keeps families of
 keys apart is only the shape of their strings. Three consequences for anyone
@@ -330,18 +331,31 @@ add the new family's seed to that test before adding the family.
 ### The TEE's key of a wallet contract
 
 A wallet with an owner may have a wallet contract (Agent On-chain custody): an
-account that runs the two-key standard and executes a request only under two
-signatures, the agent's and the TEE's. The TEE's key is
-`wallet-contract:{wallet_id}` under the owner's master, a root of its own that
-no caller-written seed may start at (`DECLARED_KEY_ROOTS`). It is derived in
-`src/custody.rs` (`tee_key`) and signs one thing: its half of a request that
-`/wallet/contract/prepare` built for an operation the owner's policy allowed.
-An owner who leaves derives the same key from their master
+account that runs the two-key ML-DSA-65 standard and executes a request only
+under two signatures, the agent's and the TEE's. The contract's state holds the
+hash of each key, not the key.
+
+The TEE's key is an ML-DSA-65 key whose 32-byte seed is
+`HMAC-SHA256(owner master, "wallet-contract:ml-dsa-65:{wallet_id}")`:
+`wallet-contract:` is a root of its own that no caller-written seed may start
+at (`DECLARED_KEY_ROOTS`). The seed is derived in `src/custody.rs` (`tee_key`,
+through `Keystore::derive_seed`), is neither cached nor logged, and the key
+signs one thing: its half of a request that `/wallet/contract/prepare` built
+for an operation the owner's policy allowed, with fresh random bytes. An owner
+who leaves derives the same key from their master
 (`custody_core::keys::tee_key`).
+
+`/wallet/contract/key` states the hash of the TEE's key with the standard and
+the root it is for, signed by the registration key (`custody_core::statement`).
+`/wallet/contract/prepare` takes the agent's public key from the coordinator
+and refuses it unless its hash is the one in the contract's state; `relay`
+verifies both halves against the hashes it read from the chain and signs only
+the working account's transaction.
 
 The builds of that contract the keystore signs for are the keystore DAO's list
 (`get_approved_wallet_contracts`, set by `ApproveWalletContract`), read on
-every request; an account that runs any other code is refused.
+every request, and of them the ones whose standard this build knows
+(`custody_core::standard`); an account that runs any other code is refused.
 
 ### Signing keys
 

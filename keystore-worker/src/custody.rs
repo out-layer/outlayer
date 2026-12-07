@@ -1,12 +1,13 @@
 //! Agent On-chain custody: the TEE's side of a wallet contract.
 //!
 //! A wallet with an owner may have a wallet contract: an account that runs
-//! the two-key standard, whose pair of keys is the agent's and this wallet's
-//! TEE key. Nothing moves out of it without a signature of each. This file is
+//! the two-key ML-DSA-65 standard, whose state holds the hashes of two keys,
+//! the agent's and this wallet's TEE key. Nothing moves out of it without a
+//! signature of each. This file is
 //! the four things the keystore does for it:
 //!
-//! * `key`: says what the TEE's public key of a wallet is, for the setup, in
-//!   a statement the keystore's registration key signs;
+//! * `key`: says what the hash of the TEE's key of a wallet is, for the
+//!   setup, in a statement the keystore's registration key signs;
 //! * `prepare`: judges an operation the agent asked for by the owner's policy,
 //!   builds the wallet contract's request for it and signs the TEE's half;
 //! * `relay`: signs, with the wallet's own NEAR key, the transaction that
@@ -16,7 +17,8 @@
 //!
 //! The byte formats and the pure rules are `custody_core`'s; which move an
 //! operation is, `shared_tee_helpers::custody_op`'s. The TEE's key is derived
-//! in [`tee_key`] and is used in `prepare` alone, for a message built there.
+//! in [`tee_key`]: every route derives it for its hash, and it signs in
+//! `prepare` alone, over a message built there.
 
 use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
 use near_primitives::types::AccountId;
@@ -25,9 +27,11 @@ use shared_tee_helpers::{
     custody_core::{
         admit::{admit, Admitted, Fault, Observed},
         agent_request::{NotSigned, SignedAgentRequest, OPERATION_METHOD, OPERATION_PATH},
-        halves::{sign_half, Role},
+        halves::{sign_half, Half, Role},
+        keys::{key_hash, public_key, tee_key_seed, Key, PUBLIC_KEY_LEN},
         refusal,
-        keys::tee_key_seed,
+        standard::{KeyRoot, WalletStandard},
+        statement::Statement,
         message::RequestMessage,
         moves::{build, Context, Move},
         TIMEOUT_SECS,
@@ -38,9 +42,8 @@ use shared_tee_helpers::{
 
 use crate::{
     api::{
-        derive_wallet_ed25519_pubkey, extract_customer_from_header, load_wallet_policy_with_owner,
-        sign_near_transaction, validate_wallet_id, verify_approvals, wallet_seed, ApiError, AppState,
-        ApprovalInfo, WalletSignResponse,
+        derive_wallet_ed25519_pubkey, extract_customer_from_header, policy_to_judge_by, policy_verdict, sign_near_transaction, validate_wallet_id, verify_approvals,
+        wallet_seed, ApiError, AppState, ApprovalInfo, PolicyVerdict, WalletSignResponse,
     },
     crypto::Customer,
 };
@@ -110,33 +113,20 @@ async fn owner_scope(
 /// message to sign passed in, or a request of another shape is what would let
 /// someone add an extension to the wallet contract and move its funds past
 /// both signatures.
-async fn tee_key(
-    state: &AppState,
-    customer: &Customer,
-    wallet_id: &str,
-) -> Result<ed25519_dalek::SigningKey, ApiError> {
-    let (key, _) = state
+async fn tee_key(state: &AppState, customer: &Customer, wallet_id: &str) -> Result<Key, ApiError> {
+    let seed = state
         .keystore
         .read()
         .await
-        .derive_keypair(Some(customer), &tee_key_seed(wallet_id))
+        .derive_seed(Some(customer), &tee_key_seed(wallet_id))
         .map_err(|e| ApiError::InternalError(format!("Failed to derive the TEE key: {e}")))?;
-    Ok(key)
+    Ok(shared_tee_helpers::custody_core::keys::key(&seed))
 }
 
-/// The public half of [`tee_key`]: the second key of the wallet contract's
-/// pair.
-async fn tee_public_key(
-    state: &AppState,
-    customer: &Customer,
-    wallet_id: &str,
-) -> Result<ed25519_dalek::VerifyingKey, ApiError> {
-    state
-        .keystore
-        .read()
-        .await
-        .get_public_key_for_seed(Some(customer), &tee_key_seed(wallet_id))
-        .map_err(|e| ApiError::InternalError(format!("Failed to derive the TEE key: {e}")))
+/// The hash of the public half of [`tee_key`]: the second half of the pair
+/// in the wallet contract's state.
+async fn tee_key_hash(state: &AppState, customer: &Customer, wallet_id: &str) -> Result<[u8; 32], ApiError> {
+    Ok(key_hash(&public_key(&tee_key(state, customer, wallet_id).await?)))
 }
 
 /// `mainnet` or `testnet`, by the contract this keystore serves.
@@ -161,7 +151,7 @@ fn near_client(state: &AppState) -> Result<&crate::near::NearClient, ApiError> {
 }
 
 /// Read `account` from the chain and admit it as the wallet contract whose
-/// TEE key is `tee`. Every request about a wallet contract passes here first.
+/// TEE key hashes to `tee`. Every request about a wallet contract passes here first.
 ///
 /// The account's code and the three views of it are read at one final
 /// block, so what is admitted is one state of the account: the pair, the
@@ -170,7 +160,7 @@ fn near_client(state: &AppState) -> Result<&crate::near::NearClient, ApiError> {
 async fn load_admitted(
     state: &AppState,
     account: &str,
-    tee: &ed25519_dalek::VerifyingKey,
+    tee: &[u8; 32],
 ) -> Result<(AccountId, Admitted), ApiError> {
     use near_primitives::types::{BlockId, BlockReference};
 
@@ -185,13 +175,23 @@ async fn load_admitted(
     let code_hash = code_hash
         .and_then(|b58| shared_tee_helpers::code_hash::parse_code_hash_base58(&b58))
         .ok_or_else(|| not_admitted(format!("`{account}` runs no contract, so it is not a wallet contract")))?;
+    let at = BlockReference::BlockId(BlockId::Hash(block));
     // An account that runs anything but an approved build is refused before
     // any of its methods is called.
-    if !approved_builds(state, near).await?.contains(&code_hash) {
+    let approved = approved_builds(state, near, at.clone()).await?;
+    if !approved.contains(&code_hash) {
         return Err(not_admitted(format!("`{account}`: {}", Fault::CodeHash)));
     }
+    // A build the DAO approved and this release has no standard for: its
+    // methods are not called either, since what they answer has no meaning
+    // here yet.
+    if WalletStandard::of_build(&code_hash).is_none() {
+        return Err(not_admitted(format!(
+            "`{account}` runs a build the keystore DAO approved, and this keystore release knows no signing \
+             standard for it"
+        )));
+    }
 
-    let at = BlockReference::BlockId(BlockId::Hash(block));
     let view = |method: &'static str| near.view_call_json_at(&account, method, serde_json::json!({}), at.clone());
     fn shaped<T: serde::de::DeserializeOwned>(method: &str, answer: crate::near::ViewAt) -> Result<T, ApiError> {
         serde_json::from_value(answer.value).map_err(|_| {
@@ -208,9 +208,20 @@ async fn load_admitted(
         )?,
     };
 
-    let admitted = admit(&code_hash, tee.as_bytes(), &observed)
+    let admitted = admit(&approved, tee, &observed)
         .map_err(|fault| not_admitted(format!("`{account}`: {fault}")))?;
     Ok((account, admitted))
+}
+
+/// The keystore DAO this keystore is registered with.
+fn keystore_dao(state: &AppState) -> Result<AccountId, ApiError> {
+    Ok(state
+        .mpc_context
+        .get()
+        .ok_or_else(|| ApiError::InternalError("MPC CKD context not configured".to_string()))?
+        .mpc_ckd_config
+        .keystore_dao_id
+        .clone())
 }
 
 /// The account is not served as this wallet's wallet contract.
@@ -219,19 +230,22 @@ fn not_admitted(message: String) -> ApiError {
 }
 
 /// The builds this keystore signs for: the keystore DAO's list, read on
-/// every request, so a build the DAO took off it is refused from the next
-/// one.
-async fn approved_builds(state: &AppState, near: &crate::near::NearClient) -> Result<Vec<[u8; 32]>, ApiError> {
-    let dao = &state
-        .mpc_context
-        .get()
-        .ok_or_else(|| ApiError::InternalError("MPC CKD context not configured".to_string()))?
-        .mpc_ckd_config
-        .keystore_dao_id;
+/// every request at the block the account was read at, so a build the DAO
+/// took off it is refused from the first request that reads a final block
+/// with the removal.
+async fn approved_builds(
+    state: &AppState,
+    near: &crate::near::NearClient,
+    at: near_primitives::types::BlockReference,
+) -> Result<Vec<[u8; 32]>, ApiError> {
+    let dao = &keystore_dao(state)?;
     let listed: Vec<String> = serde_json::from_value(
-        near.view_call_json(dao, "get_approved_wallet_contracts", serde_json::json!({})).await.map_err(|e| {
-            ApiError::Unavailable(format!("the approved wallet contracts could not be read from {dao}: {e:#}"))
-        })?,
+        near.view_call_json_at(dao, "get_approved_wallet_contracts", serde_json::json!({}), at)
+            .await
+            .map_err(|e| {
+                ApiError::Unavailable(format!("the approved wallet contracts could not be read from {dao}: {e:#}"))
+            })?
+            .value,
     )
     .map_err(|_| {
         ApiError::InternalError(format!("`get_approved_wallet_contracts` on {dao} answered in another shape"))
@@ -251,53 +265,37 @@ struct KeyRequest {
 
 #[derive(Debug, Serialize)]
 struct KeyResponse {
-    /// The TEE's public key of this wallet's wallet contract, in hex: the
-    /// second half of the pair the contract is initialised with.
-    tee_public_key: String,
+    /// The hash of the TEE's public key of this wallet's wallet contract, in
+    /// hex: the second half of the pair the contract is created with.
+    tee_key_hash: String,
+    /// The standard of the wallet contract the key is for.
+    standard: &'static str,
+    /// The root the key comes from.
+    root: &'static str,
     /// The owner scope the key is in, `owner:<account>:<generation>`.
     scope: String,
     /// The keystore's registration key, `ed25519:<base58>`: the key the
     /// keystore DAO approved, which `is_keystore_approved` takes.
     keystore_public_key: String,
-    /// The registration key's Ed25519 signature over [`tee_key_statement`]
-    /// of this answer, in hex.
+    /// The registration key's Ed25519 signature over the statement of this
+    /// answer (`custody_core::statement`), in hex.
     tee_key_signature: String,
 }
 
-/// The first line of [`tee_key_statement`].
-pub const TEE_KEY_STATEMENT_TAG: &str = "OUTLAYER_WALLET_CONTRACT_TEE_KEY/V1";
-
-/// What the keystore states about a wallet contract's TEE key: that `tee` is
-/// the TEE's key of `wallet_id` in the owner scope `scope`, said by a
-/// keystore of the DAO `dao`. One field per line, joined by `\n`, with no
-/// newline at the end.
+/// The standard and the root of a wallet contract this keystore gives a TEE
+/// key for: the one of each that a new wallet contract is created with.
 ///
-/// The coordinator carries the TEE key from the keystore to the owner's page
-/// and to the agent's SDK; a coordinator that put its own key there would
-/// hold the enclave's half of every wallet contract set up meanwhile. So the key
-/// comes with this statement, signed by the keystore's registration key, and
-/// the page and the SDK check the signature and ask the DAO
-/// (`is_keystore_approved`) whether that key is a keystore's before they use
-/// the TEE key.
-///
-/// The registration key signs NEAR transactions too. The statement is text
-/// far longer than 32 bytes, so it is never a transaction hash or a NEP-413
-/// hash that key could be asked to sign elsewhere.
-///
-/// The TEE key itself signs nothing here: it signs in `prepare` alone.
-pub fn tee_key_statement(dao: &str, scope: &str, wallet_id: &str, tee: &[u8; 32]) -> String {
-    [
-        TEE_KEY_STATEMENT_TAG.to_string(),
-        format!("dao:{dao}"),
-        format!("scope:{scope}"),
-        format!("wallet:{wallet_id}"),
-        format!("tee:{}", hex::encode(tee)),
-    ]
-    .join("\n")
-}
+/// The coordinator carries the hash of the TEE's key from here to the
+/// owner's page and to the agent, and a coordinator that put its own there
+/// would hold the enclave's half of every wallet contract set up meanwhile.
+/// So the hash comes with the statement, signed by the keystore's
+/// registration key. The TEE key itself signs nothing here: it signs in
+/// `prepare` alone.
+const STANDARD: WalletStandard = WalletStandard::TwoKeyMlDsa65;
+const ROOT: KeyRoot = KeyRoot::CkdBls12381Epoch0;
 
 /// The keystore DAO and the Ed25519 half of the keystore's registration key:
-/// what signs a statement of `what` ([`tee_key_statement`],
+/// what signs a statement of `what` (`custody_core::statement`,
 /// [`policy_statement`], `payment_key::statement`). A keystore registered with another scheme, or not
 /// registered, states nothing.
 pub(crate) fn statement_signer(state: &AppState, what: &str) -> Result<(String, ed25519_dalek::SigningKey), ApiError> {
@@ -424,7 +422,7 @@ impl PolicyStatementSigner {
     }
 }
 
-/// Whether `wallet_id` may stand in [`tee_key_statement`]: 1 to 64 of
+/// Whether `wallet_id` may stand in the statement of a TEE key: 1 to 64 of
 /// `[A-Za-z0-9_-]`. The statement is lines of text, so a wallet id with a
 /// newline, a colon or anything else outside that set could make the text say
 /// another wallet, scope or key than the fields it was built from; such an id
@@ -446,13 +444,24 @@ async fn key_handler(
     }
     let (customer, _) = owner_scope(&state, &headers, &req.wallet_id).await?;
     let (dao, registration) = statement_signer(&state, "its TEE key")?;
-    let public_key = tee_public_key(&state, &customer, &req.wallet_id).await?;
+    let tee_hash = tee_key_hash(&state, &customer, &req.wallet_id).await?;
     let scope = customer.to_string();
-    let statement = tee_key_statement(&dao, &scope, &req.wallet_id, public_key.as_bytes());
+    let statement = Statement {
+        dao: &dao,
+        scope: &scope,
+        wallet_id: &req.wallet_id,
+        standard: STANDARD,
+        root: ROOT,
+        tee_hash,
+    }
+    .text()
+    .ok_or_else(|| ApiError::InternalError("the TEE key's statement holds a line break".to_string()))?;
     let signature = ed25519_dalek::Signer::sign(&registration, statement.as_bytes());
     let keystore_public_key = registration_public_key(&registration);
     Ok(Json(KeyResponse {
-        tee_public_key: hex::encode(public_key.as_bytes()),
+        tee_key_hash: hex::encode(tee_hash),
+        standard: STANDARD.name(),
+        root: ROOT.name(),
         scope,
         keystore_public_key,
         tee_key_signature: hex::encode(signature.to_bytes()),
@@ -469,6 +478,10 @@ struct PrepareRequest {
     wallet_id: String,
     /// The account of the wallet contract.
     wallet_contract: String,
+    /// The agent's public key, 1952 bytes in base64 with padding: the
+    /// coordinator's copy of it. It is held to the hash in the wallet
+    /// contract's state before anything is checked under it.
+    agent_public_key: String,
     /// The agent's request, as it arrived.
     agent_request: SignedAgentRequest,
     /// The nonce of the wallet contract's request: the coordinator's counter
@@ -502,15 +515,15 @@ struct CurrentUsage {
     hourly_tx_count: u32,
 }
 
-/// The usage `prepare` judges against, once the document is the coordinator's whole shape.
-fn custody_usage(document: &serde_json::Value) -> Result<wallet_policy::Usage, ApiError> {
-    CurrentUsage::deserialize(document).map_err(|e| {
+/// Refuses a usage document that is not the coordinator's whole shape, before
+/// the policy is judged against it.
+fn whole_usage(document: &serde_json::Value) -> Result<(), ApiError> {
+    CurrentUsage::deserialize(document).map(|_| ()).map_err(|e| {
         ApiError::BadRequest(format!(
             "the usage is not a whole current_usage document (`daily`, `hourly` and `monthly` maps of amount text, \
              and a whole `hourly_tx_count`): {e}"
         ))
-    })?;
-    Ok(wallet_policy::Usage::from_current_usage(document))
+    })
 }
 
 /// The body of the agent's request for an operation.
@@ -529,30 +542,29 @@ struct PrepareResponse {
     request_hash: String,
     /// The wallet contract's request for it.
     message: RequestMessage,
-    /// The request's canonical hash, in hex: what the two halves are over.
-    message_hash: String,
-    /// The TEE's half, in hex.
-    tee_half: String,
+    /// The TEE's half: its public key and its signature.
+    tee_half: Half,
 }
 
 /// One linear path: the wallet contract is admitted, the request is the
-/// agent's, the operation is read from the signed bytes, the owner's policy
-/// allows it, and only then a request is built and the TEE's half made.
+/// agent's, the operation is read from the signed bytes, the request a wallet
+/// contract makes for it is built, the owner's policy allows it, and only
+/// then the TEE's half is made.
 async fn prepare_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<PrepareRequest>,
 ) -> Result<Json<PrepareResponse>, ApiError> {
-    let usage = custody_usage(&req.usage)?;
+    whole_usage(&req.usage)?;
     let (customer, owner) = owner_scope(&state, &headers, &req.wallet_id).await?;
-    let tee = tee_key(&state, &customer, &req.wallet_id).await?;
-    let (wallet_contract, admitted) =
-        load_admitted(&state, &req.wallet_contract, &tee.verifying_key()).await?;
+    let tee_hash = tee_key_hash(&state, &customer, &req.wallet_id).await?;
+    let (wallet_contract, admitted) = load_admitted(&state, &req.wallet_contract, &tee_hash).await?;
+    let agent = agent_key_on_chain(&req.agent_public_key, &admitted)?;
     let now_ns = crate::types::now_ns()
         .map_err(|e| ApiError::InternalError(format!("the clock cannot be read: {e}")))?;
 
-    // The request is the agent's: signed by the key in the contract's pair,
-    // for this wallet contract, to the operation route, now.
+    // The request is the agent's: signed by the key whose hash is in the
+    // contract's pair, for this wallet contract, to the operation route, now.
     let signed = &req.agent_request;
     if signed.method != OPERATION_METHOD || signed.path != OPERATION_PATH {
         return Err(ApiError::BadRequest(format!(
@@ -560,7 +572,7 @@ async fn prepare_handler(
         )));
     }
     let agent_request = signed
-        .verified(wallet_contract.as_str(), &admitted.pair.agent, now_ns / 1_000_000_000)
+        .verified(wallet_contract.as_str(), &admitted.pair.agent, &agent, now_ns / 1_000_000_000)
         .map_err(|why| match why {
             NotSigned::Field(_) => ApiError::BadRequest(why.to_string()),
             NotSigned::Signature => ApiError::Refused { code: refusal::INVALID_SIGNATURE, message: why.to_string() },
@@ -571,43 +583,10 @@ async fn prepare_handler(
         .map_err(|e| ApiError::BadRequest(format!("the request's body is not an operation: {e}")))?;
     let request_hash = wallet_policy::request_hash(&op);
 
-    // The owner's policy, stored by the owner's account. No policy, no signature.
-    let Some((policy, stored_by)) =
-        load_wallet_policy_with_owner(&state, &req.wallet_id, Some(&customer)).await?
-    else {
-        return Err(ApiError::Forbidden(
-            "This wallet has no policy on chain. A wallet contract's operations are signed only \
-             under a policy its owner stored"
-                .to_string(),
-        ));
-    };
-    if stored_by.as_deref() != Some(owner.as_str()) {
-        return Err(ApiError::Forbidden(format!(
-            "This wallet's policy was not stored by its owner `{owner}`, so nothing is signed under it"
-        )));
-    }
-    match wallet_policy::evaluate(&policy, &op, Some(&usage), now_ns / 1_000_000_000) {
-        Decision::Frozen => {
-            return Err(ApiError::Refused { code: refusal::WALLET_FROZEN, message: "Wallet is frozen".to_string() })
-        }
-        Decision::Deny { reason } => return Err(ApiError::Forbidden(reason)),
-        Decision::RequiresApproval { threshold } => {
-            let wallet_pubkey =
-                derive_wallet_ed25519_pubkey(&state, Some(&customer), &req.wallet_id).await?;
-            verify_approvals(
-                &state,
-                &policy,
-                &wallet_pubkey,
-                &request_hash,
-                req.approval_info.as_ref(),
-                threshold.max(1) as usize,
-            )
-            .await?;
-        }
-        Decision::Allow => {}
-    }
-
-    // The policy passed: the move, the request for it, the TEE's half.
+    // What the wallet contract would do for it, before anyone is asked whether
+    // it may: the move and the request for it. An operation a wallet contract
+    // does not do, or a field it does not take, is refused here, so the
+    // approvers are never asked about one, and nothing below reads a vote for it.
     let mv = move_for(&op, req.deposit_address.as_deref())
         .map_err(|refusal| ApiError::BadRequest(refusal.to_string()))?;
     // The contract that holds the policies takes its caller for the account
@@ -618,6 +597,14 @@ async fn prepare_handler(
             "A wallet contract does not make this call: it is to the OutLayer contract, which takes \
              its caller for the owner"
                 .to_string(),
+        ));
+    }
+    // The keystore DAO this keystore answers to, by its configured account:
+    // where an owner leaves with their wallets. The move's own rule names the
+    // DAO's two known accounts; this holds for a DAO under any other.
+    if matches!(&mv, Move::Call { to, .. } if to == keystore_dao(&state)?.as_str()) {
+        return Err(ApiError::BadRequest(
+            "A wallet contract does not make this call: it is to the keystore DAO contract".to_string(),
         ));
     }
     let chain_id = chain_id(&state)?;
@@ -635,18 +622,81 @@ async fn prepare_handler(
         },
     )
     .map_err(|refusal| ApiError::BadRequest(refusal.to_string()))?;
-    // The one signature of the TEE's key: over `message`, which `build` made
-    // from a move above and which can only be one promise to another account
+
+    // What the owner's policy says of it: the judgement the wallet's own key
+    // is signed under (`policy_verdict`), no other. A wallet with no policy is
+    // judged by the same stand-in there.
+    match policy_verdict(&state, Some(&customer), Some(&owner), &req.wallet_id, &op, Some(&req.usage), None, None)
+        .await?
+    {
+        PolicyVerdict::Refused(reason) => return Err(ApiError::Forbidden(reason)),
+        PolicyVerdict::Judged { stated, stored_by, decision } => {
+            // A wallet contract is served under its owner's policy. A policy
+            // another account stored is that account's to change or to
+            // remove, and the owner cannot take it back.
+            if stated.is_some() && stored_by.as_deref() != Some(owner.as_str()) {
+                return Err(ApiError::Forbidden(format!(
+                    "This wallet's policy was not stored by its owner `{owner}`, so nothing is signed under it"
+                )));
+            }
+            match decision {
+                Decision::Frozen => {
+                    return Err(ApiError::Refused {
+                        code: refusal::WALLET_FROZEN,
+                        message: "Wallet is frozen".to_string(),
+                    })
+                }
+                Decision::Deny { reason } => return Err(ApiError::Forbidden(reason)),
+                Decision::RequiresApproval { threshold } => {
+                    let wallet_pubkey =
+                        derive_wallet_ed25519_pubkey(&state, Some(&customer), &req.wallet_id).await?;
+                    verify_approvals(
+                        &state,
+                        policy_to_judge_by(stated.as_ref()).as_ref(),
+                        &wallet_pubkey,
+                        &request_hash,
+                        req.approval_info.as_ref(),
+                        threshold.max(1) as usize,
+                    )
+                    .await?;
+                }
+                Decision::Allow => {}
+            }
+        }
+    }
+
+    // The policy passed. The one signature of the TEE's key: over `message`, which `build` made
+    // from the move above and which can only be one promise to another account
     // with one function call or transfer (custody-core `message`). The
     // request a caller would like signed is never taken in its place.
-    let tee_half = sign_half(Role::Tee, &tee, &message);
+    // The key signs here, after every check has passed, and is dropped with
+    // this function.
+    let tee = tee_key(&state, &customer, &req.wallet_id).await?;
+    let mut rnd = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
+    let tee_half = sign_half(Role::Tee, &tee, &message, &rnd);
 
     Ok(Json(PrepareResponse {
         request_hash,
-        message_hash: hex::encode(message.hash()),
-        tee_half: hex::encode(tee_half),
+        tee_half,
         message,
     }))
+}
+
+/// The agent's public key a caller sent, when it is the key whose hash the
+/// wallet contract's state holds. A key that is not is nobody's here: the
+/// coordinator's record of it is a copy, the chain is the original.
+fn agent_key_on_chain(sent: &str, admitted: &Admitted) -> Result<[u8; PUBLIC_KEY_LEN], ApiError> {
+    let key = shared_tee_helpers::custody_core::text::base64::<PUBLIC_KEY_LEN>(sent).ok_or_else(|| {
+        ApiError::BadRequest("agent_public_key is not 1952 bytes in base64 with padding".to_string())
+    })?;
+    if key_hash(&key) != admitted.pair.agent {
+        return Err(ApiError::Refused {
+            code: refusal::INVALID_SIGNATURE,
+            message: "agent_public_key is not the agent's key of this wallet contract: its hash is not the one in the contract's state".to_string(),
+        });
+    }
+    Ok(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -660,7 +710,7 @@ struct RelayRequest {
     wallet_contract: String,
     /// The request `prepare` returned.
     message: RequestMessage,
-    /// `agent ‖ tee`, 256 characters of lowercase hex.
+    /// The proof in its one text: `{"agent":<half>,"tee":<half>}`.
     proof: String,
 }
 
@@ -688,7 +738,7 @@ async fn relay_handler(
     Json(req): Json<RelayRequest>,
 ) -> Result<Json<WalletSignResponse>, ApiError> {
     let (customer, _) = owner_scope(&state, &headers, &req.wallet_id).await?;
-    let tee = tee_public_key(&state, &customer, &req.wallet_id).await?;
+    let tee = tee_key_hash(&state, &customer, &req.wallet_id).await?;
     let (wallet_contract, admitted) = load_admitted(&state, &req.wallet_contract, &tee).await?;
 
     if req.message.signer_id != wallet_contract.as_str() || req.message.chain_id != chain_id(&state)? {
@@ -709,7 +759,7 @@ async fn relay_handler(
     if !admitted.pair.verify(&req.message, &req.proof) {
         return Err(ApiError::Refused {
             code: refusal::INVALID_SIGNATURE,
-            message: "The proof is not the agent's and the TEE's signatures over this request".to_string(),
+            message: "The proof is not the halves of the agent's key and of the TEE's key of this wallet contract over this request".to_string(),
         });
     }
 
@@ -768,7 +818,7 @@ async fn identity_handler(
             req.caller
         )));
     }
-    let tee = tee_public_key(&state, &customer, &req.wallet_id).await?;
+    let tee = tee_key_hash(&state, &customer, &req.wallet_id).await?;
     let (wallet_contract, _) = load_admitted(&state, &req.wallet_contract, &tee).await?;
     Ok(Json(IdentityResponse { account_id: wallet_contract.to_string() }))
 }

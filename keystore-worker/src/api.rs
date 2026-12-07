@@ -383,7 +383,6 @@ impl AppState {
             // (intentional escalation from `debug!` so identical
             // re-set still surfaces as a state-bug signal).
             let drift = prev.mpc_ckd_config.mpc_contract_id != rejected.mpc_ckd_config.mpc_contract_id
-                || prev.mpc_ckd_config.mpc_domain_id != rejected.mpc_ckd_config.mpc_domain_id
                 || prev.mpc_ckd_config.mpc_public_key != rejected.mpc_ckd_config.mpc_public_key
                 || prev.mpc_ckd_config.keystore_dao_id != rejected.mpc_ckd_config.keystore_dao_id
                 || prev.keystore_dao_signer.public_key != rejected.keystore_dao_signer.public_key;
@@ -600,7 +599,7 @@ pub(crate) const DECLARED_KEY_ROOTS: [&str; 4] = [
     "signing-key:",
     "encryption-key:",
     "task-key:",
-    shared_tee_helpers::custody_core::keys::TEE_KEY_ROOT,
+    shared_tee_helpers::custody_core::keys::TEE_KEY_LABEL_ROOT,
 ];
 
 /// Refuse a seed a caller spells when it starts at a declared-key root.
@@ -6183,92 +6182,60 @@ async fn wallet_sign_handler(
         .ensure_customer_loaded(customer.as_ref())
         .await
         .map_err(ApiError::from_customer_load)?;
-    if let Some(reason) = extension_beyond_principal(customer.as_ref(), principal.as_ref(), &req.op)
-        .or_else(|| raw_near_in_exit_scope(customer.as_ref(), &req.op))
-    {
-        return Err(ApiError::Forbidden(reason));
-    }
-
     // The canonical hash the keystore signs under — derived from the op, never trusted
     // from the coordinator. Approver signatures must cover exactly this.
     let request_hash = wallet_policy::request_hash(&req.op);
 
-    // K8: the nested request of `w_execute_extension` is parsed by a decoder
-    // chosen in THIS image. If the account moved to a schema this build has no
-    // decoder for, the parse would still succeed and mean something else — so
-    // the policy below would be enforced against effects that are not the
-    // request's. Refuse before that can happen, and before the key is touched.
-    if let shared_tee_helpers::wallet_policy::Op::Call { method, .. } = &req.op {
-        if let Err(reason) = shared_tee_helpers::binding::signing_version_gate(
-            method,
-            req.binding_kind.as_deref(),
-            req.decoder_version,
-        ) {
-            return Err(ApiError::Forbidden(reason));
-        }
-    }
-
-    // 1. Evaluate the on-chain policy. The keystore enforces the STATELESS subset
-    //    (usage = None); the coordinator enforces stateful velocity. No policy on-chain
-    //    → single-sig wallet → the owner's rules are empty.
-    //
-    //    Evaluated even then, because a few of the engine's rules are not the
-    //    owner's to relax. `w_execute_extension` is the one that matters: it
-    //    denies account-CONTROL operations (`add_extension` hands a stranger
-    //    the whole lane) and anything whose effects cannot be stated. Those
-    //    hold for every wallet — and a wallet with no policy is the state every
-    //    wallet is in right after registration, so gating them behind "has a
-    //    policy" would leave the default open.
-    //
-    //    What it is evaluated AGAINST is `policy_to_judge_by`, not an empty
-    //    policy: rules, the approval block and `frozen` are all inert when
-    //    unset, but capabilities are not — five of them default to DENY.
-    let policy = load_wallet_policy(&state, &req.wallet_id, customer.as_ref()).await?;
+    // 1. What the owner's policy says of the operation: the one judgement both
+    //    doors share (`policy_verdict`).
+    let policy = match policy_verdict(
+        &state,
+        customer.as_ref(),
+        principal.as_ref(),
+        &req.wallet_id,
+        &req.op,
+        req.usage.as_ref(),
+        req.binding_kind.as_deref(),
+        req.decoder_version,
+    )
+    .await?
     {
-        let effective = policy_to_judge_by(policy.as_ref());
-        let effective = effective.as_ref();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        // Sole evaluator: full enforcement with coordinator-supplied usage (stateful)
-        // when present; stateless-only otherwise.
-        let usage = req
-            .usage
-            .as_ref()
-            .map(wallet_policy::Usage::from_current_usage);
-        match wallet_policy::evaluate(effective, &req.op, usage.as_ref(), now) {
-            Decision::Frozen => return Err(ApiError::Forbidden("Wallet is frozen".to_string())),
-            Decision::Deny { reason } => return Err(ApiError::Forbidden(reason)),
-            Decision::RequiresApproval { threshold } => {
-                // Owner-control multisig — for Built/HashPinned AND Trusted kinds. Verify real
-                // approver signatures over exactly this op's request_hash before signing. For
-                // Built/HashPinned the signed artifact is bound to the op by construction/hash.
-                // For Trusted (swap/confidential/cross_chain_withdraw/payment_check) the approval
-                // gates WHETHER the op runs and binds its policy-checked token+amount; the
-                // coordinator supplies the off-chain artifact (e.g. the 1Click deposit address)
-                // at execution and that destination is coordinator-trusted — a documented
-                // tradeoff (we do not defend against a compromised coordinator; it is the access
-                // path). See plan "Trusted ops under multisig".
-                let wallet_pubkey =
-                    derive_wallet_ed25519_pubkey(&state, customer.as_ref(), &req.wallet_id).await?;
-                // `effective` IS the on-chain policy here: the stand-in for an
-                // absent one names no `requires_approval` and carries no
-                // approval block, and those are the only two things that can
-                // produce this decision.
-                verify_approvals(
-                    &state,
-                    effective,
-                    &wallet_pubkey,
-                    &request_hash,
-                    req.approval_info.as_ref(),
-                    threshold.max(1) as usize,
-                )
-                .await?;
+        PolicyVerdict::Refused(reason) => return Err(ApiError::Forbidden(reason)),
+        PolicyVerdict::Judged { stated, decision, .. } => {
+            match decision {
+                Decision::Frozen => return Err(ApiError::Forbidden("Wallet is frozen".to_string())),
+                Decision::Deny { reason } => return Err(ApiError::Forbidden(reason)),
+                Decision::RequiresApproval { threshold } => {
+                    // Owner-control multisig — for Built/HashPinned AND Trusted kinds. Verify real
+                    // approver signatures over exactly this op's request_hash before signing. For
+                    // Built/HashPinned the signed artifact is bound to the op by construction/hash.
+                    // For Trusted (swap/confidential/cross_chain_withdraw/payment_check) the approval
+                    // gates WHETHER the op runs and binds its policy-checked token+amount; the
+                    // coordinator supplies the off-chain artifact (e.g. the 1Click deposit address)
+                    // at execution and that destination is coordinator-trusted — a documented
+                    // tradeoff (we do not defend against a compromised coordinator; it is the access
+                    // path). See plan "Trusted ops under multisig".
+                    let wallet_pubkey =
+                        derive_wallet_ed25519_pubkey(&state, customer.as_ref(), &req.wallet_id).await?;
+                    // The policy judged by IS the on-chain policy here: the stand-in for an
+                    // absent one names no `requires_approval` and carries no
+                    // approval block, and those are the only two things that can
+                    // produce this decision.
+                    verify_approvals(
+                        &state,
+                        policy_to_judge_by(stated.as_ref()).as_ref(),
+                        &wallet_pubkey,
+                        &request_hash,
+                        req.approval_info.as_ref(),
+                        threshold.max(1) as usize,
+                    )
+                    .await?;
+                }
+                Decision::Allow => {}
             }
-            Decision::Allow => {}
+            stated
         }
-    }
+    };
 
     // 3. Produce the artifact per bind mode.
     match wallet_policy::bind_mode(&req.op) {
@@ -6843,68 +6810,111 @@ async fn sign_trusted(
 /// `None` — no policy on chain — is not the same statement as an empty policy,
 /// and standing one in for the other is what broke custody: `check_capabilities`
 /// falls back to each op's DEFAULT when no capability is named, and six of them
-/// (`raw_sign`, `confidential`, `payment_check`, `swap`, `cross_chain_withdraw`,
-/// `limit_order`) default to DENY. Those defaults exist so a STATED policy cannot be walked
-/// around — a claimable link routes funds past a `to` whitelist, raw signing
-/// past the transaction-type gate. A wallet with no policy has no whitelist and
-/// no type gate to walk around, so there is nothing for them to protect: a fresh
-/// wallet may do anything, and the owner funds it and then states what it may
-/// not do.
+/// default to DENY. A wallet with no policy is judged by the default policy,
+/// `wallet_policy::DEFAULT_POLICY_JSON`, which says what that default opens
+/// and what it leaves closed.
 ///
 /// An absent policy is still EVALUATED rather than short-circuited to `Allow`,
 /// because one rule is not the owner's to relax: `w_execute_extension` denies
 /// account-control operations and effects that cannot be stated, on every
-/// wallet. The capabilities named below do not touch it.
+/// wallet. The capabilities the default names do not touch it.
 ///
 /// Both doors go through here so the substitution is made once and can be
 /// tested once.
-fn policy_to_judge_by(
+pub(crate) fn policy_to_judge_by(
     stated: Option<&shared_tee_helpers::wallet_policy::Policy>,
 ) -> std::borrow::Cow<'_, shared_tee_helpers::wallet_policy::Policy> {
     use std::borrow::Cow;
     let Some(stated) = stated else {
-        let open = || {
-            Some(shared_tee_helpers::wallet_policy::Capability {
-                allowed: Some(true),
-                ..Default::default()
-            })
-        };
-        return Cow::Owned(shared_tee_helpers::wallet_policy::Policy {
-            // Exactly the capabilities `check_capabilities` would otherwise
-            // default to DENY. `sign_message`, `evm_sign` and `solana_sign` are
-            // NOT named: their engines read the STATED policy directly (see
-            // `sign_message_recipient_allowed` and `chain_sign_decision`, both
-            // of which treat `None` as unrestricted), so naming them here would
-            // be dead code that also answers wrongly if it were ever reached —
-            // `chain_sign_decision` denies a raw transaction unless `raw_tx`
-            // is explicitly true.
-            capabilities: Some(shared_tee_helpers::wallet_policy::Capabilities {
-                // SECURITY: opened WITHOUT a `chains` list on purpose, which opens
-                // every chain but near: a raw signature by the NEAR key is any NEAR
-                // transaction (a call to intents.near included). Never add a list
-                // naming near here. See `raw_sign_names_near` in the crate.
-                raw_sign: open(),
-                confidential: open(),
-                payment_check: open(),
-                swap: open(),
-                cross_chain_withdraw: open(),
-                limit_order: open(),
-                sign_message: None,
-                evm_sign: None,
-                solana_sign: None,
-                // SECURITY — NEVER OPEN THIS HERE. A wallet with no policy may
-                // `call` any contract but the intents contract: a call there acts
-                // as the wallet's intents account and can add a key that signs
-                // for it forever, past any policy or freeze set later. See the
-                // block at `shared_tee_helpers::wallet_policy::INTENTS_CONTRACTS`.
-                intents_call: None,
-            }),
-            ..Default::default()
-        });
+        // The default is a policy like any other, kept beside the engine.
+        return Cow::Owned(shared_tee_helpers::wallet_policy::Policy::default_for_a_wallet_with_none());
     };
     Cow::Borrowed(stated)
 }
 
+
+/// What the owner's policy says of an operation.
+#[allow(clippy::large_enum_variant)] // made once per request and consumed at once
+pub(crate) enum PolicyVerdict {
+    /// Refused by a rule that is not the policy's to relax: the fences of the
+    /// principal the wallet belongs to, or the decoder gate of a
+    /// `w_execute_extension` call.
+    Refused(String),
+    /// Judged by the engine. `stated` is the policy on chain, `None` when the
+    /// wallet has none; the decision was made against `policy_to_judge_by(stated)`.
+    /// `stored_by` is the account the contract records as the one that stored
+    /// that policy: who may change it. The wallet's own key signs under a
+    /// policy whoever stored it; a wallet contract is served under its
+    /// owner's only (`custody`).
+    Judged {
+        stated: Option<shared_tee_helpers::wallet_policy::Policy>,
+        stored_by: Option<String>,
+        decision: shared_tee_helpers::wallet_policy::Decision,
+    },
+}
+
+/// The one judgement of an operation by the wallet's policy, for every door
+/// that signs or answers whether it would: `/wallet/sign`,
+/// `/wallet/check-policy`. The order is fixed here, so the doors cannot
+/// disagree: the principal's fences, the decoder gate, the policy from the
+/// chain, the stand-in for an absent one, the engine.
+///
+/// With `usage` the engine enforces the stateful rules (velocity, rate) as
+/// well; without it, the stateless ones only.
+///
+/// A wallet with no policy is judged too, because a few of the engine's rules
+/// are not the owner's to relax. `w_execute_extension` is the one that
+/// matters: it denies account-CONTROL operations (`add_extension` hands a
+/// stranger the whole lane) and anything whose effects cannot be stated. Those
+/// hold for every wallet — and a wallet with no policy is the state every
+/// wallet is in right after registration, so gating them behind "has a
+/// policy" would leave the default open. What it is judged AGAINST is
+/// `policy_to_judge_by`, not an empty policy: rules, the approval block and
+/// `frozen` are all inert when unset, but capabilities are not — six of them
+/// default to DENY.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn policy_verdict(
+    state: &AppState,
+    customer: Option<&crate::crypto::Customer>,
+    principal: Option<&near_primitives::types::AccountId>,
+    wallet_id: &str,
+    op: &shared_tee_helpers::wallet_policy::Op,
+    usage: Option<&serde_json::Value>,
+    binding_kind: Option<&str>,
+    decoder_version: Option<u32>,
+) -> Result<PolicyVerdict, ApiError> {
+    use shared_tee_helpers::wallet_policy;
+
+    if let Some(reason) =
+        extension_beyond_principal(customer, principal, op).or_else(|| raw_near_in_exit_scope(customer, op))
+    {
+        return Ok(PolicyVerdict::Refused(reason));
+    }
+
+    // K8: the nested request of `w_execute_extension` is parsed by a decoder
+    // chosen in THIS image. If the account moved to a schema this build has no
+    // decoder for, the parse would still succeed and mean something else — so
+    // the policy below would be enforced against effects that are not the
+    // request's. Refuse before that can happen, and before the key is touched.
+    if let wallet_policy::Op::Call { method, .. } = op {
+        if let Err(reason) = shared_tee_helpers::binding::signing_version_gate(method, binding_kind, decoder_version) {
+            return Ok(PolicyVerdict::Refused(reason));
+        }
+    }
+
+    let (stated, stored_by) = match load_wallet_policy_with_owner(state, wallet_id, customer).await? {
+        Some((policy, stored_by)) => (Some(policy), stored_by),
+        None => (None, None),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let usage = usage.map(wallet_policy::Usage::from_current_usage);
+    let decision =
+        wallet_policy::evaluate(policy_to_judge_by(stated.as_ref()).as_ref(), op, usage.as_ref(), now);
+    Ok(PolicyVerdict::Judged { stated, stored_by, decision })
+}
 
 /// Pre-flight policy check for a canonical `op` — the SAME engine `/wallet/sign` uses.
 ///
@@ -6930,52 +6940,22 @@ async fn wallet_check_policy_handler(
 
     let request_hash = wallet_policy::request_hash(&req.op);
 
-    // The signing path's own refusal, answered the same way here: a pre-flight that said
-    // "allowed" would mint an approval nobody can sign.
-    if let Some(reason) = extension_beyond_principal(customer.as_ref(), principal.as_ref(), &req.op)
-        .or_else(|| raw_near_in_exit_scope(customer.as_ref(), &req.op))
+    // The judgement is the signing path's own (`policy_verdict`): a pre-flight
+    // that answered differently would say "allowed" and then refuse the
+    // signature, or mint an approval nobody can sign.
+    let (stated, decision) = match policy_verdict(
+        &state,
+        customer.as_ref(),
+        principal.as_ref(),
+        &req.wallet_id,
+        &req.op,
+        req.usage.as_ref(),
+        req.binding_kind.as_deref(),
+        req.decoder_version,
+    )
+    .await?
     {
-        return Ok(Json(WalletCheckPolicyResponse {
-            allowed: false,
-            frozen: false,
-            requires_approval: None,
-            required_approvals: None,
-            reason: Some(reason),
-            request_hash: Some(request_hash),
-            webhook_url: None,
-        }));
-    }
-
-    // The policy is the one on chain, read and decrypted the way `/wallet/sign` reads it.
-    let policy: Option<wallet_policy::Policy> =
-        load_wallet_policy(&state, &req.wallet_id, customer.as_ref()).await?;
-
-    // No policy on-chain → judged by the stand-in (`policy_to_judge_by`), not a
-    // short-circuit to "allowed": `w_execute_extension` is denied for
-    // account-control operations and for effects that cannot be stated,
-    // whatever the owner did or did not configure. Returning early here would
-    // also let the pre-flight answer "allowed" for a request the signing path
-    // then refuses, which is exactly the split this endpoint exists to avoid.
-    //
-    // The pre-flight and the signing path MUST make this substitution the same
-    // way, which is why both call the one function.
-    let policy = policy_to_judge_by(policy.as_ref()).into_owned();
-
-    // Narrow carve-out surfaced to the coordinator (the rest of the policy stays here).
-    let webhook_url = policy.webhook_url.clone();
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // K8, same gate as the signing path — a pre-flight that answered
-    // differently would tell a caller "allowed" and then refuse the signature.
-    if let shared_tee_helpers::wallet_policy::Op::Call { method, .. } = &req.op {
-        if let Err(reason) = shared_tee_helpers::binding::signing_version_gate(
-            method,
-            req.binding_kind.as_deref(),
-            req.decoder_version,
-        ) {
+        PolicyVerdict::Refused(reason) => {
             return Ok(Json(WalletCheckPolicyResponse {
                 allowed: false,
                 frozen: false,
@@ -6986,10 +6966,11 @@ async fn wallet_check_policy_handler(
                 webhook_url: None,
             }));
         }
-    }
+        PolicyVerdict::Judged { stated, decision, .. } => (stated, decision),
+    };
 
-    let usage = req.usage.as_ref().map(wallet_policy::Usage::from_current_usage);
-    let decision = wallet_policy::evaluate(&policy, &req.op, usage.as_ref(), now);
+    // Narrow carve-out surfaced to the coordinator (the rest of the policy stays here).
+    let webhook_url = policy_to_judge_by(stated.as_ref()).webhook_url.clone();
 
     let response = match decision {
         Decision::Allow => WalletCheckPolicyResponse {
@@ -7173,3 +7154,7 @@ async fn wallet_decrypt_policy_handler(
 #[cfg(test)]
 #[path = "api_tests.rs"]
 mod api_tests;
+
+#[cfg(test)]
+#[path = "policy_decisions_tests.rs"]
+pub(crate) mod policy_decisions_tests;

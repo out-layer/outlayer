@@ -273,6 +273,12 @@ pub(crate) fn is_invalid_nonce(
 /// legitimate cause is one concurrent submitter per vault, and every retry costs a CKD fee.
 const CKD_INVALID_NONCE_RETRIES: u32 = 1;
 
+/// The MPC domain every master is asked from: BLS12-381, the one domain the
+/// keystore DAO's `request_key` takes. It is part of the measured build, so a
+/// keystore cannot be started on another domain: another domain gives other
+/// keys, and a key root (`KeyRoot`) names the domain its keys came from.
+pub const CKD_DOMAIN_ID: u64 = 2;
+
 /// MPC CKD configuration from environment
 #[derive(Debug, Clone)]
 pub struct MpcCkdConfig {
@@ -280,9 +286,6 @@ pub struct MpcCkdConfig {
     /// so a malformed env var fails fast instead of erroring on the
     /// first per-vault request.
     pub mpc_contract_id: AccountId,
-
-    /// MPC domain ID for BLS12-381 (usually 2)
-    pub mpc_domain_id: u64,
 
     /// MPC public key for the domain (BLS12-381 G2)
     pub mpc_public_key: String,
@@ -332,12 +335,6 @@ impl MpcCkdConfig {
         Ok(Self {
             // CRITICAL: No fallback - must be explicitly configured
             mpc_contract_id,
-
-            // CRITICAL: No fallback - wrong domain gives wrong keys
-            mpc_domain_id: std::env::var("MPC_DOMAIN_ID")
-                .unwrap_or_else(|_| "2".to_string())
-                .parse()
-                .context("Invalid MPC_DOMAIN_ID - must be a number")?,
 
             mpc_public_key: std::env::var("MPC_PUBLIC_KEY")
                 .context("MPC_PUBLIC_KEY required for CKD")?,
@@ -410,7 +407,7 @@ impl MpcCkdClient {
     ) -> Result<[u8; 32]> {
         tracing::info!(
             account = %signer.account_id,
-            domain = self.config.mpc_domain_id,
+            domain = CKD_DOMAIN_ID,
             "Requesting OutLayer default master from MPC via keystore-dao proxy"
         );
 
@@ -456,7 +453,7 @@ impl MpcCkdClient {
     ) -> Result<[u8; 32]> {
         tracing::info!(
             vault = %vault_signer.account_id,
-            domain = self.config.mpc_domain_id,
+            domain = CKD_DOMAIN_ID,
             "Requesting per-vault master via vault.request_master proxy"
         );
 
@@ -513,7 +510,7 @@ impl MpcCkdClient {
             request: CkdArgs {
                 derivation_path: derivation_path.to_string(),
                 app_public_key,
-                domain_id: self.config.mpc_domain_id,
+                domain_id: CKD_DOMAIN_ID,
             },
         };
 
@@ -1092,7 +1089,7 @@ pub async fn initialize_mpc_keystore(
     })?;
     tracing::info!("MPC config: contract={}, domain={}",
         config.mpc_contract_id,
-        config.mpc_domain_id
+        CKD_DOMAIN_ID
     );
 
     // The keystore DAO contract account is the signer for CKD —
@@ -2180,7 +2177,6 @@ mod tests {
         // tests that want to assert a code path NEVER reaches the wire.
         MpcCkdConfig {
             mpc_contract_id: vault("mpc.testnet"),
-            mpc_domain_id: 2,
             mpc_public_key: "bls12381g2:invalid".to_string(),
             near_rpc_url: "http://127.0.0.1:1".to_string(),
             keystore_dao_id: vault("keystore-dao.testnet"),

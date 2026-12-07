@@ -42,15 +42,23 @@ fn the_tee_key_is_the_one_the_owner_derives_after_an_exit() {
     keystore.load_owner(&account, generation, [0; 32]);
     let owner = Customer::Owner { account: account.clone(), generation };
 
-    let (in_enclave, _) = keystore.derive_keypair(Some(&owner), &tee_key_seed(WALLET)).unwrap();
+    let hash_of = |key: &Key| key_hash(&public_key(key));
+    let in_enclave = shared_tee_helpers::custody_core::keys::key(
+        &keystore.derive_seed(Some(&owner), &tee_key_seed(WALLET)).unwrap(),
+    );
     let after_exit = tee_key_of_master(&keystore.owner_master(&account, generation), WALLET);
-    assert_eq!(in_enclave.to_bytes(), after_exit.to_bytes());
+    assert_eq!(hash_of(&in_enclave), hash_of(&after_exit));
+    // pinned: a change of the derivation moves the TEE key of every wallet
+    // contract, whose state holds this hash
+    assert_eq!(hex::encode(hash_of(&in_enclave)), "f2736910dfdf020d4bb86d85f7d7fd555eca095471c4c3d625e1ce6a5cd1e3d4");
 
     // another generation of the same owner is another key
     keystore.load_owner(&account, generation + 1, [0; 32]);
     let next = Customer::Owner { account, generation: generation + 1 };
-    let (rotated, _) = keystore.derive_keypair(Some(&next), &tee_key_seed(WALLET)).unwrap();
-    assert_ne!(rotated.to_bytes(), in_enclave.to_bytes());
+    let rotated = shared_tee_helpers::custody_core::keys::key(
+        &keystore.derive_seed(Some(&next), &tee_key_seed(WALLET)).unwrap(),
+    );
+    assert_ne!(hash_of(&rotated), hash_of(&in_enclave));
 }
 
 /// A wallet under the default master or under a vault's has no wallet
@@ -88,28 +96,27 @@ fn the_tee_key_statement_is_the_vectors() {
     let vector: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/tee_key_statement_vector.json")).unwrap();
     let field = |name: &str| vector[name].as_str().unwrap_or_else(|| panic!("no `{name}` in the vector")).to_string();
-    let tee: [u8; 32] = hex::decode(field("tee")).unwrap().try_into().unwrap();
+    let bytes = |name: &str| hex::decode(field(name)).unwrap();
+    let (dao, scope, wallet_id) = (field("dao"), field("scope"), field("wallet_id"));
 
-    let statement = tee_key_statement(&field("dao"), &field("scope"), &field("wallet"), &tee);
-    assert_eq!(
-        statement,
-        "OUTLAYER_WALLET_CONTRACT_TEE_KEY/V1\n\
-         dao:dao.outlayer.testnet\n\
-         scope:owner:alice.testnet:1\n\
-         wallet:7c9e6679-7425-40de-944b-e07fc1f90ae7\n\
-         tee:3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
-    );
-    assert_eq!(statement, field("statement"));
-    assert!(statement.len() > 32 && !statement.ends_with('\n'));
-
-    let seed: [u8; 32] = hex::decode(field("secret_seed")).unwrap().try_into().unwrap();
-    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let public_key =
-        near_crypto::PublicKey::ED25519(near_crypto::ED25519PublicKey(key.verifying_key().to_bytes())).to_string();
-    let signature = hex::encode(ed25519_dalek::Signer::sign(&key, statement.as_bytes()).to_bytes());
-    assert_eq!(public_key, field("public_key"));
-    assert_eq!(hex::encode(key.verifying_key().to_bytes()), field("public_key_hex"));
-    assert_eq!(signature, field("signature"));
+    let statement = Statement {
+        dao: &dao,
+        scope: &scope,
+        wallet_id: &wallet_id,
+        standard: WalletStandard::parse(&field("standard")).unwrap(),
+        root: KeyRoot::parse(&field("root")).unwrap(),
+        tee_hash: bytes("tee_hash").try_into().unwrap(),
+    };
+    let text = statement.text().unwrap();
+    assert_eq!(text, field("text"));
+    assert!(text.starts_with("OUTLAYER_WALLET_CONTRACT_TEE_KEY/V2\ndao:"));
+    assert!(text.len() > 32 && !text.ends_with('\n'));
+    assert!(statement.verify(
+        &bytes("keystore_public_key").try_into().unwrap(),
+        &bytes("signature").try_into().unwrap()
+    ));
+    // what this keystore states is of this standard and this root
+    assert_eq!((STANDARD.name(), ROOT.name()), (field("standard").as_str(), field("root").as_str()));
 }
 
 /// A wallet id the statement's lines could be bent by gets no statement:
@@ -257,11 +264,23 @@ fn the_tee_key_signs_in_prepare_only() {
     let source = source();
     assert_eq!(source.matches(" tee_key(&state").count(), 1);
     assert_eq!(source.matches("sign_half(").count(), 1);
-    assert_eq!(source.matches(".derive_keypair(").count(), 1);
+    assert_eq!(source.matches(".derive_seed(").count(), 1);
+    assert_eq!(source.matches(".derive_keypair(").count(), 0);
+    // the one other caller of `tee_key` hashes its public half and signs nothing
+    assert_eq!(source.matches("tee_key(state, customer, wallet_id)").count(), 1);
+    let hash = body_of(source, "async fn tee_key_hash(");
+    assert!(hash.contains("key_hash(&public_key(&tee_key(state, customer, wallet_id).await?))") && !hash.contains("sign"));
 
     let prepare = body_of(source, "async fn prepare_handler(");
-    assert!(prepare.contains("tee_key(&state") && prepare.contains("sign_half(Role::Tee, &tee, &message)"));
-    assert!(body_of(source, "async fn tee_key(").contains(".derive_keypair(Some(customer), &tee_key_seed(wallet_id))"));
+    assert!(prepare.contains("tee_key(&state") && prepare.contains("sign_half(Role::Tee, &tee, &message, &rnd)"));
+    // the random bytes are drawn, and nothing else in `prepare` signs
+    assert!(prepare.contains("rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);"));
+    assert!(!prepare.contains(".sign("));
+    // no other file derives the seed
+    for other in [include_str!("api.rs"), include_str!("main.rs"), include_str!("api_support.rs")] {
+        assert!(!other.contains(".derive_seed("));
+    }
+    assert!(body_of(source, "async fn tee_key(").contains(".derive_seed(Some(customer), &tee_key_seed(wallet_id))"));
 }
 
 #[test]
@@ -293,11 +312,11 @@ fn the_request_bodies_take_no_field_they_do_not_name() {
 mod at_the_door {
     use std::sync::{Arc, Mutex};
 
-    use ed25519_dalek::SigningKey;
     use serde_json::json;
     use shared_tee_helpers::custody_core::{
         agent_request::{AgentRequest, SignedAgentRequest},
-        halves::{proof, sign_half, verify_half, PublicKeyPair, Role},
+        halves::{proof, sign_half, verify_half, KeyHashPair, Role, DETERMINISTIC},
+        keys::key as key_of_seed,
         refusal,
         message::{Action, Promise},
     };
@@ -307,7 +326,14 @@ mod at_the_door {
     const OWNER: &str = "alice.testnet";
     const SCOPE: &str = "owner:alice.testnet:1";
     const CONTRACT: &str = "trader.alice.testnet";
-    const CODE_HASH: [u8; 32] = [0xc0; 32];
+    /// The build the chain runs: one this code knows the standard of.
+    fn code_hash() -> [u8; 32] {
+        *WalletStandard::TwoKeyMlDsa65.builds().next().unwrap()
+    }
+
+    fn base64(bytes: impl AsRef<[u8]>) -> String {
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+    }
     const ESCROW_CHECK: [u8; 32] = [0xe5; 32];
 
     /// What the chain says. Each test changes one thing.
@@ -326,6 +352,8 @@ mod at_the_door {
         /// The wallet contract's views that were asked for, each with the
         /// block it was asked at.
         views_asked: Vec<(String, serde_json::Value)>,
+        /// The block each read of the DAO's list of builds was asked at.
+        builds_asked_at: Vec<serde_json::Value>,
     }
 
     /// The final block the chain answers `view_account` from.
@@ -334,12 +362,17 @@ mod at_the_door {
     struct Stand {
         state: AppState,
         chain: Arc<Mutex<Chain>>,
-        agent: SigningKey,
-        tee: ed25519_dalek::VerifyingKey,
+        agent: Key,
+        /// The hash of the TEE's key of the wallet.
+        tee: [u8; 32],
     }
 
-    fn agent_key() -> SigningKey {
-        SigningKey::from_bytes(&[0xa1; 32])
+    fn agent_key() -> Key {
+        key_of_seed(&[0xa1; 32])
+    }
+
+    fn pair_of(stand: &Stand) -> KeyHashPair {
+        KeyHashPair { agent: key_hash(&public_key(&stand.agent)), tee: stand.tee }
     }
 
     async fn stand() -> Stand {
@@ -348,21 +381,30 @@ mod at_the_door {
 
     /// The stand, with `secret_key` as the keystore's registration key.
     async fn stand_registered_with(secret_key: near_crypto::SecretKey) -> Stand {
+        stand_on("outlayer.testnet", secret_key).await
+    }
+
+    /// The stand of a keystore whose OutLayer contract is `outlayer_contract`:
+    /// the network every request is built for follows from it.
+    async fn stand_on(outlayer_contract: &str, secret_key: near_crypto::SecretKey) -> Stand {
         let keystore = Keystore::from_master_secret(&[0x11; 32]).unwrap();
         let owner: AccountId = OWNER.parse().unwrap();
         keystore.load_owner(&owner, 1, ESCROW_CHECK);
         let customer = Customer::Owner { account: owner, generation: 1 };
-        let tee = keystore.get_public_key_for_seed(Some(&customer), &tee_key_seed(WALLET)).unwrap();
-        let pair = PublicKeyPair { agent: agent_key().verifying_key().to_bytes(), tee: tee.to_bytes() };
+        let tee = key_hash(&public_key(&key_of_seed(
+            &keystore.derive_seed(Some(&customer), &tee_key_seed(WALLET)).unwrap(),
+        )));
+        let pair = KeyHashPair { agent: key_hash(&public_key(&agent_key())), tee };
         let chain = Arc::new(Mutex::new(Chain {
-            code_hash: CODE_HASH,
-            approved: vec![bs58::encode(CODE_HASH).into_string()],
+            code_hash: code_hash(),
+            approved: vec![bs58::encode(code_hash()).into_string()],
             approved_unreadable: false,
             public_key: pair.to_string(),
             extensions: Vec::new(),
             signature_allowed: true,
             policy: Some((OWNER.to_string(), false, json!({}))),
             views_asked: Vec::new(),
+            builds_asked_at: Vec::new(),
         }));
 
         let encrypt = {
@@ -404,6 +446,9 @@ mod at_the_door {
                     if method.starts_with("w_") {
                         answers.lock().unwrap().views_asked.push((method.to_string(), params["block_id"].clone()));
                     }
+                    if method == "get_approved_wallet_contracts" {
+                        answers.lock().unwrap().builds_asked_at.push(params["block_id"].clone());
+                    }
                     if method == "get_approved_wallet_contracts" && chain.approved_unreadable {
                         return Json(json!({"jsonrpc": "2.0", "id": id, "error": {
                             "name": "HANDLER_ERROR", "cause": {"name": "UNKNOWN_ACCOUNT"},
@@ -441,12 +486,11 @@ mod at_the_door {
             near_rpc_url: url.clone().into(),
             ..state().config
         };
-        let near_client = crate::near::NearClient::new(&url, "outlayer.testnet").unwrap();
+        let near_client = crate::near::NearClient::new(&url, outlayer_contract).unwrap();
         let state = AppState::new(keystore, config, Some(near_client));
         state.set_mpc_context(
             crate::mpc_ckd::MpcCkdConfig {
                 mpc_contract_id: "v1.signer.test".parse().unwrap(),
-                mpc_domain_id: 2,
                 mpc_public_key: "unused".into(),
                 near_rpc_url: url,
                 keystore_dao_id: "dao.test".parse().unwrap(),
@@ -464,7 +508,7 @@ mod at_the_door {
 
     /// The coordinator's `prepare` request for `body`, signed by `key` at
     /// `timestamp`, as it is on the wire: nothing spent yet.
-    fn wire_request(key: &SigningKey, body: &str, timestamp: u64) -> serde_json::Value {
+    fn wire_request(key: &Key, body: &str, timestamp: u64) -> serde_json::Value {
         let nonce = [7; 16];
         let signature = AgentRequest {
             wallet_contract: CONTRACT,
@@ -474,20 +518,21 @@ mod at_the_door {
             timestamp,
             nonce,
         }
-        .sign(key);
+        .sign(key, &DETERMINISTIC);
         json!({
             "wallet_id": WALLET,
             "wallet_contract": CONTRACT,
+            "agent_public_key": base64(public_key(key)),
             "agent_request": {
                 "method": OPERATION_METHOD, "path": OPERATION_PATH, "body": body,
-                "timestamp": timestamp, "nonce": hex::encode(nonce), "signature": hex::encode(signature),
+                "timestamp": timestamp, "nonce": hex::encode(nonce), "signature": base64(signature),
             },
             "nonce": 3,
             "usage": {"hourly": {}, "daily": {}, "monthly": {}, "hourly_tx_count": 0},
         })
     }
 
-    fn prepare_request(key: &SigningKey, body: &str, timestamp: u64) -> PrepareRequest {
+    fn prepare_request(key: &Key, body: &str, timestamp: u64) -> PrepareRequest {
         serde_json::from_value(wire_request(key, body, timestamp)).unwrap()
     }
 
@@ -515,23 +560,53 @@ mod at_the_door {
             msg.promise,
             Promise { receiver_id: "bob.testnet".to_string(), action: Action::Transfer { amount: 5 } }
         );
-        assert_eq!(prepared.message_hash, hex::encode(msg.hash()));
         let created_s = msg.created_at_ns / 1_000_000_000;
         assert!((now() - 62..=now() - 59).contains(&created_s), "dated a minute back: {created_s}");
 
-        let tee_half: [u8; 64] = hex::decode(&prepared.tee_half).unwrap().try_into().unwrap();
-        assert!(verify_half(Role::Tee, stand.tee.as_bytes(), msg, &tee_half));
+        let tee_half = &prepared.tee_half;
+        assert!(verify_half(Role::Tee, &stand.tee, msg, tee_half));
         // with the agent's half the wallet contract accepts it
-        let pair = PublicKeyPair { agent: stand.agent.verifying_key().to_bytes(), tee: stand.tee.to_bytes() };
-        assert!(pair.verify(msg, &proof(&sign_half(Role::Agent, &stand.agent, msg), &tee_half)));
+        assert!(pair_of(&stand)
+            .verify(msg, &proof(&sign_half(Role::Agent, &stand.agent, msg, &DETERMINISTIC), tee_half)));
+        // the half is hedged: it is not the signature the same key makes
+        // with no random bytes
+        let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
+        let tee = key_of_seed(
+            &stand.state.keystore.read().await.derive_seed(Some(&customer), &tee_key_seed(WALLET)).unwrap(),
+        );
+        assert_ne!(tee_half.signature, sign_half(Role::Tee, &tee, msg, &DETERMINISTIC).signature);
+        // and a hedged request of the agent's is the agent's
+        let mut hedged = prepare_request(&stand.agent, TRANSFER, now());
+        hedged.agent_request.signature = base64(
+            AgentRequest {
+                wallet_contract: CONTRACT,
+                method: OPERATION_METHOD,
+                path: OPERATION_PATH,
+                body: TRANSFER.as_bytes(),
+                timestamp: hedged.agent_request.timestamp,
+                nonce: [7; 16],
+            }
+            .sign(&stand.agent, &[9; 32]),
+        );
+        prepare(&stand, hedged).await.expect("a hedged request signature");
     }
 
     #[tokio::test]
     async fn the_request_has_to_be_the_agents_for_this_route_and_now() {
         let stand = stand().await;
 
-        let other = SigningKey::from_bytes(&[0xb2; 32]);
-        assert!(refusal(prepare(&stand, prepare_request(&other, TRANSFER, now())).await).contains("not signed by the agent"));
+        // another key, sent as the agent's: its hash is not the one on chain
+        let other = key_of_seed(&[0xb2; 32]);
+        assert!(refusal(prepare(&stand, prepare_request(&other, TRANSFER, now())).await)
+            .contains("not the agent's key of this wallet contract"));
+        // the agent's key named, another key's signature under it
+        let mut forged = prepare_request(&other, TRANSFER, now());
+        forged.agent_public_key = base64(public_key(&stand.agent));
+        assert!(refusal(prepare(&stand, forged).await).contains("not signed by the agent"));
+        // a key in another spelling is no key
+        let mut misspelt = prepare_request(&stand.agent, TRANSFER, now());
+        misspelt.agent_public_key = hex::encode(public_key(&stand.agent));
+        assert!(refusal(prepare(&stand, misspelt).await).contains("agent_public_key is not 1952 bytes"));
 
         for timestamp in [now() - 600, now() + 600] {
             let stale = prepare_request(&stand.agent, TRANSFER, timestamp);
@@ -549,14 +624,60 @@ mod at_the_door {
         assert!(refusal(prepare(&stand, elsewhere).await).contains("an operation is asked for by"));
     }
 
+    /// A wallet with no policy works: it is judged by the stand-in the wallet's
+    /// own key is judged by, which leaves a call to the Intents contract closed.
+    #[tokio::test]
+    async fn a_wallet_with_no_policy_is_judged_by_the_stand_in() {
+        let stand = stand().await;
+        stand.chain.lock().unwrap().policy = None;
+        let prepared = prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.expect("no policy");
+        assert!(verify_half(Role::Tee, &stand.tee, &prepared.message, &prepared.tee_half));
+
+        let call = |to: &str, method: &str| {
+            format!(
+                r#"{{"id":"x","op":{{"kind":"call","to":"{to}","method":"{method}","args_base64":"e30=","gas":"30000000000000","deposit":"1"}}}}"#
+            )
+        };
+        prepare(&stand, prepare_request(&stand.agent, &call("app.testnet", "do"), now())).await.expect("a call");
+        for (to, method) in [("intents.near", "add_public_key"), ("intents.near", "cross_chain_deposit"), ("intents.far", "ft_withdraw")] {
+            let reason = refusal(prepare(&stand, prepare_request(&stand.agent, &call(to, method), now())).await);
+            assert!(reason.contains("NEAR Intents contract"), "{to} {method}: {reason}");
+        }
+    }
+
+    /// A call to the keystore DAO this keystore answers to is refused by the
+    /// account it is configured with, whatever that account is called.
+    #[tokio::test]
+    async fn a_call_to_the_configured_keystore_dao_is_refused() {
+        let stand = stand().await;
+        stand.chain.lock().unwrap().policy = None;
+        let body = r#"{"id":"x","op":{"kind":"call","to":"dao.test","method":"initiate_exit","args_base64":"e30=","gas":"30000000000000","deposit":"1"}}"#;
+        let reason = refusal(prepare(&stand, prepare_request(&stand.agent, body, now())).await);
+        assert!(reason.contains("keystore DAO contract"), "{reason}");
+    }
+
+    /// A call to the Intents contract is refused whatever the policy opens:
+    /// it would speak as the wallet contract's account inside NEAR Intents and
+    /// could register a key that moves its balance with no enclave.
+    #[tokio::test]
+    async fn a_policy_does_not_open_a_call_to_the_intents_contract() {
+        let stand = stand().await;
+        let open = json!({"capabilities": {"intents_call": {"allowed": true}}});
+        stand.chain.lock().unwrap().policy = Some((OWNER.to_string(), false, open));
+        for method in ["add_public_key", "ft_withdraw", "mt_transfer", "cross_chain_deposit"] {
+            let body = format!(
+                r#"{{"id":"x","op":{{"kind":"call","to":"intents.near","method":"{method}","args_base64":"e30=","gas":"30000000000000","deposit":"1"}}}}"#
+            );
+            let reason = refusal(prepare(&stand, prepare_request(&stand.agent, &body, now())).await);
+            assert!(reason.contains("NEAR Intents contract"), "{method}: {reason}");
+        }
+    }
+
     #[tokio::test]
     async fn nothing_is_signed_without_the_owners_policy_passing() {
         let stand = stand().await;
         let ask = || async { refusal(prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await) };
         let set = |policy| stand.chain.lock().unwrap().policy = policy;
-
-        set(None);
-        assert!(ask().await.contains("no policy on chain"));
 
         set(Some(("mallory.testnet".to_string(), false, json!({}))));
         assert!(ask().await.contains("not stored by its owner"));
@@ -571,23 +692,279 @@ mod at_the_door {
         assert!(ask().await.to_lowercase().contains("approval"));
     }
 
+    /// The two ways of custody judge alike. For every policy of the table the
+    /// wallet's own key is held to, and every operation a wallet contract
+    /// makes on this network, `prepare` answers what the pre-flight of the
+    /// wallet's own key answers for the same wallet: allowed, frozen, refused
+    /// for the same reason, or waiting for the approvers.
+    #[tokio::test]
+    async fn a_wallet_contract_is_judged_as_the_wallets_own_key_is() {
+        let stand = stand().await;
+        let call = |to: &str, method: &str, deposit: &str| {
+            json!({"kind": "call", "to": to, "method": method, "args_base64": "e30=", "gas": "30000000000000", "deposit": deposit})
+        };
+        // what a wallet contract does off mainnet, in the one spelling it takes
+        let operations = [
+            ("transfer 5 to bob", json!({"kind": "transfer", "to": "bob.near", "amount": "5"})),
+            ("transfer 500 to bob", json!({"kind": "transfer", "to": "bob.near", "amount": "500"})),
+            ("transfer 5 to mallory", json!({"kind": "transfer", "to": "mallory.near", "amount": "5"})),
+            ("call bob, no deposit", call("bob.near", "ping", "0")),
+            ("call bob, deposit 500", call("bob.near", "ping", "500")),
+            ("call a token: ft_transfer", call("wrap.near", "ft_transfer", "1")),
+        ];
+        let compared = judged_alike(&stand, &operations, None).await;
+        assert!(compared > 900, "{compared} cases compared: the table was not read");
+    }
+
+    /// One NEP-413 vote of `key` over `message`, as an approver's wallet signs
+    /// it for this keystore's contract, in the shape a ballot carries it.
+    fn nep413_vote(approver: &str, key: &[u8; 32], message: &str, recipient: &str) -> serde_json::Value {
+        use ed25519_dalek::Signer;
+        use sha2::{Digest, Sha256};
+        let sk = ed25519_dalek::SigningKey::from_bytes(key);
+        let nonce = [9u8; 32];
+        let string = |text: &str| [(text.len() as u32).to_le_bytes().to_vec(), text.as_bytes().to_vec()].concat();
+        // NEP-413: the tag, then the payload in borsh: message, nonce, recipient, no callback
+        let mut signed = 2147484061u32.to_le_bytes().to_vec();
+        signed.extend(string(message));
+        signed.extend(nonce);
+        signed.extend(string(recipient));
+        signed.push(0);
+        let signature = sk.sign(&Sha256::digest(&signed));
+        json!({
+            "approver_id": approver,
+            "public_key": format!("ed25519:{}", bs58::encode(sk.verifying_key().to_bytes()).into_string()),
+            "signature": base64(signature.to_bytes()),
+            "nonce": base64(nonce),
+        })
+    }
+
+    /// A wallet contract's operation the policy sends to the approvers is
+    /// prepared over the votes exactly as the wallet's own key signs over
+    /// them: the quorum carries it; one vote short, a veto, a ballot past its
+    /// end, votes over another operation, a stranger's vote and one approver
+    /// counted twice do not. For each ballot `prepare` and `/wallet/sign`
+    /// answer alike.
+    #[tokio::test]
+    async fn an_operation_is_prepared_over_its_votes_as_the_wallets_own_key_signs() {
+        use shared_tee_helpers::contract_vote::{vote_message, VoteVerb};
+        let stand = stand().await;
+        let (a, b, c, stranger) = ([0xa1u8; 32], [0xb1u8; 32], [0xc1u8; 32], [0xd1u8; 32]);
+        let pinned = |key: &[u8; 32]| {
+            format!("ed25519:{}", bs58::encode(ed25519_dalek::SigningKey::from_bytes(key).verifying_key().to_bytes()).into_string())
+        };
+        let policy = json!({"approval": {"threshold": {"required": 2}, "approvers": [
+            {"id": "a.testnet", "role": "signer", "pubkey": pinned(&a)},
+            {"id": "b.testnet", "role": "signer", "pubkey": pinned(&b)},
+            {"id": "c.testnet", "role": "signer", "pubkey": pinned(&c)}]}});
+        stand.chain.lock().unwrap().policy = Some((OWNER.to_string(), false, policy));
+
+        let op = json!({"kind": "transfer", "to": "bob.testnet", "amount": "5"});
+        let other_op = json!({"kind": "transfer", "to": "bob.testnet", "amount": "6"});
+        let hash_of = |op: &serde_json::Value| {
+            shared_tee_helpers::wallet_policy::request_hash(&serde_json::from_value(op.clone()).unwrap())
+        };
+        let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
+        let wallet_pubkey = crate::api::derive_wallet_ed25519_pubkey(&stand.state, Some(&customer), WALLET).await.unwrap();
+        let recipient = "outlayer.testnet";
+        let until = now() + 3600;
+        let approve = |who: &str, key: &[u8; 32], hash: &str, until: u64| {
+            nep413_vote(who, key, &vote_message(VoteVerb::Approve, "ap-1", &wallet_pubkey, hash, until), recipient)
+        };
+        let reject = |who: &str, key: &[u8; 32], hash: &str| {
+            nep413_vote(who, key, &vote_message(VoteVerb::Reject, "ap-1", &wallet_pubkey, hash, until), recipient)
+        };
+        let ballot = |approvals: Vec<serde_json::Value>, rejections: Vec<serde_json::Value>, until: u64| {
+            json!({"approval_id": "ap-1", "recipient": recipient, "valid_until": until, "approvals": approvals, "rejections": rejections})
+        };
+        let hash = hash_of(&op);
+        let other = hash_of(&other_op);
+
+        let cases: Vec<(&str, Option<serde_json::Value>, Option<&str>)> = vec![
+            ("no ballot", None, Some("approv")),
+            ("the quorum", Some(ballot(vec![approve("a.testnet", &a, &hash, until), approve("b.testnet", &b, &hash, until)], vec![], until)), None),
+            ("one vote short", Some(ballot(vec![approve("a.testnet", &a, &hash, until)], vec![], until)), Some("1 of 2")),
+            (
+                "the quorum and a veto",
+                Some(ballot(
+                    vec![approve("a.testnet", &a, &hash, until), approve("b.testnet", &b, &hash, until)],
+                    vec![reject("c.testnet", &c, &hash)],
+                    until,
+                )),
+                Some("vetoed by approver c.testnet"),
+            ),
+            (
+                "a ballot past its end",
+                Some(ballot(vec![approve("a.testnet", &a, &hash, now() - 1), approve("b.testnet", &b, &hash, now() - 1)], vec![], now() - 1)),
+                Some("expired"),
+            ),
+            (
+                "votes over another operation",
+                Some(ballot(vec![approve("a.testnet", &a, &other, until), approve("b.testnet", &b, &other, until)], vec![], until)),
+                Some("0 of 2"),
+            ),
+            (
+                "a stranger's vote",
+                Some(ballot(vec![approve("a.testnet", &a, &hash, until), approve("d.testnet", &stranger, &hash, until)], vec![], until)),
+                Some("1 of 2"),
+            ),
+            (
+                "one approver twice",
+                Some(ballot(vec![approve("a.testnet", &a, &hash, until), approve("a.testnet", &a, &hash, until)], vec![], until)),
+                Some("1 of 2"),
+            ),
+            (
+                "an approver's vote by another key",
+                Some(ballot(vec![approve("a.testnet", &a, &hash, until), approve("b.testnet", &c, &hash, until)], vec![], until)),
+                Some("1 of 2"),
+            ),
+        ];
+        for (case, approval_info, refused) in cases {
+            let body = json!({"id": "x", "op": op}).to_string();
+            let mut request = wire_request(&stand.agent, &body, now());
+            if let Some(info) = &approval_info {
+                request["approval_info"] = info.clone();
+            }
+            let contract = prepare(&stand, serde_json::from_value(request).unwrap()).await;
+
+            let usage = json!({"hourly": {}, "daily": {}, "monthly": {}, "hourly_tx_count": 0});
+            let own_key = crate::api::policy_decisions_tests::sign(&stand.state, scope(Some(SCOPE)), WALLET, &op, &usage, &approval_info).await;
+
+            match refused {
+                None => {
+                    assert!(contract.is_ok(), "{case}: the wallet contract was refused: {:?}", contract.err());
+                    assert!(own_key.is_ok(), "{case}: the wallet's own key was refused: {:?}", own_key.err());
+                }
+                Some(why) => {
+                    let said = |e: ApiError| match e {
+                        ApiError::Forbidden(m) | ApiError::BadRequest(m) => m,
+                        other => panic!("{case}: refused for another class of reason: {other:?}"),
+                    };
+                    let contract = said(contract.err().unwrap_or_else(|| panic!("{case}: the wallet contract was served")));
+                    let own_key = said(own_key.err().unwrap_or_else(|| panic!("{case}: the wallet's own key signed")));
+                    assert!(contract.contains(why), "{case}: {contract}");
+                    assert_eq!(contract, own_key, "{case}: the two doors refused for different reasons");
+                }
+            }
+        }
+    }
+
+    /// The same on mainnet, for the moves inside NEAR Intents: a withdrawal,
+    /// a transfer inside Intents, a swap and a withdrawal to another chain,
+    /// the last two to the 1Click deposit address of their quote. Each is
+    /// judged as the wallet's own key judges the same operation: the
+    /// capabilities, the auto-approval window and the recipient rules
+    /// included.
+    #[tokio::test]
+    async fn a_move_inside_intents_is_judged_as_the_wallets_own_key_judges_it() {
+        let stand = stand_on("outlayer.near", near_crypto::SecretKey::from_random(near_crypto::KeyType::ED25519)).await;
+        let inside = [
+            ("withdraw 5 wrap", json!({"kind": "withdraw", "to": "bob.near", "amount": "5", "token": "nep141:wrap.near"})),
+            ("withdraw 500 wrap", json!({"kind": "withdraw", "to": "bob.near", "amount": "500", "token": "nep141:wrap.near"})),
+            ("withdraw 5 wrap to mallory", json!({"kind": "withdraw", "to": "mallory.near", "amount": "5", "token": "nep141:wrap.near"})),
+            ("intents transfer 5 wrap", json!({"kind": "intents_transfer", "to": "bob.near", "amount": "5", "token": "nep141:wrap.near"})),
+            ("intents transfer 500 wrap", json!({"kind": "intents_transfer", "to": "bob.near", "amount": "500", "token": "nep141:wrap.near"})),
+            ("intents transfer to mallory", json!({"kind": "intents_transfer", "to": "mallory.near", "amount": "5", "token": "nep141:wrap.near"})),
+        ];
+        let quoted = [
+            ("swap 5 wrap", json!({"kind": "swap", "token_in": "nep141:wrap.near", "amount_in": "5", "token_out": "nep141:usdt.tether-token.near", "min_out": "1"})),
+            ("swap 500 wrap", json!({"kind": "swap", "token_in": "nep141:wrap.near", "amount_in": "500", "token_out": "nep141:usdt.tether-token.near", "min_out": "1"})),
+            ("cross-chain withdraw 5", json!({"kind": "cross_chain_withdraw", "to": "0x0000000000000000000000000000000000000001", "amount": "5", "token": "nep141:wrap.near", "chain": "base"})),
+            ("cross-chain withdraw 500", json!({"kind": "cross_chain_withdraw", "to": "0x0000000000000000000000000000000000000001", "amount": "500", "token": "nep141:wrap.near", "chain": "base"})),
+        ];
+        let deposit = "d4c0000000000000000000000000000000000000000000000000000000000001";
+        let compared = judged_alike(&stand, &inside, None).await + judged_alike(&stand, &quoted, Some(deposit)).await;
+        assert!(compared > 1500, "{compared} cases compared: the table was not read");
+    }
+
+    /// For every policy and every whole usage of the recorded table, and each
+    /// of `operations`: what `prepare` answers is what the pre-flight of the
+    /// wallet's own key answers. The number of cases compared.
+    async fn judged_alike(stand: &Stand, operations: &[(&str, serde_json::Value)], deposit_address: Option<&str>) -> usize {
+        use crate::api::policy_decisions_tests as table;
+
+        // `prepare` takes the whole usage document only
+        let whole = |usage: &Option<serde_json::Value>| {
+            usage.as_ref().is_some_and(|u| ["hourly", "daily", "monthly", "hourly_tx_count"].iter().all(|k| u.get(k).is_some()))
+        };
+
+        let mut compared = 0;
+        for (policy_name, policy) in table::policies() {
+            stand.chain.lock().unwrap().policy = policy.map(|(frozen, policy)| (OWNER.to_string(), frozen, policy));
+            for (usage_name, usage) in table::usages().into_iter().filter(|(_, usage)| whole(usage)) {
+                for (op_name, op) in operations {
+                    let case = format!("{policy_name} / {usage_name} / {op_name}");
+                    let own_key = table::pre_flight(&stand.state, scope(Some(SCOPE)), WALLET, op, &usage)
+                        .await
+                        .unwrap_or_else(|e| panic!("{case}: the pre-flight failed: {e:?}"));
+
+                    let body = json!({"id": "x", "op": op}).to_string();
+                    let mut request = wire_request(&stand.agent, &body, now());
+                    request["usage"] = usage.clone().unwrap();
+                    if let Some(deposit_address) = deposit_address {
+                        request["deposit_address"] = json!(deposit_address);
+                    }
+                    let contract = prepare(stand, serde_json::from_value(request).unwrap()).await;
+
+                    if own_key.requires_approval == Some(true) {
+                        // no vote is carried: the approvers are what is missing, for both
+                        let why = match contract {
+                            Err(ApiError::Forbidden(why)) | Err(ApiError::BadRequest(why)) => why,
+                            other => panic!("{case}: the wallet's own key waits for approvers, the wallet contract: {:?}", other.map(|r| r.request_hash)),
+                        };
+                        assert!(why.to_lowercase().contains("approv"), "{case}: {why}");
+                    } else if own_key.allowed {
+                        assert!(contract.is_ok(), "{case}: allowed for the wallet's own key, refused for the wallet contract: {:?}", contract.err());
+                    } else if own_key.frozen {
+                        assert!(
+                            matches!(&contract, Err(ApiError::Refused { code, .. }) if *code == refusal::WALLET_FROZEN),
+                            "{case}: frozen for the wallet's own key, the wallet contract: {:?}", contract.map(|r| r.request_hash)
+                        );
+                    } else {
+                        match contract {
+                            // the two are asked a moment apart: the hour a refusal names may have turned
+                            Err(ApiError::Forbidden(why)) => {
+                                assert_eq!(Some(table::timeless(why)), own_key.reason.map(table::timeless), "{case}")
+                            }
+                            other => panic!("{case}: refused for the wallet's own key ({:?}), the wallet contract: {:?}", own_key.reason, other.map(|r| r.request_hash)),
+                        }
+                    }
+                    compared += 1;
+                }
+            }
+        }
+        compared
+    }
+
+    /// The policy is judged where the wallet's own key is judged: this file
+    /// asks the engine nothing and reads no policy of its own.
+    #[test]
+    fn prepare_judges_through_the_one_judgement() {
+        let src = include_str!("custody.rs");
+        let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert_eq!(code.matches("policy_verdict(").count(), 1, "prepare does not go through the one judgement once");
+        for own in ["wallet_policy::evaluate(", "evaluate(", "load_wallet_policy"] {
+            assert!(!code.contains(own), "custody.rs has `{own}` of its own");
+        }
+    }
+
     #[tokio::test]
     async fn only_an_admitted_wallet_contract_is_served() {
         let stand = stand().await;
         let honest = stand.chain.lock().unwrap().clone();
         let cases = [
-            (Chain { code_hash: [0; 32], ..honest.clone() }, "published build"),
+            (Chain { code_hash: [0; 32], ..honest.clone() }, "approved build"),
             // the DAO took the build off its list, or never approved one
-            (Chain { approved: Vec::new(), ..honest.clone() }, "published build"),
-            (Chain { approved: vec![bs58::encode([7u8; 32]).into_string()], ..honest.clone() }, "published build"),
+            (Chain { approved: Vec::new(), ..honest.clone() }, "approved build"),
+            (Chain { approved: vec![bs58::encode([7u8; 32]).into_string()], ..honest.clone() }, "approved build"),
             (Chain { extensions: vec![OWNER.to_string()], ..honest.clone() }, "extension"),
             (Chain { signature_allowed: false, ..honest.clone() }, "does not accept signatures"),
-            (Chain { public_key: "not a pair".to_string(), ..honest.clone() }, "not a pair of keys"),
+            (Chain { public_key: "not a pair".to_string(), ..honest.clone() }, "not a pair of key hashes"),
             (
                 Chain {
-                    public_key: PublicKeyPair {
-                        agent: stand.agent.verifying_key().to_bytes(),
-                        tee: SigningKey::from_bytes(&[0xee; 32]).verifying_key().to_bytes(),
+                    public_key: KeyHashPair {
+                        agent: key_hash(&public_key(&stand.agent)),
+                        tee: key_hash(&public_key(&key_of_seed(&[0xee; 32]))),
                     }
                     .to_string(),
                     ..honest.clone()
@@ -636,12 +1013,12 @@ mod at_the_door {
     async fn a_build_is_served_while_it_is_one_of_the_approved() {
         let stand = stand().await;
         stand.chain.lock().unwrap().approved =
-            vec![bs58::encode([7u8; 32]).into_string(), bs58::encode(CODE_HASH).into_string()];
+            vec![bs58::encode([7u8; 32]).into_string(), bs58::encode(code_hash()).into_string()];
         prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.expect("one of the approved builds");
     }
 
     #[tokio::test]
-    async fn an_operation_a_wallet_contract_does_not_do_is_refused_after_the_policy() {
+    async fn an_operation_a_wallet_contract_does_not_do_is_refused() {
         let stand = stand().await;
         for (body, why) in [
             (r#"{"id":"x","op":{"kind":"delete","beneficiary":"bob.testnet"}}"#, "does not do `delete`"),
@@ -678,6 +1055,7 @@ mod at_the_door {
         let stand_free = |extra: serde_json::Value| {
             let mut req = json!({
                 "wallet_id": WALLET, "wallet_contract": CONTRACT, "nonce": 3, "usage": {},
+                "agent_public_key": "",
                 "agent_request": { "method": OPERATION_METHOD, "path": OPERATION_PATH, "body": TRANSFER,
                     "timestamp": 1, "nonce": hex::encode([7u8; 16]), "signature": hex::encode([0u8; 64]) },
             });
@@ -695,8 +1073,9 @@ mod at_the_door {
         }
     }
 
-    /// What is admitted is one state of the account: the three views are
-    /// asked at the block the account's code was read at.
+    /// What is admitted is one state of the chain: the DAO's list of builds
+    /// and the three views are asked at the block the account's code was read
+    /// at.
     #[tokio::test]
     async fn the_wallet_contract_is_read_at_one_block() {
         let stand = stand().await;
@@ -704,6 +1083,7 @@ mod at_the_door {
 
         let asked = stand.chain.lock().unwrap().views_asked.clone();
         let block = json!(bs58::encode(BLOCK).into_string());
+        assert_eq!(stand.chain.lock().unwrap().builds_asked_at, [block.clone()]);
         assert_eq!(
             asked,
             [
@@ -722,17 +1102,29 @@ mod at_the_door {
         stand.chain.lock().unwrap().code_hash = [0; 32];
         refusal(prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await);
         assert!(stand.chain.lock().unwrap().views_asked.is_empty());
+
+        // a build the DAO approved and this release has no standard for
+        {
+            let mut chain = stand.chain.lock().unwrap();
+            chain.code_hash = [0xc0; 32];
+            chain.approved = vec![bs58::encode([0xc0u8; 32]).into_string()];
+        }
+        let reason = refusal(prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await);
+        assert!(reason.contains("knows no signing standard"), "{reason}");
+        assert!(stand.chain.lock().unwrap().views_asked.is_empty());
     }
 
     /// `prepare` is one path in one order: with two things wrong, the earlier
     /// gate is the one that refuses. The wallet contract is admitted, then the
-    /// request is shown to be the agent's, then the owner's policy is read
-    /// and judged, and only then is the operation turned into a move.
+    /// request is shown to be the agent's, then the operation is turned into
+    /// the request a wallet contract makes for it, and only then is the
+    /// owner's policy read and judged: nobody is asked whether an operation
+    /// may be done that a wallet contract does not do.
     #[tokio::test]
     async fn the_earlier_gate_refuses() {
         let stand = stand().await;
         let honest = stand.chain.lock().unwrap().clone();
-        let other = SigningKey::from_bytes(&[0xb2; 32]);
+        let other = key_of_seed(&[0xb2; 32]);
         let to_itself = r#"{"id":"x","op":{"kind":"transfer","to":"trader.alice.testnet","amount":"1"}}"#;
 
         // not admitted, and not the agent's
@@ -743,21 +1135,34 @@ mod at_the_door {
         // not the agent's, and no policy
         *stand.chain.lock().unwrap() = Chain { policy: None, ..honest.clone() };
         let reason = refusal(prepare(&stand, prepare_request(&other, TRANSFER, now())).await);
-        assert!(reason.contains("not signed by the agent"), "{reason}");
+        assert!(reason.contains("not the agent's key of this wallet contract"), "{reason}");
 
         // not the agent's, and a body that is no operation: nothing is read
         // from bytes the agent did not sign
         let reason = refusal(prepare(&stand, prepare_request(&other, r#"{"nonsense":1}"#, now())).await);
-        assert!(reason.contains("not signed by the agent"), "{reason}");
+        assert!(reason.contains("not the agent's key of this wallet contract"), "{reason}");
 
         // no policy, and an operation a wallet contract does not do
         let reason = refusal(prepare(&stand, prepare_request(&stand.agent, to_itself, now())).await);
-        assert!(reason.contains("no policy on chain"), "{reason}");
+        assert!(reason.contains("does not send a request to itself"), "{reason}");
 
         // a frozen wallet, and an operation a wallet contract does not do
-        *stand.chain.lock().unwrap() = Chain { policy: Some((OWNER.to_string(), true, json!({}))), ..honest };
+        *stand.chain.lock().unwrap() = Chain { policy: Some((OWNER.to_string(), true, json!({}))), ..honest.clone() };
         let reason = refusal(prepare(&stand, prepare_request(&stand.agent, to_itself, now())).await);
+        assert!(reason.contains("does not send a request to itself"), "{reason}");
+
+        // a frozen wallet, and an operation a wallet contract does: the freeze is what refuses
+        let reason = refusal(prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await);
         assert!(reason.contains("frozen"), "{reason}");
+
+        // a policy that asks for approvers, and an operation a wallet contract
+        // does not do: refused for what it is, with no vote asked for
+        let asks = json!({"approval": {"threshold": 1, "approvers": [
+            {"id": "carol.testnet", "role": "signer", "pubkey": "ed25519:6E8sCci9badyRkXb3JoRpBj5p8C6Tw41ELDZoiihKEtp"}]}});
+        *stand.chain.lock().unwrap() = Chain { policy: Some((OWNER.to_string(), false, asks)), ..honest };
+        let delete = r#"{"id":"x","op":{"kind":"delete","beneficiary":"bob.testnet"}}"#;
+        let reason = refusal(prepare(&stand, prepare_request(&stand.agent, delete, now())).await);
+        assert!(reason.contains("does not do `delete`"), "{reason}");
     }
 
     /// The handed-on request is read strictly: bytes in another spelling are
@@ -768,14 +1173,15 @@ mod at_the_door {
         let honest = prepare_request(&stand.agent, TRANSFER, now());
         for (nonce, signature) in [
             (honest.agent_request.nonce.replace('7', "A"), honest.agent_request.signature.clone()),
-            (honest.agent_request.nonce.clone(), honest.agent_request.signature.to_uppercase()),
-            (honest.agent_request.nonce.clone(), format!("0x{}", &honest.agent_request.signature[2..])),
+            (honest.agent_request.nonce.clone(), format!("{} ", honest.agent_request.signature)),
+            (honest.agent_request.nonce.clone(), honest.agent_request.signature[4..].to_string()),
+            (honest.agent_request.nonce.clone(), hex::encode([0u8; 64])),
         ] {
             let mut req = prepare_request(&stand.agent, TRANSFER, now());
             req.agent_request = SignedAgentRequest { nonce, signature, ..req.agent_request };
             let refused = prepare(&stand, req).await;
             assert!(
-                matches!(&refused, Err(ApiError::BadRequest(reason)) if reason.contains("lowercase hex")),
+                matches!(&refused, Err(ApiError::BadRequest(reason)) if reason.contains("lowercase hex") || reason.contains("base64 with padding")),
                 "{refused:?}"
             );
         }
@@ -789,8 +1195,10 @@ mod at_the_door {
 
         let stand = stand().await;
         let prepared = prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.unwrap();
-        let tee_half: [u8; 64] = hex::decode(&prepared.tee_half).unwrap().try_into().unwrap();
-        let proof = proof(&sign_half(Role::Agent, &stand.agent, &prepared.message), &tee_half);
+        let proof = proof(
+            &sign_half(Role::Agent, &stand.agent, &prepared.message, &DETERMINISTIC),
+            &prepared.tee_half,
+        );
 
         let actions = relay_actions(&prepared.message, &proof);
         let [Action::FunctionCall(call)] = actions.as_slice() else {
@@ -815,7 +1223,7 @@ mod at_the_door {
             other => panic!("not a refusal: {:?}", other.map(|r| r.request_hash)),
         };
 
-        let other = SigningKey::from_bytes(&[0xb2; 32]);
+        let other = key_of_seed(&[0xb2; 32]);
         assert_eq!(code(prepare(&stand, prepare_request(&other, TRANSFER, now())).await), Some(refusal::INVALID_SIGNATURE));
 
         *stand.chain.lock().unwrap() = Chain { policy: Some((OWNER.to_string(), true, json!({}))), ..honest.clone() };
@@ -827,7 +1235,9 @@ mod at_the_door {
             Some(refusal::WALLET_CONTRACT_REFUSED)
         );
 
-        *stand.chain.lock().unwrap() = Chain { policy: None, ..honest };
+        // a policy another account stored: the policy's kind of refusal, with no code of its own
+        *stand.chain.lock().unwrap() =
+            Chain { policy: Some(("stranger.testnet".to_string(), false, json!({}))), ..honest };
         assert_eq!(code(prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await), None);
     }
 
@@ -1142,7 +1552,8 @@ mod at_the_door {
     async fn the_tee_key_comes_with_the_registration_keys_statement() {
         let stand = stand().await;
         let answer = key(&stand).await.unwrap();
-        assert_eq!(answer.tee_public_key, hex::encode(stand.tee.to_bytes()));
+        assert_eq!(answer.tee_key_hash, hex::encode(stand.tee));
+        assert_eq!((answer.standard, answer.root), ("wallet-two-key-ml-dsa-65", "ckd-bls12-381:0"));
         assert_eq!(answer.scope, SCOPE);
         let registered = &stand.state.mpc_context.get().unwrap().keystore_dao_signer.public_key;
         assert_eq!(answer.keystore_public_key, registered.to_string());
@@ -1150,18 +1561,22 @@ mod at_the_door {
         assert_eq!(answer.tee_key_signature.len(), 128);
         assert_eq!(answer.tee_key_signature, answer.tee_key_signature.to_lowercase());
 
-        let statement = format!(
-            "OUTLAYER_WALLET_CONTRACT_TEE_KEY/V1\ndao:dao.test\nscope:{SCOPE}\nwallet:{WALLET}\ntee:{}",
-            answer.tee_public_key
-        );
-        let public_key: near_crypto::PublicKey = answer.keystore_public_key.parse().unwrap();
-        let signature = near_crypto::Signature::ED25519(ed25519_dalek::Signature::from_bytes(
-            &hex::decode(&answer.tee_key_signature).unwrap().try_into().unwrap(),
-        ));
-        assert!(signature.verify(statement.as_bytes(), &public_key));
-        // the TEE key itself did not sign it
-        let tee = near_crypto::PublicKey::ED25519(near_crypto::ED25519PublicKey(stand.tee.to_bytes()));
-        assert!(!signature.verify(statement.as_bytes(), &tee));
+        let statement = Statement {
+            dao: "dao.test",
+            scope: SCOPE,
+            wallet_id: WALLET,
+            standard: WalletStandard::TwoKeyMlDsa65,
+            root: KeyRoot::CkdBls12381Epoch0,
+            tee_hash: stand.tee,
+        };
+        let near_crypto::PublicKey::ED25519(registration) = registered else {
+            panic!("the stand's registration key is Ed25519");
+        };
+        let signature: [u8; 64] = hex::decode(&answer.tee_key_signature).unwrap().try_into().unwrap();
+        assert!(statement.verify(&registration.0, &signature));
+        // a statement of another hash, standard's wallet or scope is not what was signed
+        assert!(!Statement { tee_hash: [0; 32], ..statement.clone() }.verify(&registration.0, &signature));
+        assert!(!Statement { scope: "owner:alice.testnet:2", ..statement }.verify(&registration.0, &signature));
     }
 
     /// The route states nothing for a wallet id outside the statement's set,
@@ -1235,8 +1650,10 @@ mod at_the_door {
 
         let stand = stand().await;
         let prepared = prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.unwrap();
-        let tee_half: [u8; 64] = hex::decode(&prepared.tee_half).unwrap().try_into().unwrap();
-        let whole = proof(&sign_half(Role::Agent, &stand.agent, &prepared.message), &tee_half);
+        let whole = proof(
+            &sign_half(Role::Agent, &stand.agent, &prepared.message, &DETERMINISTIC),
+            &prepared.tee_half,
+        );
         let Json(signed) = relay_handler(
             State(stand.state.clone()),
             scope(Some(SCOPE)),
@@ -1273,8 +1690,8 @@ mod at_the_door {
         let stand = stand().await;
         let prepared = prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.unwrap();
         let msg = prepared.message;
-        let tee_half: [u8; 64] = hex::decode(&prepared.tee_half).unwrap().try_into().unwrap();
-        let agent_half = sign_half(Role::Agent, &stand.agent, &msg);
+        let tee_half = prepared.tee_half;
+        let agent_half = sign_half(Role::Agent, &stand.agent, &msg, &DETERMINISTIC);
         let relay = |message: RequestMessage, proof: String| {
             relay_handler(
                 State(stand.state.clone()),
@@ -1288,7 +1705,19 @@ mod at_the_door {
             )
         };
 
-        for unproven in [hex::encode(tee_half), hex::encode(agent_half), proof(&tee_half, &agent_half), proof(&tee_half, &tee_half)] {
+        // a stranger's valid half in the TEE's place, and in the agent's: each
+        // verifies under the key it carries
+        let strangers_tee = sign_half(Role::Tee, &key_of_seed(&[0xb2; 32]), &msg, &DETERMINISTIC);
+        let strangers = sign_half(Role::Agent, &key_of_seed(&[0xb2; 32]), &msg, &DETERMINISTIC);
+        for unproven in [
+            tee_half.to_json(),
+            agent_half.to_json(),
+            proof(&tee_half, &agent_half),
+            proof(&tee_half, &tee_half),
+            proof(&strangers, &tee_half),
+            proof(&agent_half, &strangers_tee),
+            format!("{} ", proof(&agent_half, &tee_half)),
+        ] {
             assert!(matches!(
                 relay(msg.clone(), unproven).await,
                 Err(ApiError::Refused { code: refusal::INVALID_SIGNATURE, .. })
@@ -1306,10 +1735,12 @@ mod at_the_door {
         // past its time, a whole proof relays nothing
         let mut old = msg.clone();
         old.created_at_ns -= u64::from(TIMEOUT_SECS) * 1_000_000_000;
-        let old_proof = proof(&sign_half(Role::Agent, &stand.agent, &old), &{
+        let old_proof = proof(&sign_half(Role::Agent, &stand.agent, &old, &DETERMINISTIC), &{
             let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
-            let (tee, _) = stand.state.keystore.read().await.derive_keypair(Some(&customer), &tee_key_seed(WALLET)).unwrap();
-            sign_half(Role::Tee, &tee, &old)
+            let tee = key_of_seed(
+                &stand.state.keystore.read().await.derive_seed(Some(&customer), &tee_key_seed(WALLET)).unwrap(),
+            );
+            sign_half(Role::Tee, &tee, &old, &DETERMINISTIC)
         });
         assert!(matches!(relay(old, old_proof).await, Err(ApiError::BadRequest(reason)) if reason.contains("past the time")));
 

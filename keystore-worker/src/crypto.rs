@@ -548,12 +548,7 @@ impl Keystore {
         let signing_key = SigningKey::from_bytes(&secret_bytes);
         let verifying_key = signing_key.verifying_key();
 
-        tracing::debug!(
-            customer = ?customer,
-            "Derived keypair for seed='{}', pubkey={}",
-            seed,
-            hex::encode(verifying_key.as_bytes())
-        );
+        tracing::debug!(customer = ?customer, "Derived keypair for seed='{}'", seed);
 
         // Cache the result — still under the `masters` guard taken above.
         {
@@ -563,6 +558,26 @@ impl Keystore {
         drop(masters);
 
         Ok((signing_key, verifying_key))
+    }
+
+    /// The 32 bytes `HMAC-SHA256(master, seed)` of `(customer, seed)` for the
+    /// TEE key of a wallet contract: `seed` is `custody_core`'s derivation
+    /// string, which starts at the root `wallet-contract:` and names the
+    /// algorithm. Any other string is refused, so this never hands out the
+    /// bytes an Ed25519 or secp256k1 key of the keystore is made from.
+    ///
+    /// Nothing is cached and nothing is logged, and the bytes are wiped when
+    /// the caller drops them.
+    pub fn derive_seed(&self, customer: Option<&Customer>, seed: &str) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        if !seed.starts_with(shared_tee_helpers::custody_core::keys::TEE_KEY_LABEL_ROOT) {
+            anyhow::bail!("derive_seed is for the TEE key of a wallet contract only");
+        }
+        let masters = self.masters.read().unwrap();
+        let master = Self::master_from_loaded(self.default_master, &masters, customer)?;
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&master)
+            .expect("HMAC can take key of any size");
+        mac.update(seed.as_bytes());
+        Ok(zeroize::Zeroizing::new(mac.finalize().into_bytes().into()))
     }
 
     /// Get Ed25519 public key for `(customer, seed)`.
