@@ -12,10 +12,12 @@ at risk, and what the owner does about it. The design itself is in
 | The server is compromised from outside | a remote exploit of the API host | **none** | nothing |
 | The TEE is read at the hardware level (DRAM interposer) | physical access to a powered-off keystore server, its root | **none** | nothing |
 | NEAR MPC is compromised | 11 of the 16 mainnet nodes | **none** | nothing |
-| OutLayer's governance is used against its users | a quorum of the keystore DAO's members | **none** | leaves through the owner exit (24 to 48 hours) before a change of the DAO contract's code or of the approved builds takes effect (72 hours after its vote) |
-| The agent's machine or model is compromised | the agent's host, or a prompt injection | **what the policy allows** without the owner | freezes; then sets up a new agent key and wallet contract, allows that account in the policy, unfreezes and moves the funds, or leaves through the exit; replaces the agent's API and payment keys |
+| OutLayer's governance is used against its users | a quorum of the keystore DAO's members | **none** | leaves through the owner exit (24 to 48 hours) before a change of the DAO contract's code or a new approved build takes effect (72 hours after its vote, the DAO's delay as it is set) |
+| The agent's machine or model is compromised | the agent's host, or a prompt injection | **what the policy allows** without the owner; with no policy stored, everything on the wallet contract | freezes; then sets up a new agent key and wallet contract, allows that account in the policy, unfreezes and moves the funds, or leaves through the exit; replaces the agent's API and payment keys |
+| The wallet's API key (`wk_`) is stolen | the `wk_` key | **none** of what the wallet contract holds. The key does not move the record of a wallet that has a wallet contract: `PUT /wallet/v1/contract` names only the account on record, and a setup of such a wallet is finished only with the owner's signature of the hand-over. Of a wallet with no contract yet, the key opens and finishes a setup alone: the thief names a `0s` wallet contract of their own agent key and this wallet's TEE key, and what is sent to that address afterwards is **what the policy allows**. If the owner also signs on a setup link the thief opened, the page makes the agent's key again and seals it to the thief: then as for a compromised agent (with no policy stored, everything on the wallet contract) | checks the address against their own agent's before sending funds; signs only on a link their own agent gave them; replaces the API key (a policy naming `authorized_key_hashes`) and sets the agent up again |
 | The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | freezes in one transaction; under a lock the stolen key cannot lift it. The approvers lift it with a policy that pays only an account the thief does not hold, and the lock stays. The thief can freeze again: the funds are safe but stuck until the key is the owner's alone |
 | A relayer, proxy or RPC on the path | a position on the network | **none** | nothing |
+| A quantum computer | one that inverts elliptic-curve derivations | **none** on an account with no access key, while the agent's key is the agent's alone and the owner's signature that makes it has not leaked, for every move but a swap or a withdrawal to another chain (2.10, row "TLS"); with the agent's key as well, everything, past the policy | keeps the agent's seed outside OutLayer; uses a `0s` account or a sub-account the setup made |
 
 **What the policy allows** is the owner's choice: the kinds of operation,
 the tokens, limits per transaction and per period (hour, day and month),
@@ -33,13 +35,13 @@ separate, optional balance.
 ## 1. The path the money takes
 
 The agent's balance sits in its NEAR Intents wallet contract. The chain
-executes a move only with two signatures:
+executes a move only with two ML-DSA-65 signatures:
 
-* **A, the agent's key.** Made from one signature of the owner's own key
+* **A, the agent's key.** An ML-DSA-65 key, made from one signature of the owner's own key
   (NEP-413), and kept by the agent. No OutLayer service holds it; the owner
   makes it again by signing again with the same key of their account that
   signed at setup.
-* **E, the enclave's key.** Derived inside the OutLayer keystore enclave
+* **E, the enclave's key.** An ML-DSA-65 key, derived inside the OutLayer keystore enclave
   (Intel TDX) from the owner's master, at the moment of signing. NEAR MPC
   gives the master secret only to an enclave whose build and instance the
   keystore DAO (`dao.outlayer.near`) approved.
@@ -51,6 +53,18 @@ with what it asked for and signs last with A. Any NEAR account relays it.
 
 The owner's master is also escrowed in the DAO contract under a key only NEAR
 MPC produces for that owner's account: the owner exit.
+
+### The signing standard
+
+| | |
+|---|---|
+| Standard | `wallet-two-key-ml-dsa-65`, on the NEAR Intents wallet contract |
+| Signature | ML-DSA-65 (FIPS 204), verified by the chain's `ml_dsa_verify`; a public key is 1952 bytes, a signature 3309 |
+| What the contract holds | `hash(A) ‖ hash(E)`, each `SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ key)` |
+| A proof | each signature beside its public key, each over the request's hash under its own role prefix; the contract takes a key only when it hashes to its half of the pair |
+| Who checks a key against its hash | the contract, for both; the enclave, for the agent's key, at the same final block it reads the build at; the agent, for the enclave's key, against the hash the keystore stated and the chain confirmed at setup; the owner's page builds the state from hashes only |
+| The owner's signature on its way to the agent | sealed with X-Wing (ML-KEM-768 and X25519) to a one-time key of the agent, whose hash the owner got from the agent in the setup link |
+| Root of the enclave's key | `ckd-bls12-381:0`, named in the keystore's signed statement beside the standard; the page and the agent refuse a root or a standard outside their own lists |
 
 ## 2. Each threat
 
@@ -83,6 +97,8 @@ An attacker holds the API host: the coordinator, its database, its queue.
   recipient, the refund address, the assets and the amounts of that quote).
 * **Setup.** The page seals the owner's signature to a key that is in the
   link the agent gave its owner, so it reaches the agent and no one else.
+  That the link is the agent's is the owner's to know: a link made by
+  someone else, signed by the owner, gives that someone the agent's key.
   The agent verifies that signature, reads on chain that it was made by a
   full-access key of its owner, derives A from it itself, and takes the
   account only when the chain shows it holds A and E. The page and the agent
@@ -141,8 +157,10 @@ A build that leaks the master is approved through the keystore DAO.
 * **What it yields:** E at most.
 * **Funds at risk:** none. E moves nothing without A.
 * **The owner can leave before a change is in force.** A change of the DAO
-  contract's code or of the approved builds takes effect 72 hours after its
-  vote, in the open, on chain. The owner exit takes 24 to 48 hours, so an
+  contract's code or a new approved build takes effect 72 hours after its
+  vote, in the open, on chain: that is the DAO's delay as it is set, itself
+  changed only by a vote under the delay in force. A build is taken off the
+  list at once, which stops signing for it and moves nothing. The owner exit takes 24 to 48 hours, so an
   owner who does not accept a change leaves with both keys before it is in
   force.
 
@@ -150,7 +168,9 @@ A build that leaks the master is approved through the keystore DAO.
 
 Malware on the agent's host, a stolen key A, or a prompt injection.
 
-* **Funds at risk:** what the policy allows without the owner. Every operation passes the enclave's
+* **Funds at risk:** what the policy allows without the owner. A wallet with no policy is
+  judged by the default one, which limits nothing: until the owner stores a policy, a
+  compromised agent moves everything the wallet contract holds. Every operation passes the enclave's
   policy: the kinds of operation the owner allowed, the limits per
   transaction and per period, the allowlist of receivers, approvals above the
   threshold. An injected request is judged like any other.
@@ -249,20 +269,54 @@ creation time and the single promise with all its fields. A relayer, a proxy
 or an RPC on the way can hold it back for at most its 10-minute timeout; it
 cannot change it.
 
+### 2.10 A quantum computer
+
+Every move out of an agent's wallet contract needs a post-quantum (ML-DSA-65)
+signature of the agent's key; a quantum computer that breaks the enclave's key
+still moves nothing.
+
+* **What it yields:** E. The enclave's signature is ML-DSA-65, but its key is
+  derived from the owner's master, and under the root `ckd-bls12-381:0` the
+  master comes from a derivation on an elliptic curve, which a quantum
+  computer inverts. The owner's escrow is computable the same way.
+* **What it does not yield:** A, or a signature by it. A's seed is an HMAC of
+  the owner's NEP-413 signature. Breaking the owner's Ed25519 key gives its
+  scalar, not the signature: the signature's nonce comes from a prefix (the
+  second half of SHA-512 of the key's seed, RFC 8032) the scalar does not
+  give, so a signature forged with the scalar makes another agent key, whose
+  hash is not in the contract.
+* **Funds at risk:** none on an account with no access key, while the
+  owner's signature that makes the agent's key has not leaked, for every move
+  but a swap or a withdrawal to another chain (row "TLS" below). With E the
+  owner's policy is no barrier, so an attacker who also holds A (2.6) moves
+  everything; the policy limits a stolen agent key only against an attacker
+  without a quantum computer.
+* **What stays classical,** and what each reaches:
+
+| Part | What a quantum computer gets by breaking it |
+|---|---|
+| The root of the enclave's key and of the owner's escrow, until NEAR MPC offers a domain it does not invert | E, and the owner's master |
+| The keystore's Ed25519 registration key | a forged statement of the enclave's key hash at a setup: a wallet contract made with it holds a key the enclave does not sign for, or one the attacker holds. The agent's half is still required for every move |
+| The owner's NEAR account, whose full-access key is Ed25519 (the agent's seed needs its deterministic signature) | the owner's rights: the policy, a freeze, the exit; and everything on a wallet contract account the owner kept a key on |
+| The wallet's NEAR key in the enclave and its `wk_` API key | the working account, and the name of the wallet contract's account for a program that runs under it (section 9 of the reference) |
+| TLS, and the delivery of the setup page's JavaScript | a setup page that seals to another key or creates another contract; the 1Click deposit address of a swap or a withdrawal to another chain, which the agent reads over TLS |
+| NEAR's consensus, `intents.near`, the bridges | what they hold |
+| The 160-bit `0s` address | a second `StateInit` at the same address: a wallet contract is funded only after it exists and its pair was read from the chain |
+
 ## 3. UX and DevX
 
 | | |
 |---|---|
-| What one operation depends on | one NEAR transaction with two Ed25519 checks. No signing round of NEAR MPC: operations go on while MPC is unavailable |
+| What one operation depends on | one NEAR transaction with two ML-DSA-65 checks by the chain's host function. No signing round of NEAR MPC: operations go on while MPC is unavailable |
 | Who signs an operation | the agent, by itself, inside the policy. The owner signs nothing per operation; they are asked only above the limits they set |
 | Code under the funds | one signing standard with no state and no clock, on the NEAR Intents wallet contract |
 | Beyond the chain | connectors to web2 services and venues, and the secrets they use; the connector's own rules and the owner's approvals apply |
-| Setup by the owner | one signature and one transaction in their own wallet for the wallet contract (about 0.01 NEAR of gas); before it the owner registers once for the exit (0.05 NEAR) and stores a policy; the agent's working account keeps 0.5 NEAR for relays; by default the wallet contract has no access key and holds no NEAR for storage |
+| Setup by the owner | one signature and one transaction in their own wallet for the wallet contract (about 0.0074 NEAR of gas); before it the owner registers once for the exit (0.05 NEAR) and stores a policy; the agent's working account keeps 0.5 NEAR for relays; by default the wallet contract has no access key and holds no NEAR for storage |
 | The agent's key | made by the owner's signature, again whenever needed with the same key of the owner's account that signed at setup; nothing to back up |
-| One operation | two HTTPS calls, each signed by the agent's key, and the agent's signature on the move; one NEAR transaction, relayed by any account |
+| One operation | two HTTPS calls, each signed by the agent's key, and the agent's signature on the move; one NEAR transaction, relayed by any account. A signature is 3309 bytes: 4412 characters in a header, about 7 KB in the relay's body |
 | Chains | NEAR and NEAR Intents; other chains through 1Click swaps and withdrawals |
 | The owner's controls | policy, approvals in their own wallet, freeze, lock, exit |
-| Integration | the OutLayer JS SDK and agent skills; nothing to deploy, no contract of one's own |
+| Integration | the OutLayer JS SDK, the CLI's local signer, or any ML-DSA-65 library with the reference's byte formats; agent skills; nothing to deploy, no contract of one's own |
 
 ## 4. A cold wallet and a hot wallet
 
@@ -293,8 +347,8 @@ Nothing in this model waits to be built:
   MPC CKD, and the owner exit, live on mainnet.
 * **The policy engine**: limits, allowlists, M-of-N approvals, freeze and the
   policy lock, on mainnet.
-* **Agent On-chain custody**: the two-key signing standard on the NEAR
-  Intents wallet contract, the enclave's side, the API, the JS SDK and the
+* **Agent On-chain custody**: the two-key ML-DSA-65 signing standard on the
+  NEAR Intents wallet contract, the enclave's side, the API, the JS SDK and the
   owner's setup page, running end to end on testnet.
 
 On chain, the code under the funds is the NEAR Intents wallet contract and

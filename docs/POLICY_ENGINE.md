@@ -86,7 +86,7 @@ key of the owner's or the approvers'.
 | Call | Returns |
 |---|---|
 | **Prepare** an operation | the wallet contract's request and the engine's half, a wait for approvers, or the refusal |
-| **Status** of an operation | prepared, waiting for approvers, sent, succeeded, failed |
+| **Status** of an operation | prepared, waiting for approvers, sent, succeeded, failed, closed |
 | **Check** an operation | allowed, needs approvers or refused, with the reason; nothing signed (the working balance today; the wallet contract to add) |
 | **Policy, as stated** | the policy text with the engine's signed statement over it |
 | **Events** | an approval is needed, and the wallet's other events, signed |
@@ -94,10 +94,10 @@ key of the owner's or the approvers'.
 ## 7. What runs today
 
 The engine with all the rules above and the owner's exit; the wallet
-contract's two-key signing standard on the NEAR Intents wallet contract; an
-API, a JS SDK and the owner's setup page, end to end on testnet. A swap from a
-wallet contract through a 1Click quote and one `mt_transfer` is checked on
-mainnet.
+contract's two-key ML-DSA-65 signing standard on the NEAR Intents wallet contract; an
+API, a JS SDK and the owner's setup page, end to end on testnet. NEAR Intents
+is on mainnet only, so a swap from a wallet contract (a 1Click quote and one
+`mt_transfer`) runs there.
 
 ---
 
@@ -154,7 +154,7 @@ service at all.
 | Sending the request | `submit-intent` calls `w_execute_signed` on the wallet contract |
 | Request types for the owner and approvers | section 10, if 1Click offers those actions in its API |
 | Passing the engine's answers through | the refusal reasons, the wait for approvers, the statuses |
-| A contract signing standard in `MultiPayload` (NEP-641, `w_resolve_auth`) | signed intents and confidential intents from the wallet contract with no NEAR transaction; the wallet contract's two-key standard already implements the contract side |
+| A contract signing standard in `MultiPayload` (NEP-641, `w_resolve_auth`) | signed intents and confidential intents from the wallet contract with no NEAR transaction; the wallet contract's two-key ML-DSA-65 standard already implements the contract side |
 
 ## 12. To agree on
 

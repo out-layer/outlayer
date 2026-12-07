@@ -5,12 +5,13 @@
 > below.
 
 An agent with on-chain custody keeps its main balance in a **wallet contract**:
-a NEAR account that runs the two-key variant of the
-[NEAR Intents wallet contract](https://github.com/near/intents/tree/main/contracts/wallet).
-The wallet contract executes a request only under two signatures: one by the
-agent's own Ed25519 key and one by a key held in OutLayer's Intel TDX enclave.
-The enclave signs only an operation the owner's policy allows, and the chain
-checks both signatures.
+a NEAR account that runs the
+[two-key ML-DSA-65 variant](https://github.com/out-layer/intents/tree/onchain-custody/contracts/wallet/signatures/two-key-ml-dsa-65)
+of the [NEAR Intents wallet contract](https://github.com/near/intents/tree/main/contracts/wallet).
+The wallet contract executes a request only under two ML-DSA-65 signatures:
+one by the agent's own key and one by a key held in OutLayer's Intel TDX
+enclave. The enclave signs only an operation the owner's policy allows, and
+the chain checks both signatures.
 
 This document is the reference: the model, the keys, the setup, an operation
 with every route, what each party's compromise reaches, the byte formats, and
@@ -19,7 +20,9 @@ the operator's configuration.
 - API base: `https://api.outlayer.ai`
 - The owner's setup page: `https://app.outlayer.ai/wallet/custody`
 - OpenAPI: tag "On-chain custody" in the [API spec](https://github.com/out-layer/api-spec)
-- SDK: `@outlayer/sdk` (`openSetup`, `collectSetup`, `AgentKey`, `WalletContract`)
+- SDK: `@outlayer/sdk` (`openSetup`, `collectSetup`, `dropSealedKey`, `AgentKey`, `WalletContract`)
+- CLI: `outlayer wallet-contract` (a local signer: it keeps the agent's key and
+  signs; it sends no operation)
 
 ## 1. Two modes of custody
 
@@ -33,8 +36,8 @@ wallet contract holds the main balance, and the OutLayer wallet is its
 | | TEE custody | On-chain custody |
 |---|---|---|
 | Where the balance lies | the wallet's own addresses: NEAR, NEAR Intents, EVM, Solana, a confidential balance, venue accounts | the wallet contract: a NEAR account, with its NEAR and its balance inside NEAR Intents |
-| Who signs a move | the enclave, within the owner's policy | the agent's key and the enclave's key; the wallet contract verifies both |
-| What the agent holds | an API key (`wk_…`); no private key | its own Ed25519 key, and the API key of its working account |
+| Who signs a move | the enclave, within the owner's policy | the agent's key and the enclave's key, both ML-DSA-65; the wallet contract verifies both |
+| What the agent holds | an API key (`wk_…`); no private key | its own ML-DSA-65 key (a 32-byte seed), and the API key of its working account |
 | Cost of a move | the operation's own cost; nothing is added per operation | one NEAR transaction to the wallet contract per move, with its gas, paid by the working account |
 | Operations | every wallet operation: transfers, calls, swaps, withdrawals, limit orders, confidential intents, message and transaction signing on NEAR, EVM and Solana, connectors | NEAR transfer, contract call, transfer inside NEAR Intents, swap and withdrawal to another chain through 1Click, withdrawal to NEAR |
 | What the owner does at setup | nothing is required; a policy and the registration for the owner's exit are the owner's choice | registers for the owner's exit, installs the wallet contract on an account, stores a policy |
@@ -49,6 +52,9 @@ What on-chain custody adds:
   one of two.
 - The owner can leave and sign for both sides, with no OutLayer service
   ([section 10](#10-leaving-with-a-wallet-contract)).
+- Every move out of the wallet contract needs a post-quantum (ML-DSA-65)
+  signature of the agent's key; a quantum computer that breaks the enclave's
+  key still moves nothing ([section 11](#post-quantum-signatures)).
 
 What it costs:
 
@@ -63,16 +69,17 @@ own and no transaction per operation uses its OutLayer wallet alone.
 
 On-chain custody is for a wallet with an owner: an account registered for the
 owner's exit in the keystore DAO contract ([OWNER_EXIT.md](OWNER_EXIT.md)). Any
-other wallet is refused with `400 bad_request` on every route below.
+other wallet is refused with `400 bad_request` when it opens a setup, asks
+for the enclave's key or names a contract.
 
 ## 2. Who holds what
 
 | Party | Holds | Alone it can |
 |---|---|---|
-| Agent | its Ed25519 key: it signs the agent's HTTPS requests and the agent's half of every move out of the wallet contract | move nothing |
+| Agent | its ML-DSA-65 key: it signs the agent's HTTPS requests and the agent's half of every move out of the wallet contract | move nothing |
 | Enclave (Intel TDX) | nothing at rest; it derives its key for a wallet contract when it signs | move nothing out of the wallet contract |
 | Owner account | the right to store the policy, freeze and start an exit; approve while the policy is not locked | move nothing out of the wallet contract before an exit completes |
-| Wallet contract | the agent's main balance; the pair of public keys in its state | nothing: it executes a request that carries both signatures |
+| Wallet contract | the agent's main balance; the pair of key hashes in its state | nothing: it executes a request that carries both signatures |
 | The wallet contract account's own NEAR access keys | none on a `0s` account or a sub-account the setup made; the owner's own, when the owner account is the agent's | everything on the account, past both signatures and past the policy |
 | The agent's OutLayer wallet (working account) | a key in the enclave, as every OutLayer wallet | relay a transaction and pay its gas; hold what the agent took out to work with |
 | NEAR MPC | the root the enclave's secrets come from, in threshold shares between its nodes | release a key to the account the chain names; move nothing in a wallet contract |
@@ -82,17 +89,35 @@ other wallet is refused with `400 bad_request` on every route below.
 
 | Value | Where it comes from | Where it lives |
 |---|---|---|
-| Enclave's key | the Ed25519 key whose seed is `HMAC-SHA256(owner master, "wallet-contract:{wallet_id}")` | nowhere; the enclave derives it when it signs |
-| Agent's key | an Ed25519 key whose seed is `HMAC-SHA256(key = "outlayer/agent-key/v1", signature ‖ message)`, where `signature` is the owner key's NEP-413 signature over a fixed message that names the owner account and the wallet | the agent's machine; the owner derives it again by the same signature |
-| Wallet contract's public key | the pair `agent ‖ tee` of the two public keys | the contract's state, written by `w_init` in the installing transaction |
-| A request's proof | two Ed25519 signatures over the request's canonical hash, each under its own role prefix | in the transaction |
+| Enclave's key | the ML-DSA-65 key whose 32-byte seed is `HMAC-SHA256(owner master, "wallet-contract:ml-dsa-65:{wallet_id}")` | nowhere; the enclave derives it when it signs |
+| Agent's key | an ML-DSA-65 key whose 32-byte seed is `HMAC-SHA256(key = "outlayer/agent-key/v2", signature ‖ message)`, where `signature` is the owner's Ed25519 key's NEP-413 signature over a fixed message that names the owner account and the wallet | the agent's machine; the owner derives it again by the same signature |
+| Hash of a key | `SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ public key)`, the handle NEAR stores for an ML-DSA-65 access key (NEP-645) | — |
+| Wallet contract's public key | the pair `hash(agent) ‖ hash(tee)` | the contract's state, written by `w_init` in the installing transaction |
+| A request's proof | two ML-DSA-65 signatures over the request's canonical hash, each under its own role prefix, each beside its public key | in the transaction |
+
+### The signing standard
+
+| | |
+|---|---|
+| Standard | `wallet-two-key-ml-dsa-65`, version 1.0.0, as the contract's metadata names it |
+| Algorithm | ML-DSA-65 (FIPS 204), pure, with an empty context; verified by the chain's own `ml_dsa_verify` |
+| Public key | 1952 bytes; in the API, standard base64 with padding (2604 characters) |
+| Signature | 3309 bytes; in the API, standard base64 with padding (4412 characters) |
+| Secret | a 32-byte seed; the key pair is `ML-DSA.KeyGen` of it |
+| Signing | hedged (fresh randomness for each signature); the test vectors sign with 32 zero bytes of randomness, and both kinds verify |
+| Root of the enclave's key | `ckd-bls12-381:0`: NEAR MPC's confidential key derivation on its BLS12-381 domain, which the owner's master comes from |
+
+The standard and the root are closed sets: the keystore, the owner's page and
+the agent refuse a wallet contract, a statement or a build that names any
+other. The enclave signs for a build only when its code hash is in the table
+compiled into the enclave and on the keystore DAO's list.
 
 - **The enclave's key is a function of the owner's master and the wallet's
   id.** Nothing per wallet is stored in the enclave. The owner's master leaves
   with the owner's exit, and the enclave's key with it.
-- **The agent's key needs no backup.** Ed25519 signatures are deterministic,
-  so the owner's wallet makes the same signature over the same message, and
-  the same key follows. Whoever is given that signature holds the agent's key:
+- **The agent's key needs no backup.** The owner's key is an Ed25519 key,
+  whose signatures are deterministic, so the owner's wallet makes the same
+  signature over the same message, and the same key follows. Whoever is given that signature holds the agent's key:
   the message says so and names the one site that asks for it.
 - **The agent's key follows the owner's key that signed.** Another key of the
   same account signs the same message differently and makes another agent
@@ -103,6 +128,13 @@ other wallet is refused with `400 bad_request` on every route below.
   the owner makes the agent's key again after an exit, and how a new machine
   of the agent gets it (section 4). Deleted, it leaves the agent's own copy as
   the only one.
+- **A setup link gives the agent's key to whoever made it.** The page seals
+  the signature to the one-time key the link names, and nothing on chain says
+  whose key that is. The owner signs only on a link their own agent gave
+  them: a link from anyone else, made with the wallet's API key or by the API
+  itself, hands its maker the agent's key, and for a wallet contract already
+  on record the page asks for no transaction on the way. The page says so
+  beside the signature.
 - **Any site can ask a wallet for that signature.** A NEP-413 request names
   its recipient, and the wallet does not hold the recipient to the site that
   asks; a page that asks for `outlayer-agent-key` with this message gets the
@@ -112,10 +144,12 @@ other wallet is refused with `400 bad_request` on every route below.
   every operation also needs the enclave's half, under the owner's policy.
 - **The link between a wallet and its wallet contract is checked on chain.**
   The enclave's key comes from the wallet's id, and the contract's state holds
-  that key: a wrong id derives a key that is not in the contract.
+  that key's hash: a wrong id derives a key whose hash is not in the contract.
 - **A signature of one role is never valid for the other.** Each half is made
   under its own prefix, and a signature the agent makes over an HTTPS request
-  is in a third byte format. A pair with equal keys is refused by the contract.
+  is in a third byte format. A half carries its public key, and the contract
+  takes it only when the key hashes to that role's half of the pair. A pair of
+  equal hashes is refused by the contract.
 - **The enclave signs one shape of request, and never one it is given.** It
   builds every request itself from the operation the agent signed: one
   promise to another account, with one function call or one transfer. No
@@ -133,7 +167,7 @@ other wallet is refused with `400 bad_request` on every route below.
   only for a build on the keystore DAO's list (`ApproveWalletContract`, a vote
   with the DAO's delay). An account stays on the build it was installed with,
   so a later build is approved beside the earlier one. The published build is
-  `651XC7DH8J4Xczf8JKXH9pyveBY8ZuNCfy5HZ3SvuSiL`.
+  `7kAGM1qsPXaU2dL7vaUxwM3K4UhHmsq68HPtpbuUvga9`.
 
 ## 4. Setup
 
@@ -144,16 +178,19 @@ it cannot read.
 
 | Step | Who | What |
 |---|---|---|
-| 1 | Agent | makes a one-time X25519 key and opens a setup: `POST /wallet/v1/contract/setup`; gives its owner the link `https://app.outlayer.ai/wallet/custody#setup=<token>&to=<the one-time public key in hex>` |
+| 1 | Agent | makes a one-time X-Wing key (ML-KEM-768 and X25519) and opens a setup: `POST /wallet/v1/contract/setup`; gives its owner the link `https://app.outlayer.ai/wallet/custody#to=<SHA3-256 of the one-time public key, hex>&setup=<token>` |
 | 2 | Owner | opens the link and connects the owner account |
-| 3 | Owner | signs one message with the owner key (a signature, not a transaction); the page checks it as NEP-413 over the message it built and checks that its key is a full-access key of the owner; the agent's key follows from the signature |
-| 4 | Owner | presses one button: the owner's wallet signs one transaction, and the page then creates the wallet contract with the pair and hands the agent the owner's signature and its key, sealed to the agent's one-time key, naming the account (`POST /wallet/v1/contract/setup/owner`); none of the page's own work opens a wallet |
-| 5 | Owner | stores a policy for the wallet; the enclave signs for a wallet contract only under a policy its owner stored |
-| 6 | Agent | collects the account and the sealed signature, `GET /wallet/v1/contract/setup`, checks the signature and the account on chain, and derives its key |
+| 3 | Owner | signs one message with the owner key (a signature, not a transaction); the page checks it as NEP-413 over the message it built and checks that its key is a full-access key of the owner; the agent's ML-DSA-65 key follows from the signature |
+| 4 | Owner | presses one button: the owner's wallet signs one transaction, and the page then creates the wallet contract with the pair of key hashes and hands the agent the owner's signature and its key, sealed to the agent's one-time key, naming the account and the agent's public key (`POST /wallet/v1/contract/setup/owner`); none of the page's own work opens a wallet |
+| 5 | Owner | stores a policy for the wallet. Until one is stored the agent can already use the wallet contract for everything it does ([section 7](#7-limits-and-usage)), so the policy comes before the funds; once a policy is stored, the enclave signs only what it allows, and only under a policy the owner account stored |
+| 6 | Agent | collects the account and the sealed signature, `GET /wallet/v1/contract/setup`, checks the signature and the account on chain, derives its key, stores its seed, and tells the API to drop the sealed signature: `POST /wallet/v1/contract/setup/collected` |
 
-A wallet prompt comes only from a click, first thing in it. Before each of its
-own steps the page asks the setup again, so a link someone else finished stops
-it with nothing sent. A refused wallet leaves the page on the same step; a
+A wallet prompt comes only from a click, first thing in it. The page asks the
+setup again at the end of step 1 and before each thing it does with its own
+one-time key or sends to the API, so a link someone else finished stops it
+there. The owner's own transaction of step 2 opens the wallet before that
+read: when the link was finished in between, the page stops once the
+transaction is on chain, and what it paid for stays the owner's. A refused wallet leaves the page on the same step; a
 failed step is resumed from what the chain shows.
 
 ### The account
@@ -183,12 +220,25 @@ leaves 63 blocks, about 2,000 nonces, inside that window. A wallet contract
 busier than that needs NEAR on its account for the storage; the request that
 would go over the limit fails and moves nothing.
 
-The coordinator takes the account only when its pair on chain holds this
-wallet's enclave key, and, for a `0s` address, only when the address derives
+The coordinator takes the account only when its pair on chain holds the hash
+of this wallet's enclave key and the hash of the agent's public key the
+request carries, and, for a `0s` address, only when the address derives
 from the build the account runs and that build is on the keystore DAO's list
 (`get_approved_wallet_contracts`; the coordinator needs `KEYSTORE_DAO_ACCOUNT_ID`).
-An account installed by other means is named with `PUT /wallet/v1/contract`,
-under the same check.
+An account the owner installed without the page is named by the agent with
+`PUT /wallet/v1/contract`, under the same rule: the owner's account, a
+sub-account of it (which only the owner can have made), or such a `0s`
+address. An account of the agent's own making, whose access key would be
+above the contract, is refused. A wallet that has a wallet contract is named
+again only with the same account: another account, under the same agent key or
+another, is refused, and the wallet moves only by a setup its owner finishes
+with a signature of their own.
+
+The contract's state holds hashes, and the contract cannot tell the hash of a
+key from any other 32 bytes: a pair computed wrongly installs and then accepts
+nothing. The page reads `w_public_key` back from the chain before it hands
+anything to the agent, and the agent reads it again before it takes the
+account.
 
 ### The account's own access keys
 
@@ -215,7 +265,7 @@ another contract deployed on the account.
 `POST /wallet/v1/contract/setup` — wallet API key.
 
 ```json
-{ "recipient_public_key": "<the agent's one-time X25519 public key, 32 bytes in lowercase hex>" }
+{ "recipient_public_key": "<the agent's one-time X-Wing public key, 1216 bytes in base64 with padding: 1624 characters>" }
 ```
 
 ```json
@@ -226,8 +276,8 @@ The token is valid for 24 hours and ends when the setup is finished. Whoever
 holds it can name this wallet's wallet contract once: the owner's account, a
 sub-account of it, or the `0s` address of a fresh wallet contract on a build
 the keystore DAO approved; in every case the account is taken only when its
-pair on chain holds this wallet's enclave key. A `0s` contract can be made by
-anyone with any agent key beside the wallet's public enclave key, so a holder
+pair on chain holds the hash of this wallet's enclave key. A `0s` contract can be made by
+anyone with any agent key beside the hash of the wallet's enclave key, so a holder
 of the token who finishes first can name one with an agent key of their own
 and act as the agent, within the owner's policy, until the owner finishes a
 new setup, which replaces it. The agent itself refuses to collect such a
@@ -243,88 +293,139 @@ key, ends the earlier token, and discards a sealed signature that was not collec
 {
   "wallet_id": "…",
   "owner": "alice.near",
-  "tee_public_key": "<32 bytes in hex>",
+  "tee_key_hash": "<32 bytes in hex>",
+  "standard": "wallet-two-key-ml-dsa-65",
+  "root": "ckd-bls12-381:0",
   "scope": "owner:alice.near:1",
   "keystore_public_key": "ed25519:<base58>",
   "tee_key_signature": "<64 bytes in hex>",
-  "recipient_public_key": "<32 bytes in hex>",
+  "recipient_public_key": "<1216 bytes in base64>",
   "agent_key_request": {
     "message": "This signature is the key of your OutLayer agent. Sign it only on app.outlayer.ai, when you set up or recover an agent.\nOwner: alice.near\nWallet: …",
     "recipient": "outlayer-agent-key",
-    "nonce_base64": "b3V0bGF5ZXIvYWdlbnQta2V5L3YxL25vbmNlAAAAAAA="
+    "nonce_base64": "b3V0bGF5ZXIvYWdlbnQta2V5L3YyL25vbmNlAAAAAAA="
   },
   "current_contract": null
 }
 ```
 
 `current_contract` is the wallet contract the wallet has already,
-`{"account_id", "agent_public_key"}`, or `null`. The page computes the message
+`{"account_id", "agent_public_key", "agent_key_hash", "root"}`, or `null`. The page computes the message
 itself and signs only when the API's request equals it.
 
 Neither key the page needs is taken on the API's word:
 
-* **The key it seals the owner's signature to** is the `to` of the link, which the
-  agent made and gave its owner. The page seals to that key and to no other,
-  and refuses a link without it; `recipient_public_key` is not read.
-* **The enclave's key** comes with the keystore's statement. The keystore signs,
-  with its registration key, the text below (lines joined by `\n`, no final
-  newline); the page builds the text itself, with its own DAO account, the
-  wallet and the owner it set up, checks the signature with
+* **The key it seals the owner's signature to** is the one whose SHA3-256 is
+  the `to` of the link, which the agent made and gave its owner. The API
+  carries the key (`recipient_public_key`); the page seals to it only when it
+  hashes to `to`, on the first read and again just before it seals, and
+  refuses a link without `to`, with `to` or `setup` given twice, or with any
+  other name in it.
+* **The enclave's key** comes as its hash with the keystore's statement. The
+  keystore signs, with its Ed25519 registration key, the text below (seven
+  lines joined by `\n`, no final newline); the page builds the text itself,
+  with its own DAO account, the wallet and the owner it set up, refuses a
+  `standard` or a `root` outside its own lists, checks the signature with
   `keystore_public_key`, checks that `scope` is `owner:<owner>:<generation>`,
   and asks the DAO contract `is_keystore_approved` for that key. Only then is
-  `tee_public_key` half of the pair.
+  `tee_key_hash` half of the pair.
 
 ```text
-OUTLAYER_WALLET_CONTRACT_TEE_KEY/V1
+OUTLAYER_WALLET_CONTRACT_TEE_KEY/V2
 dao:<the keystore DAO account>
 scope:<scope>
 wallet:<wallet_id>
-tee:<tee_public_key>
+standard:<standard>
+root:<root>
+tee_hash:<tee_key_hash>
 ```
 
 The SDK checks the same statement in `GET /wallet/v1/contract/key` before the
-agent keeps the enclave's key.
+agent keeps the enclave's key hash.
 
 A token that is unknown or expired, or that a later setup of the
 wallet superseded, answers `404 request_not_found`; a token whose setup is
 finished answers `409 conflict`, naming the account it named.
 
-`POST /wallet/v1/contract/setup/owner` — the token is the only credential, sent the same way.
+`POST /wallet/v1/contract/setup/owner` — the token, sent the same way; for a
+wallet that has a wallet contract, the owner's signature as well.
 
 ```json
-{ "account_id": "agent.alice.near", "sealed_agent_key": "<base64>" }
+{
+  "account_id": "agent.alice.near",
+  "agent_public_key": "<1952 bytes in base64>",
+  "sealed_agent_key": "<1233 bytes in base64>",
+  "owner_signature": { "public_key": "ed25519:…", "signature": "<64 bytes in base64>" }
+}
+```
+
+A wallet that has a wallet contract has funds behind the account on record,
+and a setup re-points the record, so its setup is finished only with
+`owner_signature`: a NEP-413 signature, by a full-access key of the owner, of
+the text below (four lines joined by `\n`), with the recipient
+`outlayer-wallet-contract-setup` and the SHA-256 of the setup's token as the
+nonce. It names the account and the hash of `agent_public_key` (hex), and
+finishes this setup and no other. Without it, or with one that does not hold,
+the answer is `401 invalid_signature` and nothing is written. A wallet with no
+contract needs none; a signature given is checked all the same. The page asks
+for it with its own click, after step 2's work: the API key that opened the
+setup does not move the agent of a wallet that has a contract.
+
+```text
+Give your OutLayer agent the wallet contract <account_id>. Sign it only on app.outlayer.ai, when you set up an agent of yours.
+Owner: <owner>
+Wallet: <wallet_id>
+Agent key: <agent_key_hash>
 ```
 
 ```json
-{ "account_id": "agent.alice.near", "agent_public_key": "<32 bytes in hex>" }
+{
+  "account_id": "agent.alice.near",
+  "agent_public_key": "<1952 bytes in base64>",
+  "agent_key_hash": "<32 bytes in hex>",
+  "root": "ckd-bls12-381:0"
+}
 ```
 
-`sealed_agent_key` is what the page sealed (below), in base64: 145 bytes (196
-characters) that start with the byte `0x03`, which is all the coordinator
-checks of it; it does not read the content. The account's pair is read from the
-chain (`w_public_key`). It is refused with `400 bad_request` when the sealed
-key is not that, when the account is none of the owner's account, a
+`root` is the key root the enclave's key of the contract comes from, as the
+keystore named it when the account was recorded (`GET`/`PUT
+/wallet/v1/contract` answer the same record).
+
+`sealed_agent_key` is what the page sealed (below), in base64: 1233 bytes
+(1644 characters) that start with the byte `0x04`, which is all the
+coordinator checks of it; it does not read the content. The account's pair is
+read from the chain (`w_public_key`). It is refused with `400 bad_request`
+when the sealed key is not that, when `agent_public_key` is not 1952 bytes in
+base64 with padding, when the account is none of the owner's account, a
 sub-account of it, and the `0s` address of a fresh wallet contract on an
-approved build; when it has no contract, does not answer with a pair of keys,
-or the pair's second half is not this wallet's enclave key; with
+approved build; when it has no contract, does not answer with a pair of key
+hashes, the pair's first half is not the hash of `agent_public_key`, or its
+second half is not the hash of this wallet's enclave key; with
 `409 conflict` when the account is another wallet's wallet contract, or the
 setup is finished already (the answer names the account).
 
 `GET /wallet/v1/contract/setup` — wallet API key.
 
 ```json
-{ "wallet_id": "…", "done": false }
+{ "wallet_id": "…", "done": false, "collected": false }
 ```
 
 ```json
 {
   "wallet_id": "…",
   "done": true,
+  "collected": false,
   "account_id": "agent.alice.near",
-  "agent_public_key": "<32 bytes in hex>",
-  "sealed_agent_key": "<base64>"
+  "agent_public_key": "<1952 bytes in base64>",
+  "sealed_agent_key": "<1233 bytes in base64>"
 }
 ```
+
+`sealed_agent_key` is present while the setup is finished and not collected.
+The API drops it when the agent says it stored its key
+(`POST /wallet/v1/contract/setup/collected`, below), and by itself 24 hours
+after the owner finished: a finished setup nobody collected in that time
+answers `409 conflict`, and the agent opens a new one.
 
 Whoever knows the agent's one-time public key can seal to it, and the API
 does, so the agent takes nothing of the answer on its word. It:
@@ -334,44 +435,56 @@ does, so the agent takes nothing of the answer on its word. It:
 2. builds the message itself from the owner it knows and the wallet id, and
    verifies the signature as NEP-413 (recipient `outlayer-agent-key`, the
    fixed nonce, no callback URL);
-3. reads `view_access_key` of the owner and that key through its own NEAR
-   RPC, never the API: the key has to be a full-access key;
-4. derives its seed, `HMAC-SHA256(key = "outlayer/agent-key/v1", signature ‖ message)`,
-   as the page does, and requires its public key to be `agent_public_key`;
-5. checks the keystore's statement of the enclave's key
+3. reads the owner's access keys through its own NEAR RPC, never the API:
+   that key has to be one of them, with full access;
+4. derives its seed, `HMAC-SHA256(key = "outlayer/agent-key/v2", signature ‖ message)`,
+   as the page does, makes its ML-DSA-65 key from it, and requires its public
+   key to be `agent_public_key`;
+5. checks the keystore's statement of the enclave's key hash
    (`GET /wallet/v1/contract/key`, above);
-6. takes `account_id` only when it is the `0s` address of the agent's key and
-   the enclave's key on an accepted build, computed by the agent (section 12,
+6. takes `account_id` only when it is the `0s` address of the hashes of the
+   agent's key and the enclave's key on an accepted build, computed by the agent (section 12,
    "The `0s` address"), the owner's account itself, or an account under it
    (`….<owner>`, at any depth). Any other account is refused whatever it
    answers on chain: anyone can deploy a contract whose `w_public_key`
    returns a given pair, and the API names the account. An account of the
    owner's is the owner's to keep: what else runs there, and which keys it
-   holds, is trusted with the owner;
+   holds, is trusted with the owner. The SDK holds a `0s` address to its
+   builds; the CLI also reads the code hash of an owner's account or a
+   sub-account from the chain and refuses a build outside its list;
 7. reads `w_public_key` of `account_id` from the chain: it has to be exactly
-   the agent's key followed by the enclave's.
+   the hash of the agent's key followed by the hash of the enclave's;
+8. stores its seed, reads it back, and only then posts
+   `POST /wallet/v1/contract/setup/collected` (wallet API key, no body). The
+   answer is the setup as `GET` shows it, with `collected: true` and no sealed
+   key; posting again answers the same. A seed that was not stored is
+   collected again while the sealed signature is there.
 
 The owner's account name in these checks is the one the agent has from its
 operator or its configuration. No API answer is a source for it: not the
 setup, and not `exit_owner` of the wallet's status.
 
 A setup answer of another owner's or another wallet's fails at step 2 or 4:
-the signature names both. The wallet id itself comes from the API, as it does
-when the wallet is made; the SDK takes the id the agent recorded, when it has
-one (`walletId`). `404 request_not_found` when the wallet has opened no setup.
+the signature names both. The wallet id is the one the agent recorded when
+the wallet was made (`walletId`, which the SDK's `collectSetup` requires): a
+setup the API names for another wallet is refused. `404 request_not_found`
+when the wallet has opened no setup, or its owner did not finish the one it
+opened within the token's 24 hours.
 
 The same record without the setup link:
 
 | Route | Does |
 |---|---|
-| `GET /wallet/v1/contract/key` | the enclave's public key of this wallet's wallet contract, with the keystore's statement: `{ "tee_public_key", "scope", "keystore_public_key", "tee_key_signature" }`, checked as above |
-| `PUT /wallet/v1/contract` | names the account, `{ "account_id": "…" }`; reads its pair from the chain. Naming the same account again reads the pair again; an account that is another wallet's is `409` |
-| `GET /wallet/v1/contract` | the recorded account and the agent's public key; `404 request_not_found` when the wallet has none |
+| `GET /wallet/v1/contract/key` | the hash of the enclave's key of this wallet's wallet contract, with the keystore's statement: `{ "tee_key_hash", "standard", "root", "scope", "keystore_public_key", "tee_key_signature" }`, checked as above |
+| `PUT /wallet/v1/contract` | names the account, `{ "account_id": "…", "agent_public_key": "<1952 bytes in base64>" }`; reads its pair from the chain and takes the key only when it hashes to the pair's first half. The account is the owner's, a sub-account of it or a `0s` address of this pair on an approved build; any other is `400 bad_request`. Naming the same account again reads the pair again. A wallet that has a wallet contract keeps it: another account, under the same agent key or another, is `409 conflict`, and only a setup its owner finishes moves it. An account that is another wallet's is `409` |
+| `GET /wallet/v1/contract` | the recorded account, the agent's public key and its hash; `404 request_not_found` when the wallet has none |
 
 ### A setup of a wallet that has a wallet contract
 
 A setup of a wallet that has a wallet contract installs nothing: it hands the
-same agent key over again. The page offers no choice of account unless the
+same agent key over again, and only with the owner's word on the hand-over
+(`owner_signature` above), which the owner signs with a click of its own at
+the end of step 2. The page offers no choice of account unless the
 owner chooses a new contract (below). It reads the chain before it keeps
 anything, and the owner's signature decides:
 
@@ -386,9 +499,10 @@ Until step 2 nothing is sent, and the owner can go back from a new contract to
 another signature. The new contract is the way out when the contract on record is not the
 owner's (someone else finished a setup with the link first) or the key that
 made it is gone. The page keeps nothing of an earlier signature: the chain and
-the contract on record are the measure. An account the agent named itself
-(`PUT /wallet/v1/contract`) has its key handed over by no setup; the agent
-names it again.
+the contract on record are the measure. An account the agent named
+(`PUT /wallet/v1/contract`) is under the same rule as one a setup made, so
+the page hands its key over in the same way; the one it cannot is a `0s`
+address of a build the page does not know.
 
 ### An agent on a new machine
 
@@ -406,8 +520,8 @@ the seed of its key. Both come back without the old files:
    new key starts and the lost one ends with the same write, a few seconds
    after it; a policy that names no key brings the creation key back.
 3. The agent opens a setup with the new key and gives the owner the link; the
-   owner signs with the key that set the wallet up, and the agent collects the
-   same agent key (the subsection above).
+   owner signs with the key that set the wallet up, signs the hand-over, and
+   the agent collects the same agent key (the subsection above).
 
 The owner's `Bearer near:` signs the plain text `auth:<seed>:<timestamp>:@owner`
 with a full-access key of the owner account; it is not NEP-413, so a browser
@@ -422,22 +536,31 @@ carries only when the owner adds it.
 
 The page seals the owner's signature, not the agent's key: what it seals is
 the 64-byte NEP-413 signature followed by the 32-byte Ed25519 public key that
-made it, 96 bytes, to the agent's one-time X25519 key:
+made it, 96 bytes, to the agent's one-time X-Wing key
+(draft-connolly-cfrg-xwing-kem-06: ML-KEM-768 and X25519; a public key of
+1216 bytes):
 
 | Part | Bytes |
 |---|---|
-| format | `0x03` |
-| one-time public key of the sealing side | 32 |
+| format | `0x04` |
+| X-Wing ciphertext | 1120 |
 | AES-256-GCM ciphertext of the signature and its key, with its tag | 112 |
 
-An opener refuses any other first byte or length: a sealed seed is not taken.
+1233 bytes. An opener refuses any other first byte or length: a sealed seed
+is not taken, and the sealed input of a component is not a sealed agent key.
 
-The AES key is `HKDF-SHA256(shared secret, salt = empty, info = "outlayer:encryption-keys:v1:seal:kdf" ‖ one-time public key ‖ recipient public key)`,
-where the shared secret is X25519 of the two keys. The nonce is twelve zero
-bytes; the additional data is `outlayer:wallet-contract:agent-key:{wallet_id}`,
+The AES key is `HKDF-SHA256(X-Wing shared secret, salt = empty, info = "outlayer-custody-agent-seal-v1:" ‖ wallet_id)`.
+The nonce is twelve zero bytes: a key seals one message. The additional data
+is the byte `0x04` followed by `outlayer:wallet-contract:agent-key:{wallet_id}`,
 so a sealed key opens for its wallet only. Before it seals, the page verifies
 the signature itself over the message it built: a wallet that signs something
 other than standard NEP-413 is stopped on the owner's screen, not at the agent.
+
+The signature is the agent's key, and the API holds its sealed bytes until the
+agent collects them. X-Wing keeps them closed to whoever recorded them and
+later has a quantum computer: a passive recorder. An attacker active at the
+setup is in the threat model
+([ON_CHAIN_CUSTODY_THREAT_MODEL.md](ON_CHAIN_CUSTODY_THREAT_MODEL.md), 2.10).
 
 ## 5. An operation
 
@@ -449,11 +572,11 @@ is decoded or trusted as a request.
 | Step | Who | What |
 |---|---|---|
 | 1 | Agent | sends the operation, signed by its key, under an id of its own choice: `POST /wallet/contract/v1/operations` |
-| 2 | Enclave | reads the wallet contract from the chain: its code hash, its pair of keys, that it has no extension and accepts signatures; verifies the request against the agent's key in the pair |
+| 2 | Enclave | reads the wallet contract from the chain: its code hash, its pair of key hashes, that it has no extension and accepts signatures; takes the agent's public key the API recorded only when it hashes to the pair's first half, and verifies the request against it |
 | 3 | Enclave | reads the policy and checks that the owner account stored it; evaluates the operation; refuses here if the policy does; requires the approvers' signatures here if the policy asks for them |
 | 4 | Enclave | builds the request, hashes it, signs its half |
-| 5 | Agent | receives the request and the enclave's half; checks that the request is the operation it asked for; signs its half |
-| 6 | Working account | relays `w_execute_signed(msg, proof)` from the wallet's own NEAR account and pays the gas: `POST /wallet/contract/v1/operations/{id}/relay` |
+| 5 | Agent | receives the request and the enclave's half; verifies the half against the enclave's key hash it holds; checks that the request is the operation it asked for; signs its half |
+| 6 | Working account | the API joins the two halves into the proof and relays `w_execute_signed(msg, proof)` from the wallet's own NEAR account, which pays the gas: `POST /wallet/contract/v1/operations/{id}/relay` |
 | 7 | Wallet contract | checks that signatures are allowed, the chain id, the signer id, the nonce inside its validity window, and both signatures; executes |
 
 - **The agent signs last.** Its signature under a move exists only for a move
@@ -461,8 +584,19 @@ is decoded or trusted as a request.
   operation leaves no half of a move anywhere.
 - **The agent checks the request.** The enclave's half is over a request the
   enclave built. Before adding its own half the agent compares the request
-  with the operation it asked for: the signer, the receiver, the method, the
-  arguments and the amounts. With its half added the wallet contract executes
+  with the operation it asked for: the chain, the signer, the receiver, the
+  method, the arguments, the amounts and, for a move inside NEAR Intents, the
+  fixed gas (30 Tgas for `mt_transfer`, 80 Tgas for `ft_withdraw`); and it
+  signs only a request whose `created_at_ns` is not ahead of its own clock
+  and less than 600 seconds behind it. The enclave dates a request 60
+  seconds back, so an agent whose clock is more than a minute slow refuses
+  every request. The SDK's `messageIsFor` is that
+  check. An agent that makes the check itself also holds the answer to the
+  id it asked under, and writes the amounts of its operation as decimal
+  strings with no sign and no leading zero: the request carries the number,
+  so another spelling is prepared, counted, and then fails the comparison.
+  It signs one request per operation id: the hash it signed under an id is
+  kept, and another request under the same id is refused. With its half added the wallet contract executes
   the request, so the agent's check is what makes its signature mean the
   operation it asked for. For a swap or a withdrawal to another chain the
   receiver is a 1Click deposit address, so the agent reads that address at
@@ -525,7 +659,7 @@ token's own for a token. A token is its id inside NEAR Intents
 | `relayed` | the transaction `tx_hash` was sent and its outcome is not recorded | reads the operation; the read settles it |
 | `success` | the request executed on chain. For a swap or a withdrawal to another chain it says the input reached 1Click's deposit address; `route_status` on a read follows the route | — |
 | `failed` | the chain refused; `result` carries the chain's failure | reads the failure; the same thing again is another operation under another id, taken once the request's time has ended ([section 7](#7-limits-and-usage)) |
-| `closed` | ended with nothing sent, for `reason`: the vote was rejected or expired, an approval was not used within its 24 hours, a prepared request was not relayed within ten minutes, its transaction never reached the chain in that time, or the node refused it three times | reads the reason; the same thing again is another operation under another id. After a close that came once the enclave's half was handed out, that id is taken once the request's time has ended ([section 7](#7-limits-and-usage)) |
+| `closed` | ended with nothing sent, for `reason`: the vote was rejected or expired, an approval was not used within its 24 hours, a prepared request was not relayed within its ten minutes, its transaction was not on chain fifteen minutes after the request was made, the node refused it three times, or it was refused when it was prepared after its approval | reads the reason; the same thing again is another operation under another id. After a close that came once the enclave's half was handed out, that id is taken once the request's time has ended ([section 7](#7-limits-and-usage)) |
 
 ### The agent's signed request
 
@@ -536,14 +670,15 @@ The operation routes take no API key. Each request carries four headers:
 | `x-agent-account` | the wallet contract's account |
 | `x-agent-timestamp` | Unix seconds, within 120 seconds of the server's clock |
 | `x-agent-nonce` | 16 bytes in lowercase hex, the agent's choice; each request is taken once |
-| `x-agent-signature` | 64 bytes in lowercase hex: the agent key's Ed25519 signature |
+| `x-agent-signature` | 3309 bytes in standard base64 with padding (4412 characters): the agent key's ML-DSA-65 signature |
 
 The signature covers the method, the path and the body
 ([section 12](#12-byte-formats)), so a request signed for one route is not
 taken by another. A request not signed by the agent's key of the wallet
 contract it names, or with a timestamp outside the window, answers
 `401 invalid_signature`; so does an account that is no wallet's wallet
-contract. A nonce seen before answers `409 conflict`.
+contract. A nonce seen before answers `409 conflict`. A proxy or a client library with a
+limit on the size of one header has to let 4412 characters through.
 
 ### `POST /wallet/contract/v1/operations`
 
@@ -566,13 +701,15 @@ contract. A nonce seen before answers `409 conflict`.
       "action": { "action": "transfer", "amount": "1000000000000000000000000" }
     }
   },
-  "tee_half": "<64 bytes in hex>"
+  "tee_half": { "public_key": "<1952 bytes in base64>", "signature": "<3309 bytes in base64>" }
 }
 ```
 
 `request_hash` is the hash of the operation: what approvers sign, and what a
 later request under the same id is compared with. It is not the hash of
-`message`. A swap or a withdrawal to another chain also carries `quote`:
+`message`: the agent computes that one itself ([section 12](#12-byte-formats)).
+`tee_half` is the enclave's half: its public key, which the agent takes only
+when it hashes to the enclave's key hash of the setup, and its signature. A swap or a withdrawal to another chain also carries `quote`:
 `amount_in`, `amount_out`, `min_amount_out`, `deadline`, `time_estimate`.
 
 | Refusal | Meaning |
@@ -583,23 +720,28 @@ later request under the same id is compared with. It is not the hash of
 | `401 invalid_signature` | the request is not the agent's |
 | `403 policy_denied` | the policy, or the enclave judging the same operation again, refuses it; `message` says why |
 | `403 wallet_frozen` | the wallet is frozen |
-| `403 wallet_contract_refused` | the enclave does not serve the account as this wallet's wallet contract: it runs no approved build, has an extension, has signatures switched off, or its pair does not hold this wallet's key; `message` says which |
+| `403 wallet_contract_refused` | the enclave does not serve the account as this wallet's wallet contract: it runs no approved build, has an extension, has signatures switched off, or its pair does not hold the hash of this wallet's enclave key; `message` says which |
 | `409 conflict` | the nonce was taken, or the `id` was used for another content |
 | `409 wallet_busy` | another operation is using this wallet; one operation of a wallet runs at a time |
-| `409 conflict` (votes) | 20 operations of this wallet already wait for the approvers; one is decided or closes before another is asked for |
+| `409 conflict` (votes) | 20 operations of this wallet already wait for the approvers; one is decided or closes before another is asked for. An operation whose vote ended is closed when the agent asks for it again or lists its operations |
 | `409 operation_waiting` | another operation of this wallet was handed the enclave's half, did not succeed, and is within its ten minutes and 30 seconds more; `waiting_operation_id` names it ([section 7](#7-limits-and-usage)) |
 | `429 rate_limited` | too many quotes for this wallet; try later |
+| `503 upstream_unavailable` | a swap or a withdrawal to another chain whose quote could not be counted against the wallet's budget; nothing was prepared |
 | `429 operation_limit_reached` | the wallet's counted ceiling on operations is reached |
 
-A refusal creates no operation under the id.
+A refusal creates no operation under the id. An operation that waited for
+approvers has one already, and an approval is used once: refused when it is
+prepared after the votes, the operation is `closed`, and the same thing again
+is another operation under another id, with a vote of its own.
 
 ### `POST /wallet/contract/v1/operations/{id}/relay`
 
 ```json
-{ "agent_half": "<64 bytes in hex>" }
+{ "agent_half": { "public_key": "<1952 bytes in base64>", "signature": "<3309 bytes in base64>" } }
 ```
 
-The half is verified against the agent's key and joined with the enclave's.
+The body is about 7 KB. The half is verified against the agent's key hash and
+joined with the enclave's into the proof, 14113 characters.
 The enclave reads the wallet contract from the chain again, verifies the proof
 for the request, and signs the transaction with the wallet's own NEAR key: one
 call of `w_execute_signed` on the wallet contract with 300 Tgas and no deposit;
@@ -608,9 +750,16 @@ chain settled it: `success`, or `failed` with the chain's failure in `result`.
 A transaction whose outcome did not come back leaves the operation `relayed`
 with its `tx_hash`.
 
+A send the node did not take leaves the operation waiting for its half:
+`402 wallet_underfunded` when the working account cannot pay it (fund it and
+relay again), `422 tx_rejected_by_node` otherwise. The fourth send after
+three such refusals closes the operation.
+
 An operation that is not `awaiting_signature` is answered as it stands, and
-nothing is sent. An `agent_half` that is not the agent's signature over this
-operation's request answers `401 invalid_signature`.
+nothing is sent. An `agent_half` that is not a half (another field, base64
+without padding, another length) answers `400 bad_request`; one whose key is
+not the agent's, or whose signature is not over this operation's request,
+answers `401 invalid_signature`.
 
 ### `GET /wallet/contract/v1/operations/{id}`
 
@@ -654,14 +803,24 @@ operation, with amounts below the policy's threshold passing without one.
   (`reject:…` for a reject), where `valid_until` is the approval's
   `expires_at` in unix seconds, as `GET /wallet/v1/approval/{id}` answers it.
   The enclave counts no vote at or after `valid_until`, by its host-supplied
-  clock, nor one whose `valid_until` lies more than 24 hours and 5 minutes
-  ahead, so a vote cannot be used once its approval has ended. An approver's
+  clock, nor one whose `valid_until` lies more than 24 hours ahead, so a vote cannot be used once its approval has ended. An approver's
   tool signs only a `valid_until` that equals `expires_at` and lies within
   that bound: a vote for a later end is one the API could hold back and use in
   that end's last day.
 
 ## 7. Limits and usage
 
+- **A wallet with no policy works.** The policy is the wallet's, the same for
+  the working account and the wallet contract, and a wallet that has none is
+  judged as its working account is: every kind a wallet contract does is
+  allowed, with no limit and no approver, a swap and a withdrawal to another
+  chain included. The owner adds rules as the funds grow: a policy, then
+  limits, then approvers. A policy judges what is asked after it is stored:
+  what the agent set up on another contract before (an approval of a token or
+  an NFT to someone, a role, a delegate) is that contract's record and stays,
+  and a freeze does not undo it. The owner looks at what the account has
+  granted before funding it. Three things no policy opens: a call to a NEAR
+  Intents contract, to the keystore DAO, and to the OutLayer contract.
 - **The limits are the wallet's.** The policy's limits per transaction, hour,
   day and month count one set of counters for the working account and the
   wallet contract together.
@@ -671,8 +830,18 @@ operation, with amounts below the policy's threshold passing without one.
   never relayed, and not when it fails on chain.
 - A `transfer` counts its `amount` and a `call` its `deposit` under `native`;
   every other kind counts its input amount under its token.
-- **A prepared request that is not relayed within ten minutes is closed.** The
-  wallet contract accepts a request for ten minutes from its `created_at_ns`.
+- **A `call` is judged by where it goes and by the NEAR it attaches.** The
+  policy reads its receiver and its `deposit`; the method and the arguments
+  are the called contract's. An `ft_transfer` on a token contract attaches
+  one yoctoNEAR whatever amount it names, so a token the wallet contract
+  holds on a token contract directly (not inside NEAR Intents) moves under
+  the `call` kind, past `allowed_tokens` and the amount limits. What bounds
+  a `call` is whether the kind is allowed at all, the address list on its
+  receiver, and the approvers: a `call` never runs on `auto_up_to` alone.
+  Tokens inside NEAR Intents move only by the kinds that carry their amount.
+- **A prepared request that is not relayed within its ten minutes is closed.** The
+  wallet contract accepts a request for ten minutes from its `created_at_ns`,
+  which the enclave sets 60 seconds back: nine minutes from the answer.
 - **A wallet has one prepared request at a time.** While another operation
   of the wallet was handed the enclave's half, did not succeed, and is within
   its ten minutes (and 30 seconds more, for the chain's clock), a new id is
@@ -703,9 +872,11 @@ operation, with amounts below the policy's threshold passing without one.
   the 300 Tgas the relay attaches at the highest gas price the transaction can
   meet, ten times the current one: 0.3 NEAR at today's 0.0001 NEAR per Tgas, on
   both networks. That 0.3 NEAR is checked, not spent. A relay of a transfer
-  burns about 0.0004 NEAR; a call burns more, at most 0.03 NEAR when it uses all
-  300 Tgas. With 0.5 NEAR the 0.2 above the check pays for some 500 transfers,
-  and for at least six relays that burn everything. Top the account up to 0.5
+  burns under 6 Tgas in the wallet contract, 0.0006 NEAR, with both signatures
+  verified (the ceiling the contract's tests hold it to); a call burns
+  more, at most 0.03 NEAR when it uses all 300 Tgas. With 0.5 NEAR the 0.2
+  above the check pays for about 300 transfers, and for at least six relays
+  that burn everything. Top the account up to 0.5
   once it is under 0.35 NEAR, rather than at a refusal: a relay the account
   cannot cover answers `402 wallet_underfunded` with its balance and the cost.
 
@@ -754,7 +925,7 @@ on each call.
 - Before the program is given the name, the worker asks the enclave. The
   enclave confirms that the caller is the NEAR account of the wallet and that
   the claimed account, read from the chain, is a wallet contract with that
-  wallet's enclave key in its pair. A job that fails this is refused; it is
+  wallet's enclave key hash in its pair. A job that fails this is refused; it is
   never run under the caller's own name in its place.
 
 The flag changes a name. It gives the program no signature of the wallet
@@ -785,8 +956,12 @@ signature. After the exit the owner holds both keys of each wallet contract.
 
 `customer-recovery wallet-contract` does the last three steps: it prints the
 agent-key request for the owner key to sign, derives the pair, and builds a
-request with both halves as the arguments of `w_execute_signed` together with
-the near-cli command that sends it. It talks to no service and to no chain.
+request with both halves. The arguments of `w_execute_signed` carry a proof
+of 14113 characters, so it writes them to a new file (`--args-file`) and
+prints the near-cli command that reads the file (`file-args`), signed by the
+account `--sign-as` names; `--expect-public-key` holds the derived pair to
+the contract's `w_public_key` before anything is written. It talks to no
+service and to no chain.
 The commands and the moves they build:
 [scripts/customer-recovery/README.md](../scripts/customer-recovery/README.md#a-wallet-contract-after-an-exit).
 
@@ -802,7 +977,11 @@ The commands and the moves they build:
   set up without a way out.
 - The pair of a wallet contract is set once, when it is installed, and both
   keys are derived for the owner and the wallet: the same wallet always has
-  the same pair. Another agent key is another agent: a new OutLayer wallet
+  the same pair. Every key of an owner's wallet comes from the owner's master,
+  so a root belongs to the owner's generation: a wallet under another root is
+  a wallet of the owner's next generation, with a new wallet contract and the
+  same agent key, and the funds move there by ordinary operations under the
+  policy. Another agent key is another agent: a new OutLayer wallet
   with a wallet contract on another account. The owner moves the assets there
   with their key of the old account, or through the exit where the keys were
   removed.
@@ -815,24 +994,65 @@ The commands and the moves they build:
 |---|---|
 | The enclave (memory read) | the enclave's key. No signature of the agent, so no move out of a wallet contract; and no move signed by the agent that the policy did not pass, since the agent signs last. What lies on the working account is under the enclave's key |
 | OutLayer's governance: a hostile build, a hostile upgrade of OutLayer's own contracts | the enclave's key, and still no move out of a wallet contract without the agent's signature. No contract OutLayer can change is on the path of the funds in a wallet contract |
-| The coordinator (the API in front of the enclave) | no move of its own and no request in the agent's name: the enclave verifies the agent's signature and reads the wallet contract itself. The agent checks the request before it signs, and the 1Click deposit address of a swap or a withdrawal to another chain at 1Click itself. At a setup the page seals the owner's signature to the key in the link, the agent checks it and derives its key itself, and the page and the agent take the enclave's key only with a statement of a keystore the DAO approved. The coordinator supplies the request's nonce and the counters of what was spent |
+| The coordinator (the API in front of the enclave) | no move of its own and no request in the agent's name: the enclave verifies the agent's signature and reads the wallet contract itself. The agent checks the request before it signs, and the 1Click deposit address of a swap or a withdrawal to another chain at 1Click itself. At a setup the page seals the owner's signature to the key whose hash is in the link, the agent checks it and derives its key itself, and the page and the agent take the enclave's key hash only with a statement of a keystore the DAO approved. The coordinator supplies the request's nonce and the counters of what was spent |
 | The agent's machine | the agent's key. Every operation still passes the enclave's policy; the owner freezes the wallet, sets up another agent on another account and moves the assets there. Under a lock the owner cannot lift that freeze alone: the approvers' quorum lifts it with a policy write that carries `unfreeze`, and the assets move after that |
 | A prompt injection into the agent | an operation request, which the enclave judges by the policy |
 | The owner account's key | the agent's key, by the setup's signature. Under a lock: what the policy allows as it stands. A change of policy, lifting the owner's freeze and an exit need the approvers, and the owner's account is not one of them. An approver account that holds the owner's key votes with the thief. The owner freezes at once; the thief can freeze again, which leaves the funds safe but stuck. If the thief removes the owner's keys first, there is no brake. Without a lock the owner's key is the whole authority (threat model, section 2.8) |
 | An access key of the wallet contract's account, where the owner kept one | everything on that account, at once: the key is above the contract, and neither the policy nor its lock applies |
-| A setup token | the right to name this wallet's wallet contract once, within 24 hours: the owner's account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build, always with this wallet's enclave key in its pair. A holder who finishes first with a `0s` contract of their own agent key acts as the agent, within the owner's policy, until the owner finishes a new setup: on the page, a new wallet contract for the owner's own key (section 4). The token ends when the setup is finished and says so after; the agent collects no setup whose seal is not the owner's signature. The sealed signature opens with the agent's one-time key alone |
+| A setup token, or the wallet's API key, which opens a setup and so holds its token | the right to name this wallet's wallet contract once, within 24 hours: the owner's account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build, always with the hash of this wallet's enclave key in its pair. A holder who finishes first with a `0s` contract of their own agent key acts as the agent, within the owner's policy, until the owner finishes a new setup: on the page, a new wallet contract for the owner's own key (section 4). The token ends when the setup is finished and says so after; the agent collects no setup whose seal is not the owner's signature. The sealed signature opens with the agent's one-time key alone |
 | NEAR MPC | the enclave's key, through the master; not the agent's, which comes from the owner's own signature. No move out of a wallet contract |
+| A quantum computer | the enclave's key: under the root `ckd-bls12-381:0` the owner's master comes from a derivation on an elliptic curve, which such a computer inverts. Not the agent's signature, so no move out of a wallet contract. With the enclave's key the owner's policy is no barrier, so whoever also holds the agent's key moves everything (below) |
+
+### Post-quantum signatures
+
+Every move out of an agent's wallet contract needs a post-quantum (ML-DSA-65)
+signature of the agent's key; a quantum computer that breaks the enclave's key
+still moves nothing. The enclave's signature is ML-DSA-65 as well, but its key
+is derived under the root `ckd-bls12-381:0`, which a quantum computer
+computes: against it the enclave's half is no barrier, and the agent's half is
+the one that holds.
+
+That holds under these conditions:
+
+- **The account has no access key**: a `0s` account, or a sub-account the
+  setup made. A NEAR access key of the account is above the contract, and the
+  owner's own keys are Ed25519.
+- **The owner's signature that makes the agent's key has not leaked.** It is
+  sent nowhere but sealed with X-Wing to the agent. A quantum computer that
+  breaks the owner's Ed25519 key does not remake it: the attacker learns the
+  key's scalar, while the signature's nonce comes from a prefix (the second
+  half of SHA-512 of the key's seed, RFC 8032) that the scalar does not give.
+  A signature forged with the scalar has another nonce and makes another
+  agent key, whose hash is not in the contract.
+- **The agent keeps its seed outside OutLayer.** The API never holds it
+  unsealed, and drops the sealed signature once the agent collected it.
+- **A swap or a withdrawal to another chain** sends its input to a deposit
+  address the agent reads at 1Click over TLS, which is not post-quantum: an
+  attacker who breaks that connection and the enclave's key can have the
+  agent sign a move to an address of their own.
+
+Until NEAR MPC offers a domain a quantum computer does not invert, the
+enclave's key is computable by one. Against such an attacker the owner's
+policy does not limit an agent whose own key is also theirs.
 
 ## 12. Byte formats
 
 One implementation of each format is in the `custody-core` crate of
 [shared-tee-helpers](https://github.com/out-layer/shared-tee-helpers); the
-enclave, the API and the owner's recovery tool build on it. Its `vectors/`
-directory holds test vectors: `messages.json`, `halves.json`, `keys.json`,
-`agent_request.json`, `deterministic.json`. The contract's two-key standard
-(`contracts/wallet/signatures/two-key`) carries the same `halves.json`. An
-implementation that signs for a wallet contract checks itself against these
-files.
+enclave, the API, the CLI and the owner's recovery tool build on it. Its
+`vectors/` directory holds test vectors: `messages.json`, `proofs.json`,
+`keys.json`, `agent_request.json`, `deterministic.json`, `statement.json`,
+`seal.json`, `nep413_agent_key_vector.json`. The contract's standard
+(`contracts/wallet/signatures/two-key-ml-dsa-65`) carries the same
+`proofs.json`. An implementation that signs for a wallet contract checks
+itself against these files. Their signatures are deterministic (FIPS 204 with
+32 zero bytes of randomness); a hedged signature verifies as well and has
+other bytes.
+
+Libraries that reproduce the vectors byte for byte: Rust `ml-dsa` 0.1.2,
+`@noble/post-quantum` 0.7.1, OpenSSL 3.5 and later, Python `dilithium-py`.
+Python `cryptography` 51 makes the same key from the seed and signs hedged
+only.
 
 ### The request and its hash
 
@@ -871,23 +1091,29 @@ JSON form, the argument `msg` of `w_execute_signed`, is built from it by
 
 | Value | Bytes |
 |---|---|
-| Agent's half | the agent key's Ed25519 signature over `"NEAR_WALLET_TWO_KEY/V1/AGENT" ‖ hash` |
-| Enclave's half | the enclave key's Ed25519 signature over `"NEAR_WALLET_TWO_KEY/V1/TEE" ‖ hash` |
-| Proof (`w_execute_signed(msg, proof)`) | `agent half ‖ enclave half`, 256 characters of lowercase hex |
-| Public key (`w_public_key()`, `w_init(public_key)`) | `agent ‖ tee`, 128 characters of lowercase hex |
+| `hash(key)` | `SHA3-256("near:ml-dsa-65-pubkey-hash:v1" ‖ public key)`, 32 bytes |
+| Agent's signature | the agent key's ML-DSA-65 signature over `"NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/AGENT" ‖ hash`, with an empty context |
+| Enclave's signature | the enclave key's ML-DSA-65 signature over `"NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/TEE" ‖ hash`, with an empty context |
+| A half | `{"public_key":"<base64>","signature":"<base64>"}`: the 1952-byte key and the 3309-byte signature, standard base64 with padding |
+| Proof (`w_execute_signed(msg, proof)`) | the text `{"agent":<half>,"tee":<half>}`, 14113 characters |
+| Public key (`w_public_key()`, `w_init(public_key)`) | `hash(agent) ‖ hash(tee)`, 128 characters of lowercase hex |
 
-Any other form of the public key or of the proof is refused by the contract:
-another length, an uppercase character, a separator. A pair of equal keys and
-a key of low order are refused, at initialization and at verification.
+A proof has one text: compact JSON, `agent` then `tee`, `public_key` then
+`signature`. Any other text is refused by the contract: whitespace, another
+order of fields, another field, base64 without padding, another length. A half
+is refused when its public key does not hash to that role's half of the pair.
+A pair of equal hashes is refused, at initialization and at verification. Any
+other form of the public key is refused: another length, an uppercase
+character, a separator.
 
 ### The agent's signed HTTPS request
 
-The agent's key signs the ASCII text `OUTLAYER_AGENT_REQUEST/V1` followed by
+The agent's key signs (ML-DSA-65, empty context) the ASCII text `OUTLAYER_AGENT_REQUEST/V2` followed by
 the Borsh encoding of, in this order:
 
 1. the account (string): the value of `x-agent-account`;
 2. the method (string), in capitals: `POST` or `GET`;
-3. the path (string), with its query, as sent;
+3. the path (string): exactly the route's path; these routes take no query;
 4. the SHA-256 of the body as sent (32 bytes); of the empty string when there
    is no body;
 5. the timestamp (`u64`): the value of `x-agent-timestamp`;
@@ -907,8 +1133,18 @@ Wallet: {wallet_id}
 ```
 
 for the recipient `outlayer-agent-key` with the 32-byte nonce
-`outlayer/agent-key/v1/nonce` padded with five zero bytes. The agent key's
-seed is `HMAC-SHA256(key = "outlayer/agent-key/v1", signature ‖ message)`.
+`outlayer/agent-key/v2/nonce` padded with five zero bytes. The agent key's
+32-byte seed is `HMAC-SHA256(key = "outlayer/agent-key/v2", signature ‖ message)`,
+and the key is the ML-DSA-65 key of that seed. `nep413_agent_key_vector.json`
+holds one signature with its seed and key hash.
+
+### The enclave's key
+
+The enclave key's 32-byte seed is
+`HMAC-SHA256(key = owner master, "wallet-contract:ml-dsa-65:{wallet_id}")`,
+and the key is the ML-DSA-65 key of that seed. A wallet id holds no `:`, so
+the string names one wallet and one algorithm. `keys.json` holds a master, a
+wallet id and the key hash that follows.
 
 ### The `0s` address
 
@@ -922,8 +1158,8 @@ Keccak padding, not SHA3-256) of the Borsh encoding of the contract's
 1. `00`: the version, `V1`;
 2. `00`, then the 32 bytes of the build's code hash: the code, by hash. The
    published build is
-   `4b5158b0d1e911e86575ec7aa3cd07d5df23b5aa5572544aa981b5e154eb6771`
-   (`651XC7DH8J4Xczf8JKXH9pyveBY8ZuNCfy5HZ3SvuSiL` in base58);
+   `643492638ab7a0ff336f28dec2e9cfb03070104365f7f6646ffe32d3730a1076`
+   (`7kAGM1qsPXaU2dL7vaUxwM3K4UhHmsq68HPtpbuUvga9` in base58);
 3. `01000000`: the data has one entry;
 4. `00000000`: its key is empty;
 5. `5d000000`: its value is the 93 bytes of the state.
@@ -932,7 +1168,7 @@ The state, `State::new(pair)`, 93 bytes:
 
 1. `01`: signatures on;
 2. `00000000`: the subwallet id (`u32`);
-3. the agent's public key (32 bytes), then the enclave's (32 bytes);
+3. the hash of the agent's public key (32 bytes), then the hash of the enclave's (32 bytes);
 4. `100e0000`: the timeout, 3600 seconds (`u32`);
 5. eight zero bytes: `last_cleaned_at` (`u64`);
 6. twelve zero bytes: no old nonces, no current nonces, no extension (three
@@ -940,7 +1176,7 @@ The state, `State::new(pair)`, 93 bytes:
 
 The address commits to the build and to the whole first state, so an account
 at it runs that build with that pair and nothing else. `deterministic.json`
-holds the state, the `StateInit` and the address of three pairs.
+holds the state, the `StateInit` and the address of its cases.
 
 ## 13. Operator configuration
 
@@ -957,13 +1193,16 @@ keystore route that reads the chain or derives a key:
 
 | Keystore route | Asked by | Does |
 |---|---|---|
-| `/wallet/contract/key` | coordinator | the enclave's public key of a wallet's wallet contract, with a statement over it signed by the keystore's registration key |
-| `/wallet/contract/prepare` | coordinator | admits the wallet contract, verifies the agent's request, judges the operation by the owner's policy against the wallet's usage (the coordinator's whole usage document, or nothing is judged), builds the request and signs the enclave's half |
+| `/wallet/contract/key` | coordinator | the hash of the enclave's key of a wallet's wallet contract, with its standard and root, and a statement over them signed by the keystore's registration key |
+| `/wallet/contract/prepare` | coordinator | admits the wallet contract, holds the agent's public key to its hash in the pair, verifies the agent's request, judges the operation by the owner's policy against the wallet's usage (the coordinator's whole usage document, or nothing is judged), builds the request and signs the enclave's half |
 | `/wallet/contract/relay` | coordinator | admits the wallet contract, verifies the proof, signs the relaying transaction with the wallet's NEAR key |
 | `/wallet/contract/identity` | worker | whether a caller's wallet is the one an account is the wallet contract of |
 
 An account is admitted as a wallet's wallet contract when, as the chain
-answers at the moment of the request, it runs an approved build, has no
-extension, accepts signatures, and holds a pair whose second key is this
-wallet's enclave key. The account's own access keys and its balance are the
+answers at the moment of the request, it runs an approved build whose
+standard the keystore knows, has no extension, accepts signatures, and holds a
+pair whose second half is the hash of this wallet's enclave key. A build the
+DAO approved that is not in the keystore's own table is refused before
+any of its methods is called: the table says what a build's bytes mean, the DAO says that
+it may be used. The account's own access keys and its balance are the
 owner's and are not looked at.

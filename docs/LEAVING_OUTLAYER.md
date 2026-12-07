@@ -110,7 +110,7 @@ outlayer vault initiate-unilateral-recovery vault.alice.near
 
 # 3. Generate the key that will own the vault, then hand the vault to it.
 mkdir -m 700 -p ~/.outlayer-recovery
-"$BIN" generate-key > ~/.outlayer-recovery/vault.alice.near.json
+"$BIN" generate-key --key-file ~/.outlayer-recovery/vault.alice.near.json
 outlayer vault finalize-recovery vault.alice.near \
   "$(jq -r .public_key ~/.outlayer-recovery/vault.alice.near.json)"
 
@@ -118,10 +118,12 @@ outlayer vault finalize-recovery vault.alice.near \
 VAULT_PRIVATE_KEY=$(jq -r .private_key ~/.outlayer-recovery/vault.alice.near.json) \
 MPC_PUBLIC_KEY='bls12381g2:...' \
   "$BIN" --vault-id vault.alice.near --from-chain \
+    --master-file ~/.outlayer-recovery/vault.alice.near.master \
     --rpc-url https://rpc.mainnet.fastnear.com \
     --mpc-contract v1.signer \
     --nearblocks-url https://api.nearblocks.io
-# stdout ends with: master_hex=<64 hex chars>
+# the master is now in that file (mode 0600); it is not printed
+export CUSTOMER_RECOVERY_MASTER="$(cat ~/.outlayer-recovery/vault.alice.near.master)"
 ```
 
 The rest (re-deriving wallets, decrypting secrets) is local.
@@ -194,12 +196,11 @@ vault stays locked) and you start again at A.2.
 ```bash
 mkdir -m 700 -p ~/.outlayer-recovery
 ./scripts/customer-recovery/target/release/customer-recovery generate-key \
-    > ~/.outlayer-recovery/vault.alice.near.json
-chmod 600 ~/.outlayer-recovery/vault.alice.near.json
+    --key-file ~/.outlayer-recovery/vault.alice.near.json
 ```
 
-The output is `{public_key, private_key}` JSON in the format
-`near-cli-rs` uses. This keypair becomes the **only** full-access key
+The file (new, mode 0600) holds `{public_key, private_key}` JSON in the format
+`near-cli-rs` uses; the private key is not printed. This keypair becomes the **only** full-access key
 on the vault. Back the file up offline immediately: losing it after
 finalize means losing the vault.
 
@@ -256,24 +257,26 @@ export MPC_PUBLIC_KEY='bls12381g2:...'   # from step 5 of "What you need to keep
 ./scripts/customer-recovery/target/release/customer-recovery \
     --vault-id vault.alice.near \
     --from-chain \
+    --master-file ~/.outlayer-recovery/vault.alice.near.master \
     --rpc-url https://rpc.mainnet.fastnear.com \
     --mpc-contract v1.signer \
     --nearblocks-url https://api.nearblocks.io
 unset VAULT_PRIVATE_KEY
+export CUSTOMER_RECOVERY_MASTER="$(cat ~/.outlayer-recovery/vault.alice.near.master)"
 ```
 
 The tool's defaults are testnet (`v1.signer-prod.testnet`,
 `rpc.testnet.fastnear.com`, `api-testnet.nearblocks.io`); pass the
 mainnet values as above. `--mpc-domain-id` defaults to `2`.
 
-What `--from-chain` does: reads the vault's 20 most recent
-transactions from NEARblocks, takes the newest one signed by the vault
+What `--from-chain` does: reads the vault's transactions from NEARblocks,
+newest first, 25 to a page for up to 20 pages, takes the newest successful one signed by the vault
 that calls `request_master` (or `request_app_private_key`), and reads
 `request.derivation_path` from its arguments. The path is
 `hex(HMAC-SHA256(default_master, "secret-path:vault-master:<vault_id>"))`
 — unguessable before the keystore's first derivation, public in that
-transaction afterwards. If auto-discovery finds nothing (more than 20
-newer transactions, or the indexer is unavailable), pass
+transaction afterwards. If auto-discovery finds nothing (the transaction is further back than the
+pages it reads, or the indexer is unavailable), pass
 `--derivation-path` yourself; see
 [`scripts/customer-recovery/README.md`](../scripts/customer-recovery/README.md#auto-discovery-of-derivation_path).
 
@@ -285,11 +288,9 @@ fresh ephemeral BLS12-381 key, verifies it with a pairing check against
 master. MPC binds the result to `(vault account, derivation_path)`, so
 this is the same master the keystore obtained through `request_master`.
 
-Output ends with:
-
-```
-master_hex=<64 hex chars>
-```
+The master is written, in hex, to the file of `--master-file` (a new file,
+mode 0600) and is not printed. The commands below read it from
+`CUSTOMER_RECOVERY_MASTER`.
 
 **Save the master.** Anyone who has it can derive every wallet key and
 decrypt every secret of the vault.
@@ -304,12 +305,13 @@ For every wallet you minted under the vault:
 
 ```bash
 ./scripts/customer-recovery/target/release/customer-recovery derive-wallet-key \
-    --master "$MASTER_HEX" \
     --wallet-id "<the UUID you saved at registration>" \
-    --chain all
+    --chain all \
+    --keys-file ~/.outlayer-recovery/<wallet id>.keys.json
 ```
 
-Output is JSON, one entry per key:
+The file of `--keys-file` (new, mode 0600) is JSON, one entry per key; what is
+printed is the same without the `private_key` fields:
 
 ```json
 {
@@ -355,7 +357,7 @@ same key.
   created; `--checks <n>` derives the first n. The same key was given
   to the check's recipient, who can claim it first.
 
-Without `--chain`, `--sub-path` or `--checks`, the tool prints the NEAR
+Without `--chain`, `--sub-path` or `--checks`, the tool derives the NEAR
 key alone, as `{wallet_id, near_address, public_key, private_key}`.
 
 The NEAR `address` MUST equal the `near_account_id` the coordinator
@@ -364,12 +366,18 @@ returned at registration, and every other address the one `GET
 differs, the derivation recipe and the keystore have diverged — file a
 bug.
 
-You can now sign any NEAR transaction as that wallet:
+You can now sign any NEAR transaction as that wallet. near-cli takes the key
+from its own credentials directory, so it is on no command line: derive the
+NEAR key alone to a file, and make near-cli's key file from it.
 
 ```bash
+customer-recovery derive-wallet-key --wallet-id "<wallet id>" \
+    --keys-file ~/.outlayer-recovery/<wallet id>.near.json
+mkdir -m 700 -p ~/.near-credentials/mainnet
+( umask 077; jq --arg a "<near address>" '{account_id: $a, public_key, private_key}' \
+    ~/.outlayer-recovery/<wallet id>.near.json > ~/.near-credentials/mainnet/<near address>.json )
 near tokens "<near address>" send-near alice.near '0.01 NEAR' \
-    network-config mainnet \
-    sign-with-plaintext-private-key 'ed25519:...' send
+    network-config mainnet sign-with-keychain send
 ```
 
 Balances held for the wallet in other contracts (for example
@@ -395,7 +403,6 @@ CIPHERTEXT=$(curl -s https://rpc.mainnet.fastnear.com -X POST \
 
 # 2. Decrypt with the recovered master and the accessor's seed.
 ./scripts/customer-recovery/target/release/customer-recovery decrypt-secret \
-    --master "$MASTER_HEX" \
     --seed 'project:alice.near/my-project:alice.near' \
     --ciphertext-base64 "$CIPHERTEXT"
 ```

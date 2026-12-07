@@ -39,16 +39,23 @@ at its word:
 
 - **One more signing standard.** The contract is built so that "additional
   variants can be implemented by anyone", each deployed as its own global
-  contract. Agent On-chain custody adds one: `wallet-two-key`
-  ([`contracts/wallet/signatures/two-key`](https://github.com/out-layer/intents/tree/onchain-custody/contracts/wallet/signatures/two-key)),
+  contract. Agent On-chain custody adds one: `wallet-two-key-ml-dsa-65`
+  ([`contracts/wallet/signatures/two-key-ml-dsa-65`](https://github.com/out-layer/intents/tree/onchain-custody/contracts/wallet/signatures/two-key-ml-dsa-65)),
   an implementation of `SignatureSchema` behind the `wallet!` macro. Its
-  public key is the pair `A ‖ E` of two Ed25519 keys; its proof is two
-  signatures over the request's hash, the agent's under the prefix
-  `NEAR_WALLET_TWO_KEY/V1/AGENT` and the enclave's under
-  `NEAR_WALLET_TWO_KEY/V1/TEE`. A signature of one role is never valid for the
-  other, and a pair with equal or weak keys is refused. It is about two
-  hundred lines of signature verification with no state, no clock and no
-  queue: the whole of what a reviewer reads beyond the core.
+  public key is the pair `hash(A) ‖ hash(E)` of two ML-DSA-65 keys, each
+  hashed as NEAR hashes an ML-DSA-65 access key (NEP-645); its proof is two
+  signatures over the request's hash, each beside its public key, the agent's
+  under the prefix `NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/AGENT` and the enclave's
+  under `NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/TEE`, verified by the chain's own
+  `ml_dsa_verify`. A signature of one role is never valid for the other, a key
+  is taken only when it hashes to its half of the pair, and a pair of equal
+  hashes is refused. It is signature verification with no state, no clock and
+  no queue: the whole of what a reviewer reads beyond the core.
+- **Post-quantum signatures.** ML-DSA-65 (FIPS 204) is the signature NEAR
+  itself takes for an access key. Every move out of the wallet contract needs
+  one by the agent's key, so a quantum computer that breaks the enclave's key
+  still moves nothing; the conditions are in
+  [ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md#post-quantum-signatures).
 - **A public key that cannot be changed.** The wallet contract fixes its
   public key at the first initialization. With the pair as that key, on an account
   with no access key, "both must sign" is a permanent rule of the account,
@@ -93,14 +100,15 @@ upgrade.
 
 | Key | Where it comes from | Who can make it |
 |---|---|---|
-| A, the agent's | one NEP-413 signature of the owner's full-access key over a fixed message that names the owner and the wallet; the key's seed is an HMAC of that signature | the owner, in their own wallet, at any time, with the same key of their account that signed at setup. The enclave never sees it |
-| E, the enclave's | derived inside the enclave from the owner's master and the wallet's id, at the moment of signing; kept only in the enclave's memory | the enclave; the owner after an exit |
+| A, the agent's | an ML-DSA-65 key. One NEP-413 signature of the owner's full-access key over a fixed message that names the owner and the wallet; the key's seed is an HMAC of that signature | the owner, in their own wallet, at any time, with the same key of their account that signed at setup. The enclave never sees it |
+| E, the enclave's | an ML-DSA-65 key, derived inside the enclave from the owner's master and the wallet's id, at the moment of signing; kept only in the enclave's memory | the enclave; the owner after an exit |
 
 The two keys have different origins on purpose. A comes from the owner's own
-key and passes through no service: the owner's page seals it to the agent, and
-the API carries a ciphertext it cannot open. Ed25519 signatures are
-deterministic, so the same signature gives the same key again and the agent's
-key needs no backup. E follows from the owner's master. NEAR MPC
+key and passes through no service: the owner's page seals it to the agent
+with X-Wing (ML-KEM-768 and X25519), and the API carries a ciphertext it
+cannot open. The owner's key is an Ed25519 key, whose signatures are
+deterministic, so the owner's wallet makes the same signature again and the
+agent's key needs no backup. E follows from the owner's master. NEAR MPC
 issues the master secret behind it only to an enclave whose attested build the
 keystore DAO approved, through the DAO's contract. The two are the agent signer and the TEE
 signer of every request.
@@ -199,7 +207,7 @@ does not change, so the owner moves the balance to an account of their own.
 | What does a move need? | the agent's signature and the enclave's, which the enclave gives only under the policy; none of the systems moves funds alone |
 | What can the party that checks the policy do alone? | refuse |
 | What can the network that derives keys do alone? | reach one key of the two |
-| What runs for each move? | one NEAR transaction with two Ed25519 verifications; no signing round of a network |
+| What runs for each move? | one NEAR transaction with two ML-DSA-65 verifications by the chain's host function; no signing round of a network |
 | How does the owner act with the provider gone? | the owner exit: both keys, signed offline |
 | What new contract code sits under the funds? | one signing standard, with no state and no clock |
 | What does the agent reach beyond the chain? | every OutLayer connector and secret; the connector's own rules and the owner's approvals apply |
@@ -281,7 +289,7 @@ POST /wallet/contract/v1/operations
 { "id": "pay-daniel-1", "op": { "kind": "transfer", "to": "outlayer-daniel.testnet", "amount": "10000000000000000000000" } }
 
 POST /wallet/contract/v1/operations/pay-daniel-1/relay
-{ "agent_half": "<the agent's signature over the request>" }
+{ "agent_half": { "public_key": "<the agent's public key, base64>", "signature": "<its signature over the request, base64>" } }
 ```
 
 | Operation | On chain |
@@ -325,5 +333,5 @@ or on a venue carries the identity that holds its funds.
 
 - [ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md): the setup, the routes, statuses, limits, byte formats
 - [OWNER_EXIT.md](OWNER_EXIT.md): the owner exit
-- [`wallet-two-key`](https://github.com/out-layer/intents/tree/onchain-custody/contracts/wallet/signatures/two-key): the signing standard and its tests
+- [`wallet-two-key-ml-dsa-65`](https://github.com/out-layer/intents/tree/onchain-custody/contracts/wallet/signatures/two-key-ml-dsa-65): the signing standard and its tests
 - [`contracts/wallet`](https://github.com/near/intents/tree/main/contracts/wallet): the NEAR Intents wallet contract

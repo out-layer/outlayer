@@ -9,20 +9,20 @@
 <rect x='640' y='125' width='520' height='350' rx='8' fill='#f0fdf4' stroke='#16a34a' stroke-width='2'/>
 <text x='1142' y='150' text-anchor='end' font-family='Helvetica, Arial, sans-serif' font-size='15' font-weight='bold' fill='#111'>OutLayer: an Intel TDX enclave</text>
 <rect x='90' y='165' width='420' height='110' rx='6' fill='#dbeafe' stroke='#2563eb' stroke-width='1.5'/>
-<text x='300.0' y='205.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='15' font-weight='bold' fill='#111'>Agent signer: key A</text>
+<text x='300.0' y='205.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='15' font-weight='bold' fill='#111'>Agent signer: ML-DSA-65 key A</text>
 <text x='300.0' y='225.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>made from one signature of the owner</text>
 <text x='300.0' y='245.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>checks the request and signs last</text>
 <rect x='90' y='355' width='420' height='100' rx='6' fill='#fef3c7' stroke='#d97706' stroke-width='1.5'/>
 <text x='300.0' y='380.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='15' font-weight='bold' fill='#111'>Wallet contract on NEAR</text>
 <text x='300.0' y='400.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>the NEAR Intents wallet contract, holds the funds</text>
 <text x='300.0' y='420.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>a keyless 0s… account (NEP-616) by default</text>
-<text x='300.0' y='440.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>key = A ‖ E: executes only with both signatures</text>
+<text x='300.0' y='440.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>key = hash(A) ‖ hash(E): executes only with both</text>
 <rect x='690' y='165' width='420' height='74' rx='6' fill='#dcfce7' stroke='#16a34a' stroke-width='1.5'/>
 <text x='900.0' y='187.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='15' font-weight='bold' fill='#111'>The owner&#x27;s policy</text>
 <text x='900.0' y='207.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>limits, allowlists, approvals by M of N,</text>
 <text x='900.0' y='227.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>freeze, lock</text>
 <rect x='690' y='250' width='420' height='70' rx='6' fill='#dcfce7' stroke='#16a34a' stroke-width='1.5'/>
-<text x='900.0' y='280.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='15' font-weight='bold' fill='#111'>TEE signer: key E</text>
+<text x='900.0' y='280.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='15' font-weight='bold' fill='#111'>TEE signer: ML-DSA-65 key E</text>
 <text x='900.0' y='300.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='14' font-weight='normal' fill='#111'>signs only an operation the policy allows</text>
 <rect x='690' y='355' width='205' height='100' rx='6' fill='#dcfce7' stroke='#16a34a' stroke-width='1.5'/>
 <text x='792.5' y='380.0' text-anchor='middle' font-family='Helvetica, Arial, sans-serif' font-size='15' font-weight='bold' fill='#111'>Working account</text>

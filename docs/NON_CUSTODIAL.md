@@ -48,8 +48,9 @@ hand over, seize, or lose, and no version of our software that behaves
 differently without a new on-chain registration that anyone can see.
 
 The TEE key of a wallet contract is derived the same way, under the
-owner's master with a root of its own (`wallet-contract:`). The second key
-of that pair is the agent's own.
+owner's master, from the string `wallet-contract:ml-dsa-65:{wallet_id}`: an
+ML-DSA-65 key. The second key of that pair is the agent's own, an ML-DSA-65 key the
+agent keeps outside OutLayer.
 
 ## 2. Every master secret is issued on chain
 
@@ -411,8 +412,10 @@ registration flow, is at https://app.outlayer.ai/docs/trust-verification.
   receiver, same amount) signed more than once, each time within the
   per-transaction cap. After `valid_until`, by the enclave's clock (which its
   host supplies), the votes count for nothing. A
-  wallet contract's operation is signed once: the contract takes each
-  request's nonce once.
+  wallet contract's operation moves once: within its approval the enclave
+  gives its half for each request the agent asks for under it, the agent
+  signs one request for an operation, and the contract takes each request's
+  nonce once.
 - **A contract pause blocks storing a policy and unfreezing, not freezing.**
   The contract owner can pause the contract; while it is paused,
   `store_wallet_policy` and `unfreeze_wallet` fail, but `freeze_wallet`

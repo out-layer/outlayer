@@ -65,13 +65,13 @@ box(390, 20, 420, 70, "owner", ["Owner: a NEAR account", "sets the policy, appro
 zone(40, 125, 520, 350, "#eff6ff", "#2563eb", "Agent On-chain custody, on NEAR", "start")
 zone(640, 125, 520, 350, "#f0fdf4", "#16a34a", "OutLayer: an Intel TDX enclave", "end")
 
-box(90, 165, 420, 110, "door", ["Agent signer: key A", "made from one signature of the owner", "checks the request and signs last"])
+box(90, 165, 420, 110, "door", ["Agent signer: ML-DSA-65 key A", "made from one signature of the owner", "checks the request and signs last"])
 box(90, 355, 420, 100, "chain", ["Wallet contract on NEAR", "the NEAR Intents wallet contract, holds the funds",
                                   "a keyless 0s… account (NEP-616) by default",
-                                  "key = A ‖ E: executes only with both signatures"])
+                                  "key = hash(A) ‖ hash(E): executes only with both"])
 
 box(690, 165, 420, 74, "enclave", ["The owner's policy", "limits, allowlists, approvals by M of N,", "freeze, lock"])
-box(690, 250, 420, 70, "enclave", ["TEE signer: key E", "signs only an operation the policy allows"])
+box(690, 250, 420, 70, "enclave", ["TEE signer: ML-DSA-65 key E", "signs only an operation the policy allows"])
 box(690, 355, 205, 100, "enclave", ["Working account", "TEE custody:", "other chains, venues,", "relays, pays gas"])
 box(905, 355, 205, 100, "enclave", ["Connectors, secrets", "web2: banks, mail,", "exchanges; their keys", "stay in the enclave"])
 

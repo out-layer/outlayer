@@ -124,16 +124,18 @@ C="--owner alice.near --dao dao.outlayer.near --rpc-url https://rpc.mainnet.fast
 customer-recovery owner-exit status   $C      # generation, window, approvers, a pending exit
 customer-recovery owner-exit initiate $C      # attaches the exit fee; starts the window
 # … the exit window passes; approvers vote if a set is in force …
-customer-recovery owner-exit claim    $C --claim-file ~/.outlayer-recovery/alice.near.claim.json
+customer-recovery owner-exit claim    $C --claim-file ~/.outlayer-recovery/alice.near.claim.json \
+                                         --master-file ~/.outlayer-recovery/alice.near.master
 ```
 
 `claim` writes the claim file — the one-time key MPC's answer is encrypted to, and the hash
 of the claim transaction — before it sends the transaction, then reads the transaction's
-result from the chain, opens the escrow from the DAO contract and prints `master_hex=…`.
+result from the chain, opens the escrow from the DAO contract and writes the master, in hex, to
+`--master-file`: a new file only its user can read. The master is never printed.
 A claim that returned the key is not made again, and the claim file is what opens it: keep it. A claim
 never writes over a file that exists; each claim takes a new path.
 
-`customer-recovery owner-exit open --claim-file …` reads the same result from the chain
+`customer-recovery owner-exit open --claim-file … --master-file …` reads the same result from the chain
 again — after a claim whose own run was cut short, or later. An ordinary RPC node keeps a
 transaction's result for a few days; after that `open` needs an archival RPC, and says so. If `claim` ends
 without a master, run `open` on its file before anything else: the transaction may have
@@ -150,16 +152,18 @@ again.
 With the master, the wallets:
 
 ```bash
-export CUSTOMER_RECOVERY_MASTER=<master_hex>
+export CUSTOMER_RECOVERY_MASTER="$(cat ~/.outlayer-recovery/alice.near.master)"
 customer-recovery owner-exit wallets $C --generation 1
 #   seed=0 wallet_id=… near_account=… on_chain=true
-customer-recovery derive-wallet-key --wallet-id <wallet_id> --chain all
+customer-recovery derive-wallet-key --wallet-id <wallet_id> --chain all \
+    --keys-file ~/.outlayer-recovery/<wallet_id>.keys.json
 ```
 
-`derive-wallet-key --chain all` prints every key of the wallet: NEAR, EVM (one key for
+`derive-wallet-key --chain all` derives every key of the wallet: NEAR, EVM (one key for
 every EVM network) and Solana, each with its address, public key and private key in the
-form that chain's wallets import. `--sub-path <p>` (repeatable) adds an EVM sub-key, and
-`--checks <n>` the keys of payment checks 0 to n−1. Without these flags it prints the NEAR
+form that chain's wallets import. The private keys are written to `--keys-file` alone, a
+new file only its user can read; what is printed holds the addresses and public keys. `--sub-path <p>` (repeatable) adds an EVM sub-key, and
+`--checks <n>` the keys of payment checks 0 to n−1. Without these flags it derives the NEAR
 key alone. The seeds and formats: [LEAVING_OUTLAYER.md](LEAVING_OUTLAYER.md#b2-re-derive-each-wallets-keys).
 
 `wallets` walks the numbered seeds from 0 and stops after five in a row with no NEAR
@@ -197,12 +201,17 @@ funded — has no such account: it is not listed and counts toward the five. A w
 ## Leaving with a wallet contract
 
 An agent with on-chain custody keeps its main balance in a wallet contract: a NEAR account
-that executes a request only under two signatures, the agent's key and the wallet's TEE
-key. The TEE key is derived under the owner's master, with the root `wallet-contract:`, so
-it leaves with the master. After the exit the owner derives both keys and acts on the
-wallet contract alone with `customer-recovery wallet-contract`: it builds a request that
-carries both signatures and prints the near-cli command that sends it. The tool talks to no
-service and to no chain, and any NEAR account sends the call. The commands and the moves
+that executes a request only under two ML-DSA-65 signatures, the agent's key and the
+wallet's TEE key. The TEE key is derived under the owner's master, from the string
+`wallet-contract:ml-dsa-65:{wallet_id}`, so it leaves with the master; the agent's key comes
+from the owner's own signature, which the owner's wallet makes again. After the exit the
+owner derives both keys and acts on the wallet contract alone with
+`customer-recovery wallet-contract`: it builds a request that carries both signatures,
+writes the call's arguments to a new file (`--args-file`; the proof is 14113 characters)
+and prints the near-cli command that reads the file and sends the call as the account
+`--sign-as` names. `--expect-public-key` holds the derived pair to the contract's
+`w_public_key` before anything is written. The tool talks to no service and to no chain,
+and any NEAR account sends the call. The commands and the moves
 they build: [scripts/customer-recovery/README.md](../scripts/customer-recovery/README.md#a-wallet-contract-after-an-exit).
 The wallet contract, its two keys and what each party holds: [ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md).
 
