@@ -546,7 +546,7 @@ payment_key_nonce = 1      # outlayer logs; add it yourself
 |----------|-------------|
 | `OUTLAYER_HOME` | Config directory (default: `~/.outlayer`) |
 | `OUTLAYER_NETWORK` | Network: `mainnet` or `testnet` |
-| `OUTLAYER_RPC_URL` | NEAR RPC endpoint for the active network (default: `https://rpc.mainnet.near.org` / `https://test.rpc.fastnear.com`) |
+| `OUTLAYER_RPC_URL` | NEAR RPC endpoint for the active network (default: `https://rpc.mainnet.fastnear.com` / `https://rpc.testnet.fastnear.com`) |
 | `PAYMENT_KEY` | Payment key for `outlayer run` and `outlayer status <call_id>` (format: `owner:nonce:secret`); also read from a `PAYMENT_KEY=` line in `./.env` |
 | `OUTLAYER_WALLET_KEY` | Custody wallet API key (`wk_...`) for `checks`, `redeem`, `keys trial-key`, `secrets set-for-agent` / `delete-for-agent` and `wallet-contract setup` / `collect` |
 | `OUTLAYER_AGENT_SEED` | The seed of the agent's key of a wallet contract (64 characters of lowercase hex), read in place of the stored one by `wallet-contract` |

@@ -104,8 +104,8 @@ key names the account; the agent's own key asks for each operation.
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
 | GET | `/wallet/v1/contract/key` | Wallet API key | The hash of the wallet's TEE key, one half of the pair the owner installs, with its standard, its root and the keystore's signed statement of them |
-| PUT | `/wallet/v1/contract` | Wallet API key | Name the account that is this wallet's wallet contract, with the agent's public key; its pair is read from the chain and must hold the hash of that key and of this wallet's TEE key |
-| GET | `/wallet/v1/contract` | Wallet API key | The wallet contract of this wallet |
+| PUT | `/wallet/v1/contract` | Wallet API key | Name the account that is this wallet's wallet contract, with the agent's public key: the owner's account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build. Its pair is read from the chain and must hold the hash of that key and of this wallet's TEE key. A wallet that has a wallet contract is named again with the same account only (`409` for any other) |
+| GET | `/wallet/v1/contract` | Wallet API key | The wallet contract of this wallet: its account, the agent's public key and its hash, the key root |
 | POST | `/wallet/v1/contract/setup` | Wallet API key | Open a setup: a one-time token for the owner's page, which the agent hands over as a link |
 | GET | `/wallet/v1/contract/setup` | Wallet API key | Collect the finished setup: the account and the owner's signature the agent's key is derived from, sealed to the agent's one-time key |
 | POST | `/wallet/v1/contract/setup/collected` | Wallet API key | The agent stored its key: the sealed key is dropped. Without it the sealed key is dropped 24 hours after the owner finished |
@@ -114,7 +114,7 @@ key names the account; the agent's own key asks for each operation.
 | POST | `/wallet/contract/v1/operations` | Agent's signature | Ask for an operation: the owner's policy judges it, and the enclave signs its half of the request for an operation the policy allows. A wallet has one prepared request at a time: another is `409 operation_waiting`, whose `waiting_operation_id` names it |
 | GET | `/wallet/contract/v1/operations` | Agent's signature | The operations the agent has under way, up to 100; one whose request is past use closes as it is read and is left out |
 | GET | `/wallet/contract/v1/operations/{id}` | Agent's signature | Where the operation stands |
-| POST | `/wallet/contract/v1/operations/{id}/relay` | Agent's signature | The agent adds its half (`{"public_key", "signature"}` in base64); the API joins it with the enclave's into the proof, and the wallet's own NEAR account sends the transaction to the wallet contract and pays its gas |
+| POST | `/wallet/contract/v1/operations/{id}/relay` | Agent's signature | The agent adds its half: `{"agent_half": {"public_key", "signature"}}`, base64; the API joins it with the enclave's into the proof, and the wallet's own NEAR account sends the transaction to the wallet contract and pays its gas |
 
 Operations: a NEAR transfer, a contract call, a transfer inside NEAR Intents, a
 swap and a withdrawal to another chain through 1Click, a withdrawal to NEAR.

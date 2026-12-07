@@ -187,9 +187,9 @@ it cannot read.
 | 6 | Agent | collects the account and the sealed signature, `GET /wallet/v1/contract/setup`, checks the signature and the account on chain, derives its key, stores its seed, and tells the API to drop the sealed signature: `POST /wallet/v1/contract/setup/collected` |
 
 A wallet prompt comes only from a click, first thing in it. The page asks the
-setup again at the end of step 1 and before each thing it does with its own
+setup again at the end of step 3 and before each thing it does with its own
 one-time key or sends to the API, so a link someone else finished stops it
-there. The owner's own transaction of step 2 opens the wallet before that
+there. The owner's own transaction of step 4 opens the wallet before that
 read: when the link was finished in between, the page stops once the
 transaction is on chain, and what it paid for stays the owner's. A refused wallet leaves the page on the same step; a
 failed step is resumed from what the chain shows.
@@ -273,8 +273,8 @@ another contract deployed on the account.
 { "token": "<64 hex characters>", "expires_at": "2026-11-27T12:00:00Z" }
 ```
 
-The token is valid for 24 hours and ends when the setup is finished. Whoever
-holds it can name this wallet's wallet contract once: the owner's account, a
+The token is valid for 24 hours and ends when the setup is finished. For a
+wallet with no wallet contract yet, whoever holds it can name one once: the owner's account, a
 sub-account of it, or the `0s` address of a fresh wallet contract on a build
 the keystore DAO approved; in every case the account is taken only when its
 pair on chain holds the hash of this wallet's enclave key. A `0s` contract can be made by
@@ -286,6 +286,9 @@ setup: its seal is no signature of a full-access key of the owner. The link carr
 which the browser sends to no server, and a spent token says it was spent. A
 wallet has one setup: opening again issues another token for another one-time
 key, ends the earlier token, and discards a sealed signature that was not collected.
+A wallet that has a wallet contract is set up again only with the owner's
+signature of the hand-over as well (`owner_signature`, below): the token alone
+does not move its record.
 
 `GET /wallet/v1/contract/setup/owner` — the token is the only credential, sent as
 `Authorization: Bearer <token>` and never in a URL of the API.
@@ -369,7 +372,7 @@ nonce. It names the account and the hash of `agent_public_key` (hex), and
 finishes this setup and no other. Without it, or with one that does not hold,
 the answer is `401 invalid_signature` and nothing is written. A wallet with no
 contract needs none; a signature given is checked all the same. The page asks
-for it with its own click, after step 2's work: the API key that opened the
+for it with its own click, after step 4's work: the API key that opened the
 setup does not move the agent of a wallet that has a contract.
 
 ```text
@@ -478,14 +481,14 @@ The same record without the setup link:
 |---|---|
 | `GET /wallet/v1/contract/key` | the hash of the enclave's key of this wallet's wallet contract, with the keystore's statement: `{ "tee_key_hash", "standard", "root", "scope", "keystore_public_key", "tee_key_signature" }`, checked as above |
 | `PUT /wallet/v1/contract` | names the account, `{ "account_id": "…", "agent_public_key": "<1952 bytes in base64>" }`; reads its pair from the chain and takes the key only when it hashes to the pair's first half. The account is the owner's, a sub-account of it or a `0s` address of this pair on an approved build; any other is `400 bad_request`. Naming the same account again reads the pair again. A wallet that has a wallet contract keeps it: another account, under the same agent key or another, is `409 conflict`, and only a setup its owner finishes moves it. An account that is another wallet's is `409` |
-| `GET /wallet/v1/contract` | the recorded account, the agent's public key and its hash; `404 request_not_found` when the wallet has none |
+| `GET /wallet/v1/contract` | the recorded account, the agent's public key, its hash and the key root (`root`); `404 request_not_found` when the wallet has none |
 
 ### A setup of a wallet that has a wallet contract
 
 A setup of a wallet that has a wallet contract installs nothing: it hands the
 same agent key over again, and only with the owner's word on the hand-over
 (`owner_signature` above), which the owner signs with a click of its own at
-the end of step 2. The page offers no choice of account unless the
+the end of step 4. The page offers no choice of account unless the
 owner chooses a new contract (below). It reads the chain before it keeps
 anything, and the owner's signature decides:
 
@@ -493,10 +496,10 @@ anything, and the owner's signature decides:
 |---|---|
 | the agent key on record, and the account answers with the pair | seals the key to the agent, for that account; nothing is sent |
 | the agent key on record, and the account no longer answers with the pair (its contract was replaced or removed) | stops with nothing sent, and offers a new wallet contract for this key as the owner's explicit choice |
-| another agent key, whose wallet contract already runs at its `0s` address or on the owner's account | that contract is the owner's: step 2 says the agent moves to it from the one on record, whose funds stay there, and hands the key to it |
+| another agent key, whose wallet contract already runs at its `0s` address or on the owner's account | that contract is the owner's: step 4 says the agent moves to it from the one on record, whose funds stay there, and hands the key to it |
 | another agent key, with no contract | stops with nothing sent, names the key that signed and asks for a signature of the key that set the wallet up; or, as the owner's explicit choice, sets up a new wallet contract for this key. The funds of the contract on record do not follow |
 
-Until step 2 nothing is sent, and the owner can go back from a new contract to
+Until step 4 nothing is sent, and the owner can go back from a new contract to
 another signature. The new contract is the way out when the contract on record is not the
 owner's (someone else finished a setup with the link first) or the key that
 made it is gone. The page keeps nothing of an earlier signature: the chain and
@@ -752,9 +755,11 @@ A transaction whose outcome did not come back leaves the operation `relayed`
 with its `tx_hash`.
 
 A send the node did not take leaves the operation waiting for its half:
-`402 wallet_underfunded` when the working account cannot pay it (fund it and
-relay again), `422 tx_rejected_by_node` otherwise. The fourth send after
-three such refusals closes the operation.
+`402 wallet_underfunded` when the working account cannot pay it (fund it,
+then relay again), `503 chain_unavailable` when the node could not be reached
+or answered that the transaction expired, `422 tx_rejected_by_node`
+otherwise. Each such send counts: after three, the next `relay` closes the
+operation without sending, and what it counted stays counted.
 
 An operation that is not `awaiting_signature` is answered as it stands, and
 nothing is sent. An `agent_half` that is not a half (another field, base64
@@ -1000,7 +1005,7 @@ The commands and the moves they build:
 | A prompt injection into the agent | an operation request, which the enclave judges by the policy |
 | The owner account's key | the agent's key, by the setup's signature. Under a lock: what the policy allows as it stands. A change of policy, lifting the owner's freeze and an exit need the approvers, and the owner's account is not one of them. An approver account that holds the owner's key votes with the thief. The owner freezes at once; the thief can freeze again, which leaves the funds safe but stuck. If the thief removes the owner's keys first, there is no brake. Without a lock the owner's key is the whole authority (threat model, section 2.8) |
 | An access key of the wallet contract's account, where the owner kept one | everything on that account, at once: the key is above the contract, and neither the policy nor its lock applies |
-| A setup token, or the wallet's API key, which opens a setup and so holds its token | the right to name this wallet's wallet contract once, within 24 hours: the owner's account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build, always with the hash of this wallet's enclave key in its pair. A holder who finishes first with a `0s` contract of their own agent key acts as the agent, within the owner's policy, until the owner finishes a new setup: on the page, a new wallet contract for the owner's own key (section 4). The token ends when the setup is finished and says so after; the agent collects no setup whose seal is not the owner's signature. The sealed signature opens with the agent's one-time key alone |
+| A setup token, or the wallet's API key, which opens a setup and so holds its token | for a wallet with no wallet contract yet, the right to name one once, within 24 hours: the owner's account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build, always with the hash of this wallet's enclave key in its pair. A holder who finishes first with a `0s` contract of their own agent key acts as the agent, within the owner's policy, until the owner finishes a new setup: on the page, a new wallet contract for the owner's own key (section 4). The token ends when the setup is finished and says so after; the agent collects no setup whose seal is not the owner's signature. The sealed signature opens with the agent's one-time key alone. A wallet that has a wallet contract is not moved by either: its setup needs the owner's signature of the hand-over |
 | NEAR MPC | the enclave's key, through the master; not the agent's, which comes from the owner's own signature. No move out of a wallet contract |
 | A quantum computer | the enclave's key: under the root `ckd-bls12-381:0` the owner's master comes from a derivation on an elliptic curve, which such a computer inverts. Not the agent's signature, so no move out of a wallet contract. With the enclave's key the owner's policy is no barrier, so whoever also holds the agent's key moves everything (below) |
 

@@ -88,7 +88,7 @@ at its word:
   the addition of an extension, and signs for no wallet contract that has one.
 - **A global contract by its code hash.** The account names its code by hash,
   so the installing transaction carries no code, and a keyless account stays
-  on that code for good. The keystore DAO (`dao.outlayer.near`) approves
+  on that code for good. The keystore DAO (`dao.outlayer.near`; `dao.outlayer.testnet` on testnet) approves
   builds by that hash, and the
   enclave reads the account's hash from the chain before every signature.
 
@@ -188,7 +188,7 @@ that derives keys included.
 The owner leaves alone, holding both keys of every wallet contract they own
 ([OWNER_EXIT.md](OWNER_EXIT.md)).
 
-The owner's master is escrowed in the keystore DAO's contract (`dao.outlayer.near`), sealed under a
+The owner's master is escrowed in the keystore DAO's contract (`dao.outlayer.near`; `dao.outlayer.testnet` on testnet), sealed under a
 key only NEAR MPC can produce for that owner. The contract builds the key's
 path from the account that calls it, so the exit belongs to the owner account
 by its name. The owner starts an exit, waits the window they chose, and claims

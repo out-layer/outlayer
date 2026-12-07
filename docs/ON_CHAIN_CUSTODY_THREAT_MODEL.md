@@ -12,7 +12,7 @@ at risk, and what the owner does about it. The design itself is in
 | The server is compromised from outside | a remote exploit of the API host | **none** | nothing |
 | The TEE is read at the hardware level (DRAM interposer) | physical access to a powered-off keystore server, its root | **none** | nothing |
 | NEAR MPC is compromised | 11 of the 16 mainnet nodes | **none** | nothing |
-| OutLayer's governance is used against its users | a quorum of the keystore DAO's members | **none** | leaves through the owner exit (24 to 48 hours) before a change of the DAO contract's code or a new approved build takes effect (72 hours after its vote, the DAO's delay as it is set) |
+| OutLayer's governance is used against its users | a quorum of the keystore DAO's members | **none** | leaves through the owner exit (24 to 48 hours on mainnet) before a change of the DAO contract's code or a new approved build takes effect (72 hours after its vote, the DAO's delay as it is set) |
 | The agent's machine or model is compromised | the agent's host, or a prompt injection | **what the policy allows** without the owner; with no policy stored, everything on the wallet contract | freezes; then sets up a new agent key and wallet contract, allows that account in the policy, unfreezes and moves the funds, or leaves through the exit; replaces the agent's API and payment keys |
 | The wallet's API key (`wk_`) is stolen | the `wk_` key | **none** of what the wallet contract holds. The key does not move the record of a wallet that has a wallet contract: `PUT /wallet/v1/contract` names only the account on record, and a setup of such a wallet is finished only with the owner's signature of the hand-over. Of a wallet with no contract yet, the key opens and finishes a setup alone: the thief names a `0s` wallet contract of their own agent key and this wallet's TEE key, and what is sent to that address afterwards is **what the policy allows**. If the owner also signs on a setup link the thief opened, the page makes the agent's key again and seals it to the thief: then as for a compromised agent (with no policy stored, everything on the wallet contract) | checks the address against their own agent's before sending funds; signs only on a link their own agent gave them; replaces the API key (a policy naming `authorized_key_hashes`) and sets the agent up again |
 | The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | freezes in one transaction; under a lock the stolen key cannot lift it. The approvers lift it with a policy that pays only an account the thief does not hold, and the lock stays. The thief can freeze again: the funds are safe but stuck until the key is the owner's alone |
@@ -44,7 +44,7 @@ executes a move only with two ML-DSA-65 signatures:
 * **E, the enclave's key.** An ML-DSA-65 key, derived inside the OutLayer keystore enclave
   (Intel TDX) from the owner's master, at the moment of signing. NEAR MPC
   gives the master secret only to an enclave whose build and instance the
-  keystore DAO (`dao.outlayer.near`) approved.
+  keystore DAO (`dao.outlayer.near`; `dao.outlayer.testnet` on testnet) approved.
 
 For each operation the agent signs a request; the enclave reads the owner's
 policy and the wallet contract from the chain, checks the operation, builds
@@ -158,9 +158,9 @@ A build that leaks the master is approved through the keystore DAO.
 * **Funds at risk:** none. E moves nothing without A.
 * **The owner can leave before a change is in force.** A change of the DAO
   contract's code or a new approved build takes effect 72 hours after its
-  vote, in the open, on chain: that is the DAO's delay as it is set, itself
+  vote on mainnet, in the open, on chain: that is the DAO's delay as it is set, itself
   changed only by a vote under the delay in force. A build is taken off the
-  list at once, which stops signing for it and moves nothing. The owner exit takes 24 to 48 hours, so an
+  list at once, which stops signing for it and moves nothing. The owner exit takes 24 to 48 hours on mainnet, so an
   owner who does not accept a change leaves with both keys before it is in
   force.
 
@@ -311,7 +311,7 @@ still moves nothing.
 | Who signs an operation | the agent, by itself, inside the policy. The owner signs nothing per operation; they are asked only above the limits they set |
 | Code under the funds | one signing standard with no state and no clock, on the NEAR Intents wallet contract |
 | Beyond the chain | connectors to web2 services and venues, and the secrets they use; the connector's own rules and the owner's approvals apply |
-| Setup by the owner | one signature and one transaction in their own wallet for the wallet contract (about 0.0074 NEAR of gas); before it the owner registers once for the exit (0.05 NEAR) and stores a policy; the agent's working account keeps 0.5 NEAR for relays; by default the wallet contract has no access key and holds no NEAR for storage |
+| Setup by the owner | one signature and one transaction in their own wallet for the wallet contract (about 0.0074 NEAR of gas), and for a wallet that already has a wallet contract one more signature, of the hand-over; before it the owner registers once for the exit (0.05 NEAR), and after it stores a policy before funding the wallet; the agent's working account keeps 0.5 NEAR for relays; by default the wallet contract has no access key and holds no NEAR for storage |
 | The agent's key | made by the owner's signature, again whenever needed with the same key of the owner's account that signed at setup; nothing to back up |
 | One operation | two HTTPS calls, each signed by the agent's key, and the agent's signature on the move; one NEAR transaction, relayed by any account. A signature is 3309 bytes: 4412 characters in a header, about 7 KB in the relay's body |
 | Chains | NEAR and NEAR Intents; other chains through 1Click swaps and withdrawals |
@@ -343,7 +343,7 @@ Nothing in this model waits to be built:
 
 * **The OutLayer keystore** on OutLayer's own TDX servers, its builds and
   instances approved by the keystore DAO, its master from NEAR MPC.
-* **The DAO contract** `dao.outlayer.near`: approved builds, the master by
+* **The DAO contract** `dao.outlayer.near` (`dao.outlayer.testnet` on testnet): approved builds, the master by
   MPC CKD, and the owner exit, live on mainnet.
 * **The policy engine**: limits, allowlists, M-of-N approvals, freeze and the
   policy lock, on mainnet.

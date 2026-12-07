@@ -187,7 +187,7 @@ impl Config {
     /// Required environment variables:
     /// - API_BASE_URL: Coordinator API URL (e.g., http://localhost:8080)
     /// - API_AUTH_TOKEN: Bearer token for API authentication
-    /// - NEAR_RPC_URL: NEAR RPC endpoint (e.g., https://rpc.testnet.near.org)
+    /// - NEAR_RPC_URL: NEAR RPC endpoint (e.g., https://rpc.testnet.fastnear.com)
     /// - OFFCHAINVM_CONTRACT_ID: OffchainVM contract account ID
     /// - OPERATOR_ACCOUNT_ID: Worker operator account ID
     /// - OPERATOR_PRIVATE_KEY: Worker operator private key (ed25519:...)

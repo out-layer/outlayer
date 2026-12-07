@@ -111,7 +111,7 @@ TEST_ENV=$(mktemp)
 cat > "$TEST_ENV" << EOF
 API_BASE_URL=http://test-coordinator.com
 API_AUTH_TOKEN=test-token
-NEAR_RPC_URL=https://rpc.testnet.near.org
+NEAR_RPC_URL=https://rpc.testnet.fastnear.com
 OFFCHAINVM_CONTRACT_ID=outlayer.testnet
 OPERATOR_ACCOUNT_ID=worker.outlayer.testnet
 OPERATOR_PRIVATE_KEY=ed25519:3D4YudUahN1HNj8EFaP7M9zQcL6oBXCVbFzQbZBdQPdx7qfpj1QbP8J6X6qH8F9RqZQF8vN9hKm5PxDqV1PxJ4R8

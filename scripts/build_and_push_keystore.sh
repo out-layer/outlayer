@@ -78,7 +78,7 @@ cat > "$TEST_ENV_FILE" <<EOF
 SERVER_HOST=0.0.0.0
 SERVER_PORT=8081
 NEAR_NETWORK=testnet
-NEAR_RPC_URL=https://rpc.testnet.near.org
+NEAR_RPC_URL=https://rpc.testnet.fastnear.com
 NEAR_CONTRACT_ID=outlayer.testnet
 ALLOWED_WORKER_TOKEN_HASHES=test_hash_12345
 JOB_TICKET_PUBLIC_KEYS=
