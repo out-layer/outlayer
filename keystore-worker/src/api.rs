@@ -39,12 +39,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use shared_tee_helpers::{is_evm_chain, is_solana_chain};
 use shared_tee_helpers::contract_vote::VoteVerb;
+use shared_tee_helpers::wallet_policy::PolicyOf;
 use tower_http::trace::TraceLayer;
 
 #[path = "api_support.rs"]
 mod support;
 use support::*;
-pub(crate) use support::{ApprovalInfo, SecretAccessor, WalletOpenPolicyRequest, WalletSignResponse};
+pub(crate) use support::{ApprovalInfo, SecretAccessor, WalletEncryptPolicyRequest, WalletOpenPolicyRequest, WalletSignResponse};
 
 /// How many approval (or rejection) votes one signing request may carry.
 ///
@@ -831,6 +832,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/wallet/encrypt-policy", post(wallet_encrypt_policy_handler))
         .route("/wallet/decrypt-policy", post(wallet_decrypt_policy_handler))
         .route("/wallet/open-policy", post(wallet_open_policy_handler))
+        // The key a policy's entry is filed under on chain. It derives a key
+        // and may load an owner's or a vault's master, so it is not public.
+        .route("/wallet/policy-pubkey", post(wallet_policy_pubkey_handler))
         // Ephemeral keys — separate module, returns private keys (see ephemeral_keys.rs)
         .merge(crate::ephemeral_keys::ephemeral_key_routes())
         .merge(crate::custody::custody_routes())
@@ -4743,10 +4747,12 @@ async fn wallet_sign_secret_delete_handler(
 /// earlier stays that account's to change, since the contract takes a change
 /// from the account that stored it and from no other; on-chain custody does
 /// not serve such a policy. Any other wallet: the caller's, as the contract
-/// holds it.
+/// holds it. Each of a wallet's two policies is its own entry, read here by
+/// `of`.
 pub(crate) async fn policy_is_the_callers_to_store(
     state: &AppState,
     customer: Option<&crate::crypto::Customer>,
+    of: PolicyOf,
     wallet_id: &str,
     caller: &str,
 ) -> Result<(), ApiError> {
@@ -4756,7 +4762,7 @@ pub(crate) async fn policy_is_the_callers_to_store(
     if caller == account.as_str() {
         return Ok(());
     }
-    let stored_by = load_wallet_policy_with_owner(state, wallet_id, customer).await?.and_then(|(_, by)| by);
+    let stored_by = load_wallet_policy_with_owner(state, of, wallet_id, customer).await?.and_then(|(_, by)| by);
     if stored_by.as_deref() == Some(caller) {
         return Ok(());
     }
@@ -4786,7 +4792,9 @@ fn lock_has_no_controller_vote(
 /// The contract's `store_wallet_policy` requires a signature over
 /// [`policy_store_message`] — domain, wallet key, version, lock, the blob, and
 /// the account that will send the call. This endpoint produces it with the
-/// wallet's derived key.
+/// signing key of the policy `policy_of` names ([`policy_seeds`]): the
+/// wallet's NEAR key for its own policy, the key under `contract-policy:` for
+/// its wallet contract's.
 ///
 /// THE LOCK IS ENFORCED HERE. When the policy on chain carries
 /// `approval.locked`, this signature is the only thing standing between the
@@ -4810,14 +4818,17 @@ async fn wallet_sign_policy_handler(
         .ensure_customer_loaded(customer.as_ref())
         .await
         .map_err(ApiError::from_customer_load)?;
-    policy_is_the_callers_to_store(&state, customer.as_ref(), &req.wallet_id, &req.caller).await?;
+    policy_is_the_callers_to_store(&state, customer.as_ref(), req.policy_of, &req.wallet_id, &req.caller).await?;
+    let seeds = policy_seeds(req.policy_of, &req.wallet_id);
 
-    // SECURITY: the signing key here (`wallet:{id}:near`) is ALSO the wallet's NEAR tx key,
-    // and a NEAR tx signature is `sign(sha256(borsh(tx)))`. So we must NEVER sign a
-    // caller-supplied 32-byte hash — that is a universal tx-forging oracle (feed it a tx_hash,
-    // get a valid transaction signature → drain). We take the encrypted policy BLOB (never a
-    // pre-computed hash) and first DECRYPT-VALIDATE it: the ChaCha20-Poly1305 AEAD auth tag
-    // can only verify for a real ciphertext produced under this wallet's policy key, so
+    // SECURITY: the signing key of the agent's policy (`wallet:{id}:near`) is ALSO the
+    // wallet's NEAR tx key, and a NEAR tx signature is `sign(sha256(borsh(tx)))`. So we must
+    // NEVER sign a caller-supplied 32-byte hash — that is a universal tx-forging oracle (feed
+    // it a tx_hash, get a valid transaction signature → drain). The wallet contract's policy
+    // key signs no transaction, and is held to the same gate: one path for both. We take the
+    // encrypted policy BLOB (never a pre-computed hash) and first DECRYPT-VALIDATE it: the
+    // ChaCha20-Poly1305 AEAD auth tag can only verify for a real ciphertext produced under
+    // the encryption key of the policy `policy_of` names, so
     // arbitrary attacker bytes (e.g. `borsh(tx)`) FAIL decryption and are rejected here. ONLY
     // after a successful decrypt (to a parseable Policy) do we sign the message the contract
     // rebuilds. The decrypt is the gate; do not weaken, reorder, or skip it — the domain in
@@ -4841,21 +4852,21 @@ async fn wallet_sign_policy_handler(
 
     let keystore = state.keystore.read().await;
 
-    // 1. Decrypt-validate: prove `encrypted_data` is a real ciphertext under this wallet's
-    //    policy key (same seed as `load_wallet_policy` / `wallet_decrypt_policy_handler`).
-    let policy_seed = format!("wallet-policy:{}", req.wallet_id);
+    // 1. Decrypt-validate: prove `encrypted_data` is a real ciphertext under the encryption
+    //    key of this policy (`policy_seeds`, as every policy route takes it).
     let encrypted_bytes = base64::decode(&req.encrypted_data).map_err(|e| {
         ApiError::BadRequest(format!("encrypted_data is not valid base64: {}", e))
     })?;
     let decrypted = keystore
-        .decrypt(customer.as_ref(), &policy_seed, &encrypted_bytes)
+        .decrypt(customer.as_ref(), &seeds.encryption, &encrypted_bytes)
         .map_err(|_| {
             // AEAD auth-tag failure ⇒ not a genuine policy ciphertext (could be a forged
             // tx-hash preimage). Refuse — this is the check that closes the oracle.
-            ApiError::Forbidden(
-                "encrypted_data did not decrypt as this wallet's policy — refusing to sign \
-                 (only a genuine policy ciphertext may be attested)".to_string(),
-            )
+            ApiError::Forbidden(format!(
+                "encrypted_data did not decrypt as this wallet's `{}` policy — refusing to sign \
+                 (only a genuine policy ciphertext may be attested)",
+                req.policy_of.as_str()
+            ))
         })?;
     // Defence-in-depth: the plaintext must be a well-formed policy. Parsed to a
     // Value first — the hash below is of the canonical form of the WHOLE
@@ -4889,21 +4900,15 @@ async fn wallet_sign_policy_handler(
         }
     }
 
-    let seed = wallet_seed(&req.wallet_id, "near");
-    let policy_pubkey = {
-        let vk = keystore
-            .get_public_key_for_seed(customer.as_ref(), &seed)
-            .map_err(|e| ApiError::InternalError(format!("Failed to derive public key: {}", e)))?;
-        format!("ed25519:{}", hex::encode(vk.as_bytes()))
-    };
     drop(keystore);
+    let policy_pubkey = policy_pubkey(&state, customer.as_ref(), req.policy_of, &req.wallet_id).await?;
 
     // 2. The policy on chain: its version, and whether it is locked. Read with
     //    the loader that decrypts a FROZEN policy too — a freeze is the
     //    controller's emergency stop and the policy edit that follows it must
     //    not be blocked by the freeze itself.
     let (current, meta) =
-        load_wallet_policy_for_update(&state, &req.wallet_id, &policy_pubkey, customer.as_ref())
+        load_wallet_policy_for_update(&state, req.policy_of, &req.wallet_id, &policy_pubkey, customer.as_ref())
             .await?;
     let version = meta.version + 1;
     let caller = req.caller.trim();
@@ -4982,7 +4987,7 @@ async fn wallet_sign_policy_handler(
     };
 
     let keystore = state.keystore.read().await;
-    let signature = keystore.sign(customer.as_ref(), &seed, &message_hash).map_err(|e| {
+    let signature = keystore.sign(customer.as_ref(), &seeds.signing, &message_hash).map_err(|e| {
         ApiError::InternalError(format!("Signing failed: {}", e))
     })?;
 
@@ -5509,26 +5514,71 @@ pub(crate) async fn verify_approvals(
     Ok(())
 }
 
-/// Read + decrypt the wallet's on-chain policy, returning the parsed `Policy`.
+/// The root of the key that signs the store message of a wallet contract's
+/// policy. Its public half is the key that policy's entry is filed under on
+/// chain.
+pub(crate) const CONTRACT_POLICY_ROOT: &str = "contract-policy:";
+
+/// The root of the key a wallet contract's policy is encrypted to.
+pub(crate) const CONTRACT_POLICY_DATA_ROOT: &str = "contract-policy-data:";
+
+/// The two seeds of one of a wallet's policies, both derived in the wallet's
+/// own scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PolicySeeds {
+    /// The key that signs the policy's store message; its public half,
+    /// `ed25519:<hex>`, is the key the contract files the policy's entry under
+    /// (`wallet_pubkey`), and what an approver's vote is bound to.
+    pub signing: String,
+    /// The key the policy is encrypted to.
+    pub encryption: String,
+}
+
+/// Which keys a wallet's policy is under:
 ///
-/// The policy is keyed on-chain by the wallet's ed25519 pubkey, derived the same way
-/// `/check-policy` does (from `wallet:{wallet_id}:near`) — NOT the raw `wallet_id`,
-/// which would miss the policy entirely. `None` means no policy on-chain → single-sig
-/// wallet, nothing for the keystore to enforce.
-/// Derive the wallet's on-chain ed25519 pubkey ("ed25519:<hex>") from `wallet:{id}:near`.
-/// The single source of truth for the policy key AND the approval-message wallet binding —
-/// both MUST use the identical string, so they share this helper.
-pub(crate) async fn derive_wallet_ed25519_pubkey(
+/// | | signs the store message | encrypts the policy |
+/// |---|---|---|
+/// | `agent` | `wallet:{id}:near`, the wallet's NEAR key | `wallet-policy:{id}` |
+/// | `wallet_contract` | `contract-policy:{id}` | `contract-policy-data:{id}` |
+///
+/// The wallet contract's keys have roots of their own: not under `wallet:`,
+/// whose deeper strings the ephemeral exporter spells, nor under
+/// `wallet-contract:`, whose bytes `Keystore::derive_seed` hands out. Each
+/// policy has two seeds, because the legacy decrypt takes a seed's Ed25519
+/// public key as its AEAD key and the signing key's public half is on chain: a
+/// policy encrypted to its signing seed would be forged by anyone who reads
+/// the chain.
+pub(crate) fn policy_seeds(of: PolicyOf, wallet_id: &str) -> PolicySeeds {
+    match of {
+        PolicyOf::Agent => PolicySeeds {
+            signing: wallet_seed(wallet_id, "near"),
+            encryption: format!("wallet-policy:{wallet_id}"),
+        },
+        PolicyOf::WalletContract => PolicySeeds {
+            signing: format!("{CONTRACT_POLICY_ROOT}{wallet_id}"),
+            encryption: format!("{CONTRACT_POLICY_DATA_ROOT}{wallet_id}"),
+        },
+    }
+}
+
+/// The key a wallet's policy is filed under on chain, `ed25519:<hex>`: the
+/// public half of its signing key ([`policy_seeds`]). The one source of the
+/// entry read, of the key a policy statement names, of the key in the store
+/// message, and of the wallet an approver's vote is bound to — so a vote over
+/// one of a wallet's policies is no vote over the other.
+pub(crate) async fn policy_pubkey(
     state: &AppState,
     customer: Option<&crate::crypto::Customer>,
+    of: PolicyOf,
     wallet_id: &str,
 ) -> Result<String, ApiError> {
-    let near_seed = wallet_seed(&wallet_id, "near");
-    let keystore = state.keystore.read().await;
-    let ed25519_vk = keystore
-        .get_public_key_for_seed(customer, &near_seed)
-        .map_err(|e| ApiError::InternalError(format!("Failed to derive wallet pubkey: {}", e)))?;
-    Ok(format!("ed25519:{}", hex::encode(ed25519_vk.as_bytes())))
+    let key = state
+        .keystore
+        .read()
+        .await
+        .get_public_key_for_seed(customer, &policy_seeds(of, wallet_id).signing)
+        .map_err(|e| ApiError::InternalError(format!("Failed to derive the policy's public key: {}", e)))?;
+    Ok(format!("ed25519:{}", hex::encode(key.as_bytes())))
 }
 
 /// How many times the snapshot of an absent policy and its version is read
@@ -5560,6 +5610,7 @@ struct PolicyMeta {
 /// returned policy for anyone who asks.
 async fn load_wallet_policy_for_update(
     state: &AppState,
+    of: PolicyOf,
     wallet_id: &str,
     wallet_pubkey: &str,
     customer: Option<&crate::crypto::Customer>,
@@ -5660,7 +5711,7 @@ async fn load_wallet_policy_for_update(
         .get("encrypted_data")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ApiError::InternalError("Missing encrypted_data in policy".to_string()))?;
-    let seed = format!("wallet-policy:{}", wallet_id);
+    let seed = policy_seeds(of, wallet_id).encryption;
     let decrypted = {
         let keystore = state.keystore.read().await;
         let encrypted_bytes = base64::decode(encrypted_data_b64)
@@ -5675,18 +5726,23 @@ async fn load_wallet_policy_for_update(
     Ok((Some(policy), PolicyMeta { version, locked, updated_at }))
 }
 
+/// The wallet's own policy (`agent`), as the routes that sign with the
+/// wallet's own keys judge by it.
 async fn load_wallet_policy(
     state: &AppState,
     wallet_id: &str,
     customer: Option<&crate::crypto::Customer>,
 ) -> Result<Option<shared_tee_helpers::wallet_policy::Policy>, ApiError> {
-    Ok(load_wallet_policy_with_owner(state, wallet_id, customer).await?.map(|(policy, _)| policy))
+    Ok(load_wallet_policy_with_owner(state, PolicyOf::Agent, wallet_id, customer).await?.map(|(policy, _)| policy))
 }
 
-/// The wallet's policy, and the account the contract records as the one that
-/// stored it (`owner` of its `get_wallet_policy`), from one read of the chain.
+/// One of the wallet's policies, `of`, and the account the contract records
+/// as the one that stored it (`owner` of its `get_wallet_policy`), from one
+/// read of the chain. The entry is the one filed under [`policy_pubkey`];
+/// `None` is no policy on chain.
 pub(crate) async fn load_wallet_policy_with_owner(
     state: &AppState,
+    of: PolicyOf,
     wallet_id: &str,
     customer: Option<&crate::crypto::Customer>,
 ) -> Result<Option<(shared_tee_helpers::wallet_policy::Policy, Option<String>)>, ApiError> {
@@ -5694,7 +5750,7 @@ pub(crate) async fn load_wallet_policy_with_owner(
         ApiError::InternalError("NEAR client not configured".to_string())
     })?;
 
-    let wallet_pubkey = derive_wallet_ed25519_pubkey(state, customer, wallet_id).await?;
+    let wallet_pubkey = policy_pubkey(state, customer, of, wallet_id).await?;
 
     let policy_view = near_client
         .get_wallet_policy(&wallet_pubkey)
@@ -5740,7 +5796,7 @@ pub(crate) async fn load_wallet_policy_with_owner(
         .get("encrypted_data")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ApiError::InternalError("Missing encrypted_data in policy".to_string()))?;
-    let seed = format!("wallet-policy:{}", wallet_id);
+    let seed = policy_seeds(of, wallet_id).encryption;
     let decrypted = {
         let keystore = state.keystore.read().await;
         let encrypted_bytes = base64::decode(encrypted_data_b64)
@@ -6187,11 +6243,13 @@ async fn wallet_sign_handler(
     let request_hash = wallet_policy::request_hash(&req.op);
 
     // 1. What the owner's policy says of the operation: the one judgement both
-    //    doors share (`policy_verdict`).
+    //    doors share (`policy_verdict`), under the wallet's own policy — the
+    //    one over the keys this route signs with.
     let policy = match policy_verdict(
         &state,
         customer.as_ref(),
         principal.as_ref(),
+        PolicyOf::Agent,
         &req.wallet_id,
         &req.op,
         req.usage.as_ref(),
@@ -6216,7 +6274,7 @@ async fn wallet_sign_handler(
                     // tradeoff (we do not defend against a compromised coordinator; it is the access
                     // path). See plan "Trusted ops under multisig".
                     let wallet_pubkey =
-                        derive_wallet_ed25519_pubkey(&state, customer.as_ref(), &req.wallet_id).await?;
+                        policy_pubkey(&state, customer.as_ref(), PolicyOf::Agent, &req.wallet_id).await?;
                     // The policy judged by IS the on-chain policy here: the stand-in for an
                     // absent one names no `requires_approval` and carries no
                     // approval block, and those are the only two things that can
@@ -6843,9 +6901,9 @@ pub(crate) enum PolicyVerdict {
     /// Judged by the engine. `stated` is the policy on chain, `None` when the
     /// wallet has none; the decision was made against `policy_to_judge_by(stated)`.
     /// `stored_by` is the account the contract records as the one that stored
-    /// that policy: who may change it. The wallet's own key signs under a
-    /// policy whoever stored it; a wallet contract is served under its
-    /// owner's only (`custody`).
+    /// that policy: who may change it. The wallet's own key signs under its
+    /// policy whoever stored it; a wallet contract is served under a policy of
+    /// its own that its owner stored, and no other (`custody`).
     Judged {
         stated: Option<shared_tee_helpers::wallet_policy::Policy>,
         stored_by: Option<String>,
@@ -6853,11 +6911,13 @@ pub(crate) enum PolicyVerdict {
     },
 }
 
-/// The one judgement of an operation by the wallet's policy, for every door
-/// that signs or answers whether it would: `/wallet/sign`,
-/// `/wallet/check-policy`. The order is fixed here, so the doors cannot
-/// disagree: the principal's fences, the decoder gate, the policy from the
-/// chain, the stand-in for an absent one, the engine.
+/// The one judgement of an operation by one of the wallet's policies, for
+/// every door that signs or answers whether it would: `/wallet/sign` and
+/// `/wallet/contract/prepare`, each under the policy over what it signs
+/// (`agent` and `wallet_contract`), and `/wallet/check-policy` under the one
+/// it is asked about. The order is fixed here, so the doors cannot disagree:
+/// the principal's fences, the decoder gate, the policy `of` from the chain,
+/// the stand-in for an absent one, the engine.
 ///
 /// With `usage` the engine enforces the stateful rules (velocity, rate) as
 /// well; without it, the stateless ones only.
@@ -6877,6 +6937,7 @@ pub(crate) async fn policy_verdict(
     state: &AppState,
     customer: Option<&crate::crypto::Customer>,
     principal: Option<&near_primitives::types::AccountId>,
+    of: PolicyOf,
     wallet_id: &str,
     op: &shared_tee_helpers::wallet_policy::Op,
     usage: Option<&serde_json::Value>,
@@ -6902,7 +6963,7 @@ pub(crate) async fn policy_verdict(
         }
     }
 
-    let (stated, stored_by) = match load_wallet_policy_with_owner(state, wallet_id, customer).await? {
+    let (stated, stored_by) = match load_wallet_policy_with_owner(state, of, wallet_id, customer).await? {
         Some((policy, stored_by)) => (Some(policy), stored_by),
         None => (None, None),
     };
@@ -6916,7 +6977,9 @@ pub(crate) async fn policy_verdict(
     Ok(PolicyVerdict::Judged { stated, stored_by, decision })
 }
 
-/// Pre-flight policy check for a canonical `op` — the SAME engine `/wallet/sign` uses.
+/// Pre-flight policy check for a canonical `op` — the SAME judgement `/wallet/sign`
+/// (`agent`) and `/wallet/contract/prepare` (`wallet_contract`) make, under the policy
+/// `policy_of` names.
 ///
 /// Decrypts the on-chain policy (which NEVER leaves the keystore) and runs
 /// `wallet_policy::evaluate(policy, op, usage, now)`. Returns only the decision plus the
@@ -6947,6 +7010,7 @@ async fn wallet_check_policy_handler(
         &state,
         customer.as_ref(),
         principal.as_ref(),
+        req.policy_of,
         &req.wallet_id,
         &req.op,
         req.usage.as_ref(),
@@ -7019,23 +7083,30 @@ async fn wallet_check_policy_handler(
     Ok(Json(response))
 }
 
-/// The wallet's key as the contract stores it and as a policy statement names
-/// it: `ed25519:<hex>` of the wallet's NEAR key.
-async fn policy_wallet_pubkey(
-    state: &AppState,
-    customer: Option<&crate::crypto::Customer>,
-    wallet_id: &str,
-) -> Result<String, ApiError> {
-    let key = state
-        .keystore
-        .read()
+/// The key one of a wallet's policies is filed under on chain ([`policy_pubkey`]):
+/// what `get_wallet_policy` and `store_wallet_policy` take as `wallet_pubkey`
+/// for it.
+async fn wallet_policy_pubkey_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<WalletPolicyPubkeyRequest>,
+) -> Result<Json<WalletPolicyPubkeyResponse>, ApiError> {
+    if !state.is_ready() {
+        return Err(ApiError::Unauthorized("Keystore not ready.".to_string()));
+    }
+
+    validate_wallet_id(&req.wallet_id)?;
+    let customer = extract_customer_from_header(&headers)?;
+    state
+        .ensure_customer_loaded(customer.as_ref())
         .await
-        .get_public_key_for_seed(customer, &wallet_seed(wallet_id, "near"))
-        .map_err(|e| ApiError::InternalError(format!("Failed to derive public key: {}", e)))?;
-    Ok(format!("ed25519:{}", hex::encode(key.as_bytes())))
+        .map_err(ApiError::from_customer_load)?;
+    let wallet_pubkey = policy_pubkey(&state, customer.as_ref(), req.policy_of, &req.wallet_id).await?;
+    Ok(Json(WalletPolicyPubkeyResponse { wallet_pubkey }))
 }
 
-/// Encrypt a wallet policy for on-chain storage.
+/// Encrypt a wallet policy for on-chain storage, to the encryption key of the
+/// policy `policy_of` names ([`policy_seeds`]).
 ///
 /// The bytes encrypted are the bytes of `policy_json` as they arrived, and the
 /// answer carries the registration key's statement over the pair
@@ -7062,14 +7133,14 @@ pub(crate) async fn wallet_encrypt_policy_handler(
         .map_err(ApiError::from_customer_load)?;
     let signer = crate::custody::policy_statement_signer(&state)?;
 
-    let seed = format!("wallet-policy:{}", req.wallet_id);
+    let seed = policy_seeds(req.policy_of, &req.wallet_id).encryption;
     let encrypted = state
         .keystore
         .read()
         .await
         .encrypt(customer.as_ref(), &seed, req.policy_json.as_bytes())
         .map_err(|e| ApiError::InternalError(format!("Encryption failed: {}", e)))?;
-    let wallet_pubkey = policy_wallet_pubkey(&state, customer.as_ref(), &req.wallet_id).await?;
+    let wallet_pubkey = policy_pubkey(&state, customer.as_ref(), req.policy_of, &req.wallet_id).await?;
 
     Ok(Json(WalletEncryptPolicyResponse {
         encrypted_base64: base64::encode(&encrypted),
@@ -7078,7 +7149,8 @@ pub(crate) async fn wallet_encrypt_policy_handler(
 }
 
 /// Open a wallet policy: the plaintext of `encrypted_data`, byte for byte,
-/// with the registration key's statement over the pair
+/// decrypted with the encryption key of the policy `policy_of` names, with the
+/// registration key's statement over the pair
 /// ([`crate::custody::policy_statement`]). What a page shows as a stored
 /// policy, or signs into a transaction after its approvers released it, is
 /// held to the ciphertext by that statement.
@@ -7099,7 +7171,7 @@ pub(crate) async fn wallet_open_policy_handler(
         .map_err(ApiError::from_customer_load)?;
     let signer = crate::custody::policy_statement_signer(&state)?;
 
-    let seed = format!("wallet-policy:{}", req.wallet_id);
+    let seed = policy_seeds(req.policy_of, &req.wallet_id).encryption;
     let encrypted = base64::decode(&req.encrypted_data)
         .map_err(|e| ApiError::BadRequest(format!("encrypted_data is not valid base64: {}", e)))?;
     let decrypted = state
@@ -7107,8 +7179,13 @@ pub(crate) async fn wallet_open_policy_handler(
         .read()
         .await
         .decrypt(customer.as_ref(), &seed, &encrypted)
-        .map_err(|_| ApiError::BadRequest("encrypted_data did not decrypt as this wallet's policy".to_string()))?;
-    let wallet_pubkey = policy_wallet_pubkey(&state, customer.as_ref(), &req.wallet_id).await?;
+        .map_err(|_| {
+            ApiError::BadRequest(format!(
+                "encrypted_data did not decrypt as this wallet's `{}` policy",
+                req.policy_of.as_str()
+            ))
+        })?;
+    let wallet_pubkey = policy_pubkey(&state, customer.as_ref(), req.policy_of, &req.wallet_id).await?;
     let statement = signer.state(&wallet_pubkey, &encrypted, &decrypted)?;
     let policy_json = String::from_utf8(decrypted)
         .map_err(|_| ApiError::BadRequest("the policy in encrypted_data is not text".to_string()))?;
@@ -7116,11 +7193,11 @@ pub(crate) async fn wallet_open_policy_handler(
     Ok(Json(WalletOpenPolicyResponse { policy_json, statement }))
 }
 
-/// Decrypt a wallet policy for owner-view / config sync. This is NOT the signing
-/// decision path (`/check-policy` and `/wallet/sign` decide WITHOUT returning the
+/// Decrypt a wallet policy, the one `policy_of` names, for owner-view / config sync.
+/// This is NOT the signing decision path (`/check-policy` and `/wallet/sign` decide WITHOUT returning the
 /// policy). The coordinator caches the result in `wallet_accounts.policy_json` and uses
 /// it for owner display + `authorized_key_hashes` — pre-existing behavior.
-async fn wallet_decrypt_policy_handler(
+pub(crate) async fn wallet_decrypt_policy_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(req): Json<WalletDecryptPolicyRequest>,
@@ -7136,7 +7213,7 @@ async fn wallet_decrypt_policy_handler(
         .await
         .map_err(ApiError::from_customer_load)?;
 
-    let seed = format!("wallet-policy:{}", req.wallet_id);
+    let seed = policy_seeds(req.policy_of, &req.wallet_id).encryption;
     let encrypted_bytes = base64::decode(&req.encrypted_policy_data)
         .map_err(|e| ApiError::BadRequest(format!("Invalid base64 in encrypted_policy_data: {}", e)))?;
     let decrypted = {

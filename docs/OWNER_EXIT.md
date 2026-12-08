@@ -67,7 +67,9 @@ A wallet in an owner's scope is deterministic: `wallet_id = f(account, seed, own
 With no seed in the link the owner's next free numbered seed is taken — `0`, `1`, `2`, ….
 
 The policy of a wallet in an owner's scope is stored by the owner account and by no other:
-the keystore signs a policy for that sender alone, and `403` for any other.
+the keystore signs a policy for that sender alone, and `403` for any other. A wallet with a
+wallet contract has two policies, its own and its wallet contract's, each held to the same
+rules, the ones below included.
 
 An agent that already works on a wallet without an owner can move to one with an exit: it
 is a new wallet at a new address, the funds move by an ordinary transfer, and the venue
@@ -90,8 +92,8 @@ a way round it, so the owner's exit needs the same quorum:
 - the owner names the same accounts and threshold in the DAO (`set_exit_approvers`) —
   the first set takes effect at once, every later change needs the quorum of the set in
   force;
-- the keystore signs a locked policy for the owner's wallet only when the DAO's set equals
-  the policy's, and the owner is none of its approvers: a lock that names the account
+- the keystore signs a locked policy for the owner's wallet — either of a wallet's two —
+  only when the DAO's set equals the policy's, and the owner is none of its approvers: a lock that names the account
   storing it is refused when it is stored, so the owner's account has no vote on the
   policy or on the exit. An approver account the owner's key controls (a sub-account,
   an account under the same seed phrase) still votes with it;

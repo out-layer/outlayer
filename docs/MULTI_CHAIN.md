@@ -14,9 +14,9 @@ Agent Custody lets AI agents hold and manage funds through TEE-held wallets with
 
 Each seed is HMAC-SHA256'd with the wallet's master secret inside the keystore enclave. Nothing is stored: every address is derived on request from the `wallet_id`.
 
-## One policy per wallet
+## The wallet's policy
 
-The policy is **one per `wallet_id`**, stored on chain under the wallet's NEAR public key (`wallet_pubkey`), and it governs every chain. What it can check differs by chain:
+A wallet's policy (`agent`) is stored on chain under the wallet's NEAR public key (`wallet_pubkey`), and it governs every chain the wallet signs for. An agent with a wallet contract has a second policy, the wallet contract's own (`wallet_contract`), an entry of its own under a key of its own: it judges what the enclave co-signs from that contract, on NEAR alone, and the agent's policy judges the working account ([ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md#7-limits-and-usage)). The chains below are the agent's policy's. What it can check differs by chain:
 
 - **NEAR and intents operations** carry a token, an amount and a recipient, so every rule applies: capabilities, transaction types, per-transaction and cumulative limits, whitelists, time windows, rate limit, approvals, freeze.
 - **EVM and Solana signing** carries no amount, token or recipient the keystore can read. Only `frozen`, `time_restrictions` and the `evm_sign` / `solana_sign` capability apply. Limits, whitelists and the rate limit do not, and `requires_approval` on these capabilities is refused rather than ignored.

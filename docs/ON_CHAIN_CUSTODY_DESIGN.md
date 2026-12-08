@@ -3,8 +3,9 @@
 Agent On-chain custody keeps an AI agent's balance in the NEAR Intents wallet
 contract, under a pair of keys: the agent's and one held in OutLayer's
 enclave (Intel TDX). The chain requires both signatures on every move. The
-enclave signs only an operation the owner's policy allows, and the agent signs
-last. Neither key moves anything alone, and neither does OutLayer, the agent's
+enclave signs only an operation the wallet contract's own policy
+(`wallet_contract`) allows, and the agent signs last; the agent's working
+account is judged by the agent's policy (`agent`). Neither key moves anything alone, and neither does OutLayer, the agent's
 machine or NEAR MPC.
 
 It is built from parts that already exist, used the way their authors meant
@@ -121,7 +122,7 @@ What each party can do alone:
 | Enclave (E) | refuse | move anything out of the wallet contract: A is required |
 | Coordinator / API | carry and relay | sign either half, or ask in the agent's name |
 | NEAR MPC | reach E, through the master | reach A; move anything in the wallet contract |
-| Owner account | store the policy, freeze, approve while the policy is not locked; hold both keys after an exit | — |
+| Owner account | store the policies, freeze, approve while the policy is not locked; hold both keys after an exit | — |
 | Wallet contract | — | execute without both signatures |
 
 ## 4. One operation
@@ -145,11 +146,16 @@ Three rules make this more than "two signatures":
   with what it asked for before it signs. A refused or a waiting operation
   leaves no half of a move anywhere.
 
-## 5. The owner's policy
+## 5. The owner's policies
 
-The policy is the owner's, stored on NEAR by the owner account and changed by
-no one else. The enclave reads it from the chain and holds every operation to
-it before the second signature exists:
+An agent with a wallet contract has two policies, both the owner's, stored on
+NEAR by the owner account and changed by no one else. The wallet contract's
+policy is stored in the policy contract (`outlayer.near`) under a key the
+enclave derives for it; the enclave reads it from the chain before it gives
+its half, and holds every operation of the wallet contract to it. The
+working account's policy is stored there under the working account's own key
+and governs what the enclave signs for that account alone. Each policy has
+the same rules:
 
 | Rule | What the owner sets |
 |---|---|
@@ -158,12 +164,40 @@ it before the second signature exists:
 | Addresses | an allowlist or a blocklist of receivers |
 | Approvals | M of N approvers sign the exact operation in their own wallets; an amount per period goes out without them, and a payment to an address off the allowlist can wait for them instead of being refused |
 | Lock | a change of the policy, lifting the owner's freeze and an exit need the same approvers; the account that stores the policy is not one of them |
-| Freeze | one transaction from the owner straight to the contract stops new requests at once; under a lock only the approvers' quorum lifts it |
+| Freeze | one transaction from the owner straight to the contract stops new requests at once; under a lock only that policy's approvers' quorum lifts it, with a policy write carrying `unfreeze` and that policy's `policy_of` |
 
-One policy covers the wallet contract and the working account together, with
-one set of limits, so the owner writes the rules once. An agent can ask for
-anything; what is outside the policy is never signed, however the request is
-worded.
+Each policy has its own version, limits and counters, approvers, lock and
+freeze, and an approver's vote is bound to the key of the policy it is about.
+Nothing links the two entries: `freeze_wallet` freezes the entry it names,
+and each is locked or unlocked on its own. The wallet contract's entry
+(`contract_policy_pubkey`) stops what leaves the wallet contract; the agent's
+entry stops the working account; freezing one leaves the other running. If
+the agent's key may have leaked, the wallet contract's entry is the one that
+stops moves made with that key. The owner is responsible for freezing both:
+from anywhere but the site, with one `freeze_wallet` action per key in one
+transaction.
+The owner stores both in one NEAR transaction of two `store_wallet_policy`
+actions, which apply together or not at all. OutLayer's site writes the same
+approvers and lock into both and freezes and unfreezes both in one
+transaction. Below the site, only a locked policy is held to the others: the
+keystore signs it only with the owner's exit approvers and threshold in
+force, so two locked policies stored together have the same approvers;
+whether each is locked is its own write. A wallet contract with
+no policy of its own is judged by the built-in default: every operation but
+a call to the intents contract. At the start the agent holds no money and
+the owner is not asked; the owner sets both policies when the agent gets
+money, and the site says so where a wallet contract is funded and where its
+setup ends. The wallet contract's policy must be stored by the wallet's exit
+owner: stored by any other account, every operation of the wallet contract
+answers `403 policy_denied`; the working account's policy is enforced
+whoever stored it. An agent can ask for anything; what
+is outside the policy is never signed, however the request is worded.
+
+The cost of two policies: the lock is equal across them only because the
+site writes it so. With the working account's policy
+unlocked and the wallet contract's locked, a thief of the owner's key
+rewrites the working account's policy and reaches the working account's
+balance plus what the wallet contract's policy lets move to it per period.
 
 ## 6. What a compromise reaches
 
@@ -172,16 +206,16 @@ worded.
 | The enclave's memory | E, and no signature of the agent: nothing moves. The agent signs last, so no signed half of a refused move exists to be found |
 | OutLayer's governance: a hostile build or upgrade | E at most, and still no move without the agent's signature |
 | The coordinator | no key and no move; the enclave verifies the agent's signature and reads the wallet contract itself |
-| The agent's machine | A. Every operation still passes the enclave's policy; the owner freezes the wallet |
+| The agent's machine | A. Every operation still passes the enclave's policy; the owner freezes both policies, and the wallet contract's freeze is the one that stops moves made with A |
 | A prompt injection into the agent | an operation request, which the enclave judges by the policy |
-| The owner's key, under a locked policy | on a wallet contract account with no access key, what the policy allows per period: a change of the policy, its unlock, lifting a freeze and an exit need the approvers' quorum. A thief can freeze again, which leaves the funds safe but stuck. A wallet contract on the owner's own account is under that account's keys. Without a lock the owner's key is the whole authority over the policy; the threat model, sections 2.7 and 2.8, compares the lock with a delay on the owner's actions |
+| The owner's key, under a locked policy | on a wallet contract account with no access key, what the wallet contract's policy allows per period: a change of the policy, its unlock, lifting a freeze and an exit need the approvers' quorum. A thief can freeze again, which leaves the funds safe but stuck. A wallet contract on the owner's own account is under that account's keys. Without a lock the owner's key is the whole authority over the policy; the threat model, sections 2.7 and 2.8, compares the lock with a delay on the owner's actions |
 | NEAR MPC | E, through the master; not A, which comes from the owner's own signature. Nothing moves |
 
 On a wallet contract account with no access key (the `0s…` default and a
 sub-account the setup made), nothing leaves the wallet contract without both
-signatures, and the enclave gives its own only to an operation the owner's
-policy allows. None of the systems on the list moves funds alone, the network
-that derives keys included.
+signatures, and the enclave gives its own only to an operation the wallet
+contract's policy allows. None of the systems on the list moves funds alone,
+the network that derives keys included.
 
 ## 7. Leaving without OutLayer
 
@@ -231,7 +265,8 @@ to add on the wallet's side.
 ## 10. What the agent keeps: every other part of OutLayer
 
 The wallet contract holds the agent's main balance. Everything else an agent
-does with OutLayer stays as it is, under the same owner and the same policy:
+does with OutLayer stays as it is, under the same owner and the working
+account's policy:
 
 - **TEE custody, the working account.** Its keys live in the enclave. It signs
   on NEAR, in NEAR Intents, on EVM chains and Solana, holds a confidential
@@ -256,18 +291,25 @@ the way an exchange runs a hot and a cold wallet:
 1. The main balance stands in the wallet contract, under two signatures.
 2. For work that needs speed or another chain, the agent moves an amount out
    of the wallet contract to its working account: one operation, under both
-   signatures and the policy.
-3. On the working account the enclave signs by itself, within the same
-   policy. A connector trades on Hyperliquid or Polymarket, the agent pays on
+   signatures and the wallet contract's policy.
+3. On the working account the enclave signs by itself, within the working
+   account's policy. A connector trades on Hyperliquid or Polymarket, the agent pays on
    an EVM chain or Solana, places limit orders, holds a confidential balance:
    no transaction on NEAR and no gas per move.
 4. When the work is done the agent sends what is left, and what it earned,
    back to the wallet contract.
 
-The policy does not change between the two: one policy of the owner, with one
-set of limits and the same approvers, covers the wallet contract and the
-working account together. The owner decides how much the agent may take out
-and keep at work; the rest stays where the chain requires two signatures.
+Each side has its own policy. The wallet contract's limits are how much the
+agent may take out per period; the working account's govern what the enclave
+signs there alone. The site's protected start of the working account's
+policy marks the wallet contract exempt (`rules.recipients`), so a return to
+it of NEAR, or of a token inside NEAR Intents, is never stopped by the working
+account's daily limit. It is still held to the token list: under the
+protected start, NEAR and the tokens with a limit row, so a token without one
+cannot be returned until the owner adds a row. A token on the working
+account's NEAR account returns by an `ft_transfer` call, which is counted and
+needs calls allowed. The owner decides how much the agent may take out and keep at work;
+the rest stays where the chain requires two signatures.
 
 The two modes of custody solve different problems, and an agent uses both.
 

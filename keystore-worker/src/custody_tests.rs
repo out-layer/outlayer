@@ -347,13 +347,44 @@ mod at_the_door {
         public_key: String,
         extensions: Vec<String>,
         signature_allowed: bool,
-        /// `(stored by, frozen, the policy)`; `None` is no policy on chain.
-        policy: Option<(String, bool, serde_json::Value)>,
+        /// The wallet contract's policy, the entry filed under the key of
+        /// `contract-policy:{wallet}`.
+        policy: Entry,
+        /// The agent's own policy, the entry filed under the wallet's NEAR key.
+        agent_policy: Entry,
+        /// The `wallet_pubkey` of every `get_wallet_policy` asked.
+        policies_asked: Vec<String>,
         /// The wallet contract's views that were asked for, each with the
         /// block it was asked at.
         views_asked: Vec<(String, serde_json::Value)>,
         /// The block each read of the DAO's list of builds was asked at.
         builds_asked_at: Vec<serde_json::Value>,
+    }
+
+    /// A policy entry on chain: `(stored by, frozen, the policy)`; `None` is
+    /// no policy on chain.
+    type Entry = Option<(String, bool, serde_json::Value)>;
+
+    /// The entry of the policy `of` on the stand's chain.
+    fn entry_of(chain: &mut Chain, of: PolicyOf) -> &mut Entry {
+        match of {
+            PolicyOf::Agent => &mut chain.agent_policy,
+            PolicyOf::WalletContract => &mut chain.policy,
+        }
+    }
+
+    /// The wallet contract's policy and the agent's, stored on the stand's chain.
+    fn store(stand: &Stand, contract: Entry, agent: Entry) {
+        let mut chain = stand.chain.lock().unwrap();
+        (chain.policy, chain.agent_policy) = (contract, agent);
+    }
+
+    /// The key the policy `of` of the stand's wallet is filed under, in the
+    /// owner's scope.
+    fn filed_under(keystore: &Keystore, of: PolicyOf) -> String {
+        let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
+        let key = keystore.get_public_key_for_seed(Some(&customer), &crate::api::policy_seeds(of, WALLET).signing).unwrap();
+        format!("ed25519:{}", hex::encode(key.as_bytes()))
     }
 
     /// The final block the chain answers `view_account` from.
@@ -403,15 +434,19 @@ mod at_the_door {
             extensions: Vec::new(),
             signature_allowed: true,
             policy: Some((OWNER.to_string(), false, json!({}))),
+            agent_policy: Some((OWNER.to_string(), false, json!({}))),
+            policies_asked: Vec::new(),
             views_asked: Vec::new(),
             builds_asked_at: Vec::new(),
         }));
 
+        // each entry under the key it is filed under, encrypted to its own seed
+        let (contract_entry, agent_entry) = (filed_under(&keystore, PolicyOf::WalletContract), filed_under(&keystore, PolicyOf::Agent));
         let encrypt = {
             let keystore = keystore.clone();
-            move |policy: &serde_json::Value| {
+            move |of: PolicyOf, policy: &serde_json::Value| {
                 let sealed = keystore
-                    .encrypt(Some(&customer), &format!("wallet-policy:{WALLET}"), policy.to_string().as_bytes())
+                    .encrypt(Some(&customer), &crate::api::policy_seeds(of, WALLET).encryption, policy.to_string().as_bytes())
                     .unwrap();
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sealed)
             }
@@ -423,6 +458,7 @@ mod at_the_door {
                 let chain = answers.lock().unwrap().clone();
                 let answers = answers.clone();
                 let encrypt = encrypt.clone();
+                let (contract_entry, agent_entry) = (contract_entry.clone(), agent_entry.clone());
                 async move {
                     let (id, params) = (body["id"].clone(), body["params"].clone());
                     if body["method"] == "block" {
@@ -462,12 +498,31 @@ mod at_the_door {
                         "w_public_key" => json!(chain.public_key),
                         "w_extensions" => json!(chain.extensions),
                         "w_is_signature_allowed" => json!(chain.signature_allowed),
-                        "get_wallet_policy" => match &chain.policy {
-                            None => serde_json::Value::Null,
-                            Some((owner, frozen, policy)) => {
-                                json!({ "owner": owner, "frozen": frozen, "encrypted_data": encrypt(policy) })
+                        "get_wallet_policy" => {
+                            let args = base64::Engine::decode(
+                                &base64::engine::general_purpose::STANDARD,
+                                params["args_base64"].as_str().unwrap(),
+                            )
+                            .unwrap();
+                            let asked = serde_json::from_slice::<serde_json::Value>(&args).unwrap()["wallet_pubkey"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                            answers.lock().unwrap().policies_asked.push(asked.clone());
+                            let (of, entry) = if asked == contract_entry {
+                                (PolicyOf::WalletContract, &chain.policy)
+                            } else if asked == agent_entry {
+                                (PolicyOf::Agent, &chain.agent_policy)
+                            } else {
+                                panic!("the chain is asked for a policy filed under no key of this wallet: {asked}")
+                            };
+                            match entry {
+                                None => serde_json::Value::Null,
+                                Some((owner, frozen, policy)) => {
+                                    json!({ "owner": owner, "frozen": frozen, "encrypted_data": encrypt(of, policy) })
+                                }
                             }
-                        },
+                        }
                         other => panic!("the chain is not asked for {other}: {params}"),
                     };
                     Json(json!({"jsonrpc": "2.0", "id": id, "result": {
@@ -692,11 +747,13 @@ mod at_the_door {
         assert!(ask().await.to_lowercase().contains("approval"));
     }
 
-    /// The two ways of custody judge alike. For every policy of the table the
-    /// wallet's own key is held to, and every operation a wallet contract
-    /// makes on this network, `prepare` answers what the pre-flight of the
-    /// wallet's own key answers for the same wallet: allowed, frozen, refused
-    /// for the same reason, or waiting for the approvers.
+    /// The two ways of custody judge alike under the same policy. For every
+    /// policy of the table the wallet's own key is held to, stored as the
+    /// wallet contract's policy and as the agent's, and every operation a
+    /// wallet contract makes on this network, `prepare` answers what the
+    /// pre-flight of the wallet's own key answers for the same wallet:
+    /// allowed, frozen, refused for the same reason, or waiting for the
+    /// approvers.
     #[tokio::test]
     async fn a_wallet_contract_is_judged_as_the_wallets_own_key_is() {
         let stand = stand().await;
@@ -739,96 +796,116 @@ mod at_the_door {
         })
     }
 
+    /// The approvers of [`an_operation_is_prepared_over_its_votes_as_the_wallets_own_key_signs`]
+    /// and the next tests: a, b and c pinned to their keys, two of them a quorum.
+    const A: [u8; 32] = [0xa1; 32];
+    const B: [u8; 32] = [0xb1; 32];
+    const C: [u8; 32] = [0xc1; 32];
+
+    fn two_of_three() -> serde_json::Value {
+        let pinned = |key: &[u8; 32]| {
+            format!("ed25519:{}", bs58::encode(ed25519_dalek::SigningKey::from_bytes(key).verifying_key().to_bytes()).into_string())
+        };
+        json!({"approval": {"threshold": {"required": 2}, "approvers": [
+            {"id": "a.testnet", "role": "signer", "pubkey": pinned(&A)},
+            {"id": "b.testnet", "role": "signer", "pubkey": pinned(&B)},
+            {"id": "c.testnet", "role": "signer", "pubkey": pinned(&C)}]}})
+    }
+
+    /// One approver's YES, as its wallet signs it, over the operation of
+    /// `hash` on the policy filed under `wallet_pubkey`.
+    fn approve(who: &str, key: &[u8; 32], wallet_pubkey: &str, hash: &str, until: u64) -> serde_json::Value {
+        use shared_tee_helpers::contract_vote::{vote_message, VoteVerb};
+        nep413_vote(who, key, &vote_message(VoteVerb::Approve, "ap-1", wallet_pubkey, hash, until), "outlayer.testnet")
+    }
+
+    fn ballot(approvals: Vec<serde_json::Value>, rejections: Vec<serde_json::Value>, until: u64) -> serde_json::Value {
+        json!({"approval_id": "ap-1", "recipient": "outlayer.testnet", "valid_until": until, "approvals": approvals, "rejections": rejections})
+    }
+
     /// A wallet contract's operation the policy sends to the approvers is
     /// prepared over the votes exactly as the wallet's own key signs over
-    /// them: the quorum carries it; one vote short, a veto, a ballot past its
-    /// end, votes over another operation, a stranger's vote and one approver
-    /// counted twice do not. For each ballot `prepare` and `/wallet/sign`
-    /// answer alike.
+    /// them, the same policy stored as each: the quorum carries it; one vote
+    /// short, a veto, a ballot past its end, votes over another operation, a
+    /// stranger's vote and one approver counted twice do not. Each door takes
+    /// the votes over the key its own policy is filed under; for each ballot
+    /// `prepare` and `/wallet/sign` answer alike.
     #[tokio::test]
     async fn an_operation_is_prepared_over_its_votes_as_the_wallets_own_key_signs() {
         use shared_tee_helpers::contract_vote::{vote_message, VoteVerb};
         let stand = stand().await;
-        let (a, b, c, stranger) = ([0xa1u8; 32], [0xb1u8; 32], [0xc1u8; 32], [0xd1u8; 32]);
-        let pinned = |key: &[u8; 32]| {
-            format!("ed25519:{}", bs58::encode(ed25519_dalek::SigningKey::from_bytes(key).verifying_key().to_bytes()).into_string())
-        };
-        let policy = json!({"approval": {"threshold": {"required": 2}, "approvers": [
-            {"id": "a.testnet", "role": "signer", "pubkey": pinned(&a)},
-            {"id": "b.testnet", "role": "signer", "pubkey": pinned(&b)},
-            {"id": "c.testnet", "role": "signer", "pubkey": pinned(&c)}]}});
-        stand.chain.lock().unwrap().policy = Some((OWNER.to_string(), false, policy));
+        let (a, b, c, stranger) = (A, B, C, [0xd1u8; 32]);
+        store(&stand, Some((OWNER.to_string(), false, two_of_three())), Some((OWNER.to_string(), false, two_of_three())));
 
         let op = json!({"kind": "transfer", "to": "bob.testnet", "amount": "5"});
         let other_op = json!({"kind": "transfer", "to": "bob.testnet", "amount": "6"});
         let hash_of = |op: &serde_json::Value| {
             shared_tee_helpers::wallet_policy::request_hash(&serde_json::from_value(op.clone()).unwrap())
         };
-        let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
-        let wallet_pubkey = crate::api::derive_wallet_ed25519_pubkey(&stand.state, Some(&customer), WALLET).await.unwrap();
         let recipient = "outlayer.testnet";
         let until = now() + 3600;
-        let approve = |who: &str, key: &[u8; 32], hash: &str, until: u64| {
-            nep413_vote(who, key, &vote_message(VoteVerb::Approve, "ap-1", &wallet_pubkey, hash, until), recipient)
-        };
-        let reject = |who: &str, key: &[u8; 32], hash: &str| {
-            nep413_vote(who, key, &vote_message(VoteVerb::Reject, "ap-1", &wallet_pubkey, hash, until), recipient)
-        };
-        let ballot = |approvals: Vec<serde_json::Value>, rejections: Vec<serde_json::Value>, until: u64| {
-            json!({"approval_id": "ap-1", "recipient": recipient, "valid_until": until, "approvals": approvals, "rejections": rejections})
+        let reject = |who: &str, key: &[u8; 32], wallet_pubkey: &str, hash: &str| {
+            nep413_vote(who, key, &vote_message(VoteVerb::Reject, "ap-1", wallet_pubkey, hash, until), recipient)
         };
         let hash = hash_of(&op);
         let other = hash_of(&other_op);
 
-        let cases: Vec<(&str, Option<serde_json::Value>, Option<&str>)> = vec![
-            ("no ballot", None, Some("approv")),
-            ("the quorum", Some(ballot(vec![approve("a.testnet", &a, &hash, until), approve("b.testnet", &b, &hash, until)], vec![], until)), None),
-            ("one vote short", Some(ballot(vec![approve("a.testnet", &a, &hash, until)], vec![], until)), Some("1 of 2")),
-            (
-                "the quorum and a veto",
-                Some(ballot(
-                    vec![approve("a.testnet", &a, &hash, until), approve("b.testnet", &b, &hash, until)],
-                    vec![reject("c.testnet", &c, &hash)],
-                    until,
-                )),
-                Some("vetoed by approver c.testnet"),
-            ),
-            (
-                "a ballot past its end",
-                Some(ballot(vec![approve("a.testnet", &a, &hash, now() - 1), approve("b.testnet", &b, &hash, now() - 1)], vec![], now() - 1)),
-                Some("expired"),
-            ),
-            (
-                "votes over another operation",
-                Some(ballot(vec![approve("a.testnet", &a, &other, until), approve("b.testnet", &b, &other, until)], vec![], until)),
-                Some("0 of 2"),
-            ),
-            (
-                "a stranger's vote",
-                Some(ballot(vec![approve("a.testnet", &a, &hash, until), approve("d.testnet", &stranger, &hash, until)], vec![], until)),
-                Some("1 of 2"),
-            ),
-            (
-                "one approver twice",
-                Some(ballot(vec![approve("a.testnet", &a, &hash, until), approve("a.testnet", &a, &hash, until)], vec![], until)),
-                Some("1 of 2"),
-            ),
-            (
-                "an approver's vote by another key",
-                Some(ballot(vec![approve("a.testnet", &a, &hash, until), approve("b.testnet", &c, &hash, until)], vec![], until)),
-                Some("1 of 2"),
-            ),
-        ];
-        for (case, approval_info, refused) in cases {
+        // the same ballots, each over the key of the policy it is shown to
+        let cases = |w: &str| -> Vec<(&'static str, Option<serde_json::Value>, Option<&'static str>)> {
+            vec![
+                ("no ballot", None, Some("approv")),
+                ("the quorum", Some(ballot(vec![approve("a.testnet", &a, w, &hash, until), approve("b.testnet", &b, w, &hash, until)], vec![], until)), None),
+                ("one vote short", Some(ballot(vec![approve("a.testnet", &a, w, &hash, until)], vec![], until)), Some("1 of 2")),
+                (
+                    "the quorum and a veto",
+                    Some(ballot(
+                        vec![approve("a.testnet", &a, w, &hash, until), approve("b.testnet", &b, w, &hash, until)],
+                        vec![reject("c.testnet", &c, w, &hash)],
+                        until,
+                    )),
+                    Some("vetoed by approver c.testnet"),
+                ),
+                (
+                    "a ballot past its end",
+                    Some(ballot(vec![approve("a.testnet", &a, w, &hash, now() - 1), approve("b.testnet", &b, w, &hash, now() - 1)], vec![], now() - 1)),
+                    Some("expired"),
+                ),
+                (
+                    "votes over another operation",
+                    Some(ballot(vec![approve("a.testnet", &a, w, &other, until), approve("b.testnet", &b, w, &other, until)], vec![], until)),
+                    Some("0 of 2"),
+                ),
+                (
+                    "a stranger's vote",
+                    Some(ballot(vec![approve("a.testnet", &a, w, &hash, until), approve("d.testnet", &stranger, w, &hash, until)], vec![], until)),
+                    Some("1 of 2"),
+                ),
+                (
+                    "one approver twice",
+                    Some(ballot(vec![approve("a.testnet", &a, w, &hash, until), approve("a.testnet", &a, w, &hash, until)], vec![], until)),
+                    Some("1 of 2"),
+                ),
+                (
+                    "an approver's vote by another key",
+                    Some(ballot(vec![approve("a.testnet", &a, w, &hash, until), approve("b.testnet", &c, w, &hash, until)], vec![], until)),
+                    Some("1 of 2"),
+                ),
+            ]
+        };
+        let (contract_key, agent_key) = {
+            let keystore = stand.state.keystore.read().await;
+            (filed_under(&keystore, PolicyOf::WalletContract), filed_under(&keystore, PolicyOf::Agent))
+        };
+        for ((case, for_contract, refused), (_, for_own_key, _)) in cases(&contract_key).into_iter().zip(cases(&agent_key)) {
             let body = json!({"id": "x", "op": op}).to_string();
             let mut request = wire_request(&stand.agent, &body, now());
-            if let Some(info) = &approval_info {
+            if let Some(info) = &for_contract {
                 request["approval_info"] = info.clone();
             }
             let contract = prepare(&stand, serde_json::from_value(request).unwrap()).await;
 
             let usage = json!({"hourly": {}, "daily": {}, "monthly": {}, "hourly_tx_count": 0});
-            let own_key = crate::api::policy_decisions_tests::sign(&stand.state, scope(Some(SCOPE)), WALLET, &op, &usage, &approval_info).await;
+            let own_key = crate::api::policy_decisions_tests::sign(&stand.state, scope(Some(SCOPE)), WALLET, &op, &usage, &for_own_key).await;
 
             match refused {
                 None => {
@@ -847,6 +924,122 @@ mod at_the_door {
                 }
             }
         }
+    }
+
+    /// A vote is for one door. The quorum over an operation on the agent's
+    /// own policy, its votes bound to the key that policy is filed under,
+    /// releases nothing from the wallet contract, whose policy is filed under
+    /// another key; and the quorum over the contract's releases nothing from
+    /// the wallet's own key.
+    #[tokio::test]
+    async fn a_vote_over_the_agents_policy_releases_no_contract_operation() {
+        let stand = stand().await;
+        store(&stand, Some((OWNER.to_string(), false, two_of_three())), Some((OWNER.to_string(), false, two_of_three())));
+        let op = json!({"kind": "transfer", "to": "bob.testnet", "amount": "5"});
+        let hash = shared_tee_helpers::wallet_policy::request_hash(&serde_json::from_value(op.clone()).unwrap());
+        let until = now() + 3600;
+        let quorum_over = |wallet_pubkey: &str| {
+            ballot(vec![approve("a.testnet", &A, wallet_pubkey, &hash, until), approve("b.testnet", &B, wallet_pubkey, &hash, until)], vec![], until)
+        };
+        let (contract_key, agent_key) = {
+            let keystore = stand.state.keystore.read().await;
+            (filed_under(&keystore, PolicyOf::WalletContract), filed_under(&keystore, PolicyOf::Agent))
+        };
+        assert_ne!(contract_key, agent_key, "the two policies are filed under one key");
+
+        let prepared = |info: serde_json::Value| {
+            let mut request = wire_request(&stand.agent, &json!({"id": "x", "op": op}).to_string(), now());
+            request["approval_info"] = info;
+            let stand = &stand;
+            async move { prepare(stand, serde_json::from_value(request).unwrap()).await }
+        };
+        let usage = json!({"hourly": {}, "daily": {}, "monthly": {}, "hourly_tx_count": 0});
+        let signed = |info: serde_json::Value| {
+            let (state, op, usage) = (stand.state.clone(), op.clone(), usage.clone());
+            async move { crate::api::policy_decisions_tests::sign(&state, scope(Some(SCOPE)), WALLET, &op, &usage, &Some(info)).await }
+        };
+
+        let refused = refusal(prepared(quorum_over(&agent_key)).await);
+        assert!(refused.contains("0 of 2"), "the agent's votes released a contract operation: {refused}");
+        assert!(prepared(quorum_over(&contract_key)).await.is_ok(), "the contract's own quorum is refused");
+
+        match signed(quorum_over(&contract_key)).await {
+            Err(ApiError::Forbidden(why)) => assert!(why.contains("0 of 2"), "{why}"),
+            other => panic!("the contract's votes released the wallet's own key: {:?}", other.map(|_| ())),
+        }
+        assert!(signed(quorum_over(&agent_key)).await.is_ok(), "the agent's own quorum is refused");
+    }
+
+    /// A wallet contract's operation is judged by the contract's policy and
+    /// by no other: the agent's own policy, whatever it says, neither refuses
+    /// nor allows it; and the contract's policy says nothing of the wallet's
+    /// own key.
+    #[tokio::test]
+    async fn a_contract_operation_is_judged_by_the_contract_policy_alone() {
+        let stand = stand().await;
+        let transfers_only_to = |to: &str| json!({"rules": {"addresses": {"mode": "whitelist", "list": [to]}}});
+        let set = |contract: serde_json::Value, agent: serde_json::Value| {
+            store(&stand, Some((OWNER.to_string(), false, contract)), Some((OWNER.to_string(), false, agent)));
+        };
+        let op = json!({"kind": "transfer", "to": "bob.testnet", "amount": "5"});
+        let body = json!({"id": "x", "op": op}).to_string();
+        let usage = json!({"hourly": {}, "daily": {}, "monthly": {}, "hourly_tx_count": 0});
+        let own_key = || async { crate::api::policy_decisions_tests::sign(&stand.state, scope(Some(SCOPE)), WALLET, &op, &usage, &None).await };
+
+        let checked = |of: PolicyOf| {
+            let (state, op) = (stand.state.clone(), op.clone());
+            async move {
+                crate::api::policy_decisions_tests::pre_flight(&state, scope(Some(SCOPE)), of, WALLET, &op, &None)
+                    .await
+                    .unwrap()
+                    .allowed
+            }
+        };
+
+        // the contract's policy allows bob, the agent's refuses him
+        set(transfers_only_to("bob.testnet"), transfers_only_to("carol.testnet"));
+        prepare(&stand, prepare_request(&stand.agent, &body, now())).await.expect("allowed by the contract's policy");
+        assert!(matches!(own_key().await, Err(ApiError::Forbidden(_))), "the wallet's own key was judged by the contract's policy");
+        // and the pre-flight answers each door by its own policy
+        assert!(checked(PolicyOf::WalletContract).await && !checked(PolicyOf::Agent).await);
+
+        // the agent's allows bob, the contract's refuses him
+        set(transfers_only_to("carol.testnet"), transfers_only_to("bob.testnet"));
+        let refused = refusal(prepare(&stand, prepare_request(&stand.agent, &body, now())).await);
+        assert!(refused.contains("bob.testnet"), "{refused}");
+        own_key().await.expect("allowed by the agent's own policy");
+        assert!(!checked(PolicyOf::WalletContract).await && checked(PolicyOf::Agent).await);
+
+        // a frozen agent policy freezes the working account, not the contract
+        store(&stand, Some((OWNER.to_string(), false, json!({}))), Some((OWNER.to_string(), true, json!({}))));
+        prepare(&stand, prepare_request(&stand.agent, &body, now())).await.expect("the contract is not frozen");
+
+        // and the entry `prepare` read is the contract's, never the agent's
+        let (contract_key, agent_key) = {
+            let keystore = stand.state.keystore.read().await;
+            (filed_under(&keystore, PolicyOf::WalletContract), filed_under(&keystore, PolicyOf::Agent))
+        };
+        stand.chain.lock().unwrap().policies_asked.clear();
+        prepare(&stand, prepare_request(&stand.agent, &body, now())).await.unwrap();
+        let asked = stand.chain.lock().unwrap().policies_asked.clone();
+        assert_eq!(asked, [contract_key]);
+        assert!(!asked.contains(&agent_key));
+    }
+
+    /// A wallet contract whose own policy is not stored yet is judged by the
+    /// stand-in for a wallet with no policy, whatever the agent's policy says:
+    /// the agent's is not borrowed for it.
+    #[tokio::test]
+    async fn a_contract_with_no_policy_of_its_own_is_judged_by_the_stand_in() {
+        let stand = stand().await;
+        // the agent's own policy would refuse everything
+        store(&stand, None, Some((OWNER.to_string(), true, json!({}))));
+        let prepared = prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.expect("the stand-in allows a transfer");
+        assert!(verify_half(Role::Tee, &stand.tee, &prepared.message, &prepared.tee_half));
+        // the stand-in's own closures hold, as for a wallet with no policy
+        let intents = r#"{"id":"x","op":{"kind":"call","to":"intents.near","method":"add_public_key","args_base64":"e30=","gas":"30000000000000","deposit":"1"}}"#;
+        let reason = refusal(prepare(&stand, prepare_request(&stand.agent, intents, now())).await);
+        assert!(reason.contains("NEAR Intents contract"), "{reason}");
     }
 
     /// The same on mainnet, for the moves inside NEAR Intents: a withdrawal,
@@ -878,7 +1071,8 @@ mod at_the_door {
     }
 
     /// For every policy and every whole usage of the recorded table, and each
-    /// of `operations`: what `prepare` answers is what the pre-flight of the
+    /// of `operations`, with the policy stored as the wallet contract's and as
+    /// the agent's: what `prepare` answers is what the pre-flight of the
     /// wallet's own key answers. The number of cases compared.
     async fn judged_alike(stand: &Stand, operations: &[(&str, serde_json::Value)], deposit_address: Option<&str>) -> usize {
         use crate::api::policy_decisions_tests as table;
@@ -890,11 +1084,12 @@ mod at_the_door {
 
         let mut compared = 0;
         for (policy_name, policy) in table::policies() {
-            stand.chain.lock().unwrap().policy = policy.map(|(frozen, policy)| (OWNER.to_string(), frozen, policy));
+            let stored = policy.map(|(frozen, policy)| (OWNER.to_string(), frozen, policy));
+            store(stand, stored.clone(), stored);
             for (usage_name, usage) in table::usages().into_iter().filter(|(_, usage)| whole(usage)) {
                 for (op_name, op) in operations {
                     let case = format!("{policy_name} / {usage_name} / {op_name}");
-                    let own_key = table::pre_flight(&stand.state, scope(Some(SCOPE)), WALLET, op, &usage)
+                    let own_key = table::pre_flight(&stand.state, scope(Some(SCOPE)), PolicyOf::Agent, WALLET, op, &usage)
                         .await
                         .unwrap_or_else(|e| panic!("{case}: the pre-flight failed: {e:?}"));
 
@@ -1244,50 +1439,61 @@ mod at_the_door {
     /// In an owner's scope a policy is the owner's to store. One that another
     /// account stored earlier stays that account's to change, and nobody
     /// else's: the contract takes a change from the account that stored it.
+    /// Each of the wallet's two policies is held to its own entry.
     #[tokio::test]
     async fn a_policy_is_the_owners_to_store_and_its_first_authors_to_change() {
         let stand = stand().await;
         let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
-        let may = |caller: &'static str| {
-            let state = stand.state.clone();
-            let customer = customer.clone();
-            async move { crate::api::policy_is_the_callers_to_store(&state, Some(&customer), WALLET, caller).await }
-        };
+        for of in [PolicyOf::Agent, PolicyOf::WalletContract] {
+            let may = |caller: &'static str| {
+                let state = stand.state.clone();
+                let customer = customer.clone();
+                async move { crate::api::policy_is_the_callers_to_store(&state, Some(&customer), of, WALLET, caller).await }
+            };
+            let other_of = match of {
+                PolicyOf::Agent => PolicyOf::WalletContract,
+                PolicyOf::WalletContract => PolicyOf::Agent,
+            };
+            let put = |which: PolicyOf, entry: Entry| *entry_of(&mut stand.chain.lock().unwrap(), which) = entry;
+            let set = |entry: Entry| put(of, entry);
+            let other = |entry: Entry| put(other_of, entry);
+            set(Some((OWNER.to_string(), false, json!({}))));
+            other(Some((OWNER.to_string(), false, json!({}))));
 
-        // stored by the owner, or not stored yet: the owner alone
-        assert!(may(OWNER).await.is_ok());
-        assert!(matches!(may("mallory.testnet").await, Err(ApiError::Forbidden(reason)) if reason.contains(OWNER)));
-        stand.chain.lock().unwrap().policy = None;
-        assert!(may(OWNER).await.is_ok());
-        assert!(matches!(may("mallory.testnet").await, Err(ApiError::Forbidden(_))));
+            // stored by the owner, or not stored yet: the owner alone
+            assert!(may(OWNER).await.is_ok(), "{of:?}");
+            assert!(matches!(may("mallory.testnet").await, Err(ApiError::Forbidden(reason)) if reason.contains(OWNER)), "{of:?}");
+            set(None);
+            assert!(may(OWNER).await.is_ok(), "{of:?}");
+            assert!(matches!(may("mallory.testnet").await, Err(ApiError::Forbidden(_))), "{of:?}");
 
-        // stored by another account earlier: that account still changes it, and no third one
-        stand.chain.lock().unwrap().policy = Some(("carol.testnet".to_string(), false, json!({})));
-        assert!(may("carol.testnet").await.is_ok());
-        assert!(may(OWNER).await.is_ok());
-        assert!(matches!(may("mallory.testnet").await, Err(ApiError::Forbidden(_))));
+            // stored by another account earlier: that account still changes it, and no third one
+            set(Some(("carol.testnet".to_string(), false, json!({}))));
+            assert!(may("carol.testnet").await.is_ok(), "{of:?}");
+            assert!(may(OWNER).await.is_ok(), "{of:?}");
+            assert!(matches!(may("mallory.testnet").await, Err(ApiError::Forbidden(_))), "{of:?}");
 
-        // a wallet outside an owner's scope: the rule is the contract's alone
-        assert!(crate::api::policy_is_the_callers_to_store(&stand.state, None, WALLET, "anyone.testnet").await.is_ok());
+            // the other policy's author is no author of this one
+            set(Some((OWNER.to_string(), false, json!({}))));
+            other(Some(("carol.testnet".to_string(), false, json!({}))));
+            assert!(matches!(may("carol.testnet").await, Err(ApiError::Forbidden(_))), "{of:?}");
+            other(Some((OWNER.to_string(), false, json!({}))));
+
+            // a wallet outside an owner's scope: the rule is the contract's alone
+            assert!(crate::api::policy_is_the_callers_to_store(&stand.state, None, of, WALLET, "anyone.testnet").await.is_ok());
+        }
     }
 
     /// The statement `answer` carries verifies as the registration key's
-    /// over `blob` and `plaintext`, for the wallet's own key, with the vote
-    /// `sign-policy` would build for that plaintext.
-    fn assert_states(stand: &Stand, answer: &PolicyStatement, blob: &[u8], plaintext: &[u8]) {
-        let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
-        let wallet = stand
-            .state
-            .keystore
-            .try_read()
-            .unwrap()
-            .get_public_key_for_seed(Some(&customer), &crate::api::wallet_seed(WALLET, "near"))
-            .unwrap();
+    /// over `blob` and `plaintext`, for the key the policy `of` is filed
+    /// under, with the vote `sign-policy` would build for that plaintext.
+    fn assert_states(stand: &Stand, of: PolicyOf, answer: &PolicyStatement, blob: &[u8], plaintext: &[u8]) {
+        let wallet = filed_under(&stand.state.keystore.try_read().unwrap(), of);
         let vote = shared_tee_helpers::wallet_policy::policy_canonical_hash_hex(&serde_json::from_slice(plaintext).unwrap());
         assert_eq!(answer.policy_hash, vote);
         let statement = policy_statement(
             "dao.test",
-            &format!("ed25519:{}", hex::encode(wallet.as_bytes())),
+            &wallet,
             blob,
             plaintext,
             &vote,
@@ -1321,7 +1527,7 @@ mod at_the_door {
         .await
         .unwrap();
         let blob = decoded(&encrypted.encrypted_base64);
-        assert_states(&stand, &encrypted.statement, &blob, policy_json.as_bytes());
+        assert_states(&stand, PolicyOf::Agent, &encrypted.statement, &blob, policy_json.as_bytes());
 
         let Json(opened) = crate::api::wallet_open_policy_handler(
             State(stand.state.clone()),
@@ -1331,7 +1537,7 @@ mod at_the_door {
         .await
         .unwrap();
         assert_eq!(opened.policy_json, policy_json);
-        assert_states(&stand, &opened.statement, &blob, policy_json.as_bytes());
+        assert_states(&stand, PolicyOf::Agent, &opened.statement, &blob, policy_json.as_bytes());
 
         // the answers carry the statement's two fields beside their own
         let wire = serde_json::to_value(&opened).unwrap();
@@ -1430,6 +1636,94 @@ mod at_the_door {
         .is_err());
     }
 
+    /// Each of the wallet's policies is encrypted to its own key and stated
+    /// for the key its entry is filed under: `encrypt-policy`, `open-policy`
+    /// and `decrypt-policy` with `wallet_contract` use the contract policy's
+    /// seeds, absent `policy_of` the agent's; and a ciphertext of one policy
+    /// opens as neither the other's nor through the other's door.
+    #[tokio::test]
+    async fn each_policy_is_encrypted_opened_and_stated_under_its_own_keys() {
+        let stand = stand().await;
+        let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
+        let policy_json = r#"{"rules": {"transaction_types": ["transfer"]}}"#;
+        let with = |of: Option<&str>, mut body: serde_json::Value| {
+            if let Some(of) = of {
+                body["policy_of"] = json!(of);
+            }
+            body
+        };
+        let encrypt = |of: Option<&'static str>| {
+            let state = stand.state.clone();
+            let body = with(of, json!({"wallet_id": WALLET, "policy_json": policy_json}));
+            async move {
+                crate::api::wallet_encrypt_policy_handler(State(state), scope(Some(SCOPE)), Json(serde_json::from_value(body).unwrap()))
+                    .await
+                    .unwrap()
+                    .0
+            }
+        };
+        let open = |of: Option<&'static str>, encrypted_data: String| {
+            let state = stand.state.clone();
+            let body = with(of, json!({"wallet_id": WALLET, "encrypted_data": encrypted_data}));
+            async move {
+                crate::api::wallet_open_policy_handler(State(state), scope(Some(SCOPE)), Json(serde_json::from_value(body).unwrap()))
+                    .await
+                    .map(|Json(answer)| answer)
+            }
+        };
+        let decrypt = |of: Option<&'static str>, encrypted_policy_data: String| {
+            let state = stand.state.clone();
+            let body = with(of, json!({"wallet_id": WALLET, "encrypted_policy_data": encrypted_policy_data}));
+            async move {
+                crate::api::wallet_decrypt_policy_handler(State(state), scope(Some(SCOPE)), Json(serde_json::from_value(body).unwrap()))
+                    .await
+                    .map(|Json(answer)| answer.policy)
+            }
+        };
+        let opens_under = |seed: String, blob: &[u8]| {
+            stand.state.keystore.try_read().unwrap().decrypt(Some(&customer), &seed, blob).is_ok()
+        };
+
+        let contract = encrypt(Some("wallet_contract")).await;
+        let agent = encrypt(Some("agent")).await;
+        let unnamed = encrypt(None).await;
+        let (contract_blob, agent_blob) = (decoded(&contract.encrypted_base64), decoded(&agent.encrypted_base64));
+
+        // to the contract policy's own encryption key, and to no other
+        assert!(opens_under(format!("contract-policy-data:{WALLET}"), &contract_blob));
+        assert!(!opens_under(format!("wallet-policy:{WALLET}"), &contract_blob));
+        assert!(!opens_under(format!("contract-policy:{WALLET}"), &contract_blob));
+        assert!(opens_under(format!("wallet-policy:{WALLET}"), &agent_blob));
+        assert!(!opens_under(format!("contract-policy-data:{WALLET}"), &agent_blob));
+        // stated for the key each entry is filed under
+        assert_states(&stand, PolicyOf::WalletContract, &contract.statement, &contract_blob, policy_json.as_bytes());
+        assert_states(&stand, PolicyOf::Agent, &agent.statement, &agent_blob, policy_json.as_bytes());
+        assert_states(&stand, PolicyOf::Agent, &unnamed.statement, &decoded(&unnamed.encrypted_base64), policy_json.as_bytes());
+
+        // each opens through its own door, stated for its own key
+        let opened = open(Some("wallet_contract"), contract.encrypted_base64.clone()).await.unwrap();
+        assert_eq!(opened.policy_json, policy_json);
+        assert_states(&stand, PolicyOf::WalletContract, &opened.statement, &contract_blob, policy_json.as_bytes());
+        let opened = open(None, agent.encrypted_base64.clone()).await.unwrap();
+        assert_states(&stand, PolicyOf::Agent, &opened.statement, &agent_blob, policy_json.as_bytes());
+        assert_eq!(decrypt(Some("wallet_contract"), contract.encrypted_base64.clone()).await.unwrap(), serde_json::from_str::<serde_json::Value>(policy_json).unwrap());
+        assert!(decrypt(None, agent.encrypted_base64.clone()).await.is_ok());
+
+        // and through neither of the other's
+        assert!(matches!(open(Some("wallet_contract"), agent.encrypted_base64.clone()).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(open(None, contract.encrypted_base64.clone()).await, Err(ApiError::BadRequest(_))));
+        assert!(decrypt(Some("wallet_contract"), agent.encrypted_base64.clone()).await.is_err());
+        assert!(decrypt(Some("agent"), contract.encrypted_base64.clone()).await.is_err());
+
+        // a word that names no policy is no request
+        for body in [
+            json!({"wallet_id": WALLET, "policy_json": "{}", "policy_of": "contract"}),
+            json!({"wallet_id": WALLET, "policy_json": "{}", "policy_of": "WalletContract"}),
+        ] {
+            assert!(serde_json::from_value::<crate::api::WalletEncryptPolicyRequest>(body.clone()).is_err(), "{body}");
+        }
+    }
+
     /// A keystore registered with ml-dsa-65 encrypts and opens no policy:
     /// nobody could check its statement.
     #[tokio::test]
@@ -1523,6 +1817,17 @@ mod at_the_door {
         partials.push(("a window it does not send".to_string(), extra));
         partials.push(("an empty document".to_string(), json!({})));
         partials.push(("a null usage".to_string(), json!(null)));
+        let paid = json!({"hourly": {"native": "5"}, "daily": {"native": "5"}, "monthly": {"native": "5"}, "hourly_tx_count": 1});
+        for field in ["hourly", "daily", "monthly", "hourly_tx_count"] {
+            let mut partial = whole.clone();
+            let mut entry = paid.clone();
+            entry.as_object_mut().unwrap().remove(field);
+            partial["by_recipient"] = json!({"0scold": entry});
+            partials.push((format!("a recipient with no `{field}`"), partial));
+        }
+        let mut not_map = whole.clone();
+        not_map["by_recipient"] = json!([]);
+        partials.push(("a breakdown that is not a map".to_string(), not_map));
 
         for (name, usage) in partials {
             let mut wire = wire_request(&stand.agent, TRANSFER, now());
@@ -1534,10 +1839,14 @@ mod at_the_door {
                 refused.map(|_| ())
             );
         }
-        // the whole document is taken
-        let mut wire = wire_request(&stand.agent, TRANSFER, now());
-        wire["usage"] = whole;
-        assert!(prepare(&stand, serde_json::from_value(wire).unwrap()).await.is_ok());
+        // the whole document is taken, with its breakdown by recipient or without one
+        let mut with_breakdown = whole.clone();
+        with_breakdown["by_recipient"] = json!({"0scold": paid});
+        for usage in [whole, with_breakdown] {
+            let mut wire = wire_request(&stand.agent, TRANSFER, now());
+            wire["usage"] = usage;
+            assert!(prepare(&stand, serde_json::from_value(wire).unwrap()).await.is_ok());
+        }
     }
 
     async fn key(stand: &Stand) -> Result<KeyResponse, ApiError> {

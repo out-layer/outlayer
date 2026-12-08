@@ -8,8 +8,10 @@
 //!
 //! * `key`: says what the hash of the TEE's key of a wallet is, for the
 //!   setup, in a statement the keystore's registration key signs;
-//! * `prepare`: judges an operation the agent asked for by the owner's policy,
-//!   builds the wallet contract's request for it and signs the TEE's half;
+//! * `prepare`: judges an operation the agent asked for by the wallet
+//!   contract's own policy (`PolicyOf::WalletContract`, an entry of its own
+//!   beside the agent's, under its own key), builds the wallet contract's
+//!   request for it and signs the TEE's half;
 //! * `relay`: signs, with the wallet's own NEAR key, the transaction that
 //!   carries a request with both halves to the wallet contract;
 //! * `identity`: tells a worker whether a caller's wallet is the one an
@@ -37,13 +39,13 @@ use shared_tee_helpers::{
         TIMEOUT_SECS,
     },
     custody_op::move_for,
-    wallet_policy::{self, Decision, Op},
+    wallet_policy::{self, Decision, Op, PolicyOf},
 };
 
 use crate::{
     api::{
-        derive_wallet_ed25519_pubkey, extract_customer_from_header, policy_to_judge_by, policy_verdict, sign_near_transaction, validate_wallet_id, verify_approvals,
-        wallet_seed, ApiError, AppState, ApprovalInfo, PolicyVerdict, WalletSignResponse,
+        extract_customer_from_header, policy_pubkey, policy_to_judge_by, policy_verdict, sign_near_transaction, validate_wallet_id,
+        verify_approvals, wallet_seed, ApiError, AppState, ApprovalInfo, PolicyVerdict, WalletSignResponse,
     },
     crypto::Customer,
 };
@@ -505,10 +507,26 @@ struct PrepareRequest {
 /// [`wallet_policy::Usage::from_current_usage`] reads a missing window as
 /// nothing spent and a missing or fractional count as 0, so a partial
 /// document would pass every limit over what it leaves out.
+///
+/// `by_recipient` is the same shape per recipient: the payments on NEAR to it,
+/// which the engine takes off the totals when the recipient is exempt. Absent,
+/// nothing is taken off (stricter).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct CurrentUsage {
+    daily: std::collections::BTreeMap<String, String>,
+    hourly: std::collections::BTreeMap<String, String>,
+    monthly: std::collections::BTreeMap<String, String>,
+    hourly_tx_count: u32,
+    by_recipient: Option<std::collections::BTreeMap<String, PaidTo>>,
+}
+
+/// One recipient's part of [`CurrentUsage`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct PaidTo {
     daily: std::collections::BTreeMap<String, String>,
     hourly: std::collections::BTreeMap<String, String>,
     monthly: std::collections::BTreeMap<String, String>,
@@ -548,8 +566,8 @@ struct PrepareResponse {
 
 /// One linear path: the wallet contract is admitted, the request is the
 /// agent's, the operation is read from the signed bytes, the request a wallet
-/// contract makes for it is built, the owner's policy allows it, and only
-/// then the TEE's half is made.
+/// contract makes for it is built, the wallet contract's policy allows it, and
+/// only then the TEE's half is made.
 async fn prepare_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -623,20 +641,32 @@ async fn prepare_handler(
     )
     .map_err(|refusal| ApiError::BadRequest(refusal.to_string()))?;
 
-    // What the owner's policy says of it: the judgement the wallet's own key
-    // is signed under (`policy_verdict`), no other. A wallet with no policy is
-    // judged by the same stand-in there.
-    match policy_verdict(&state, Some(&customer), Some(&owner), &req.wallet_id, &op, Some(&req.usage), None, None)
-        .await?
+    // What the wallet contract's policy says of it: the one judgement
+    // (`policy_verdict`) under `wallet_contract`, the entry the owner stores
+    // for the contract beside the agent's own. The agent's policy governs
+    // the working account and is not read here. A contract with no policy is
+    // judged by the stand-in for a wallet with none.
+    match policy_verdict(
+        &state,
+        Some(&customer),
+        Some(&owner),
+        PolicyOf::WalletContract,
+        &req.wallet_id,
+        &op,
+        Some(&req.usage),
+        None,
+        None,
+    )
+    .await?
     {
         PolicyVerdict::Refused(reason) => return Err(ApiError::Forbidden(reason)),
         PolicyVerdict::Judged { stated, stored_by, decision } => {
-            // A wallet contract is served under its owner's policy. A policy
-            // another account stored is that account's to change or to
-            // remove, and the owner cannot take it back.
+            // A wallet contract is served under a policy its owner stored. A
+            // policy another account stored is that account's to change or
+            // to remove, and the owner cannot take it back.
             if stated.is_some() && stored_by.as_deref() != Some(owner.as_str()) {
                 return Err(ApiError::Forbidden(format!(
-                    "This wallet's policy was not stored by its owner `{owner}`, so nothing is signed under it"
+                    "This wallet contract's policy was not stored by its owner `{owner}`, so nothing is signed under it"
                 )));
             }
             match decision {
@@ -648,8 +678,11 @@ async fn prepare_handler(
                 }
                 Decision::Deny { reason } => return Err(ApiError::Forbidden(reason)),
                 Decision::RequiresApproval { threshold } => {
+                    // The votes are bound to the key the contract policy is
+                    // filed under: a vote over an operation of the agent's
+                    // own policy releases nothing here.
                     let wallet_pubkey =
-                        derive_wallet_ed25519_pubkey(&state, Some(&customer), &req.wallet_id).await?;
+                        policy_pubkey(&state, Some(&customer), PolicyOf::WalletContract, &req.wallet_id).await?;
                     verify_approvals(
                         &state,
                         policy_to_judge_by(stated.as_ref()).as_ref(),

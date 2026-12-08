@@ -364,6 +364,8 @@ mod wallet_sign_tests {
             format!("outlayer.near:{}", "vault.alice.near"),
             // The TEE key of a wallet contract (`custody.rs`).
             shared_tee_helpers::custody_core::keys::tee_key_seed(id),
+            // The key a wallet contract's policy is filed under and signed with.
+            policy_seeds(PolicyOf::WalletContract, id).signing,
         ];
         // The strings an attacker holding the exporter would try, including
         // the ones that spell a sub-key path verbatim.
@@ -1689,6 +1691,67 @@ mod tests {
         let (status, body) = get_loaded_vaults(state, Some("Bearer coordinator-s3cret")).await;
         assert_eq!(status, axum::http::StatusCode::OK, "body: {body}");
         assert!(body.contains("\"count\""), "body: {body}");
+    }
+
+    /// `POST /wallet/policy-pubkey` through the router: with the coordinator's
+    /// token it answers the key each policy is filed under; with no token, a
+    /// wrong one or a worker's, it answers nothing.
+    #[tokio::test]
+    async fn the_policy_pubkey_route_answers_per_policy_behind_the_coordinator_token() {
+        use tower::ServiceExt;
+        let state = state_with_worker_token("s3cret");
+        let ask_of = |state: AppState, auth: Option<&'static str>, body: serde_json::Value| {
+            async move {
+                let mut builder = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/wallet/policy-pubkey")
+                    .header("Content-Type", "application/json");
+                if let Some(a) = auth {
+                    builder = builder.header("Authorization", a);
+                }
+                let response = create_router(state)
+                    .oneshot(builder.body(axum::body::Body::from(body.to_string())).unwrap())
+                    .await
+                    .expect("router");
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.expect("body");
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        let ask = |auth: Option<&'static str>, body: serde_json::Value| ask_of(state.clone(), auth, body);
+        let wallet = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+        for of in [PolicyOf::Agent, PolicyOf::WalletContract] {
+            let body = serde_json::json!({"wallet_id": wallet, "policy_of": of});
+            for auth in [None, Some("Bearer wrong"), Some("Bearer s3cret")] {
+                // a keystore of its own each time: wrong tokens past a threshold lock it
+                let (status, answer) = ask_of(state_with_worker_token("s3cret"), auth, body.clone()).await;
+                assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{auth:?}: {answer}");
+                assert!(!answer.contains("ed25519:"), "{auth:?}: {answer}");
+            }
+            let (status, answer) = ask(Some("Bearer coordinator-s3cret"), body).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{answer}");
+            let expected = policy_pubkey(&state, None, of, wallet).await.unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap(), serde_json::json!({"wallet_pubkey": expected}));
+        }
+        let agent = policy_pubkey(&state, None, PolicyOf::Agent, wallet).await.unwrap();
+        let contract = policy_pubkey(&state, None, PolicyOf::WalletContract, wallet).await.unwrap();
+        assert_ne!(agent, contract);
+        // the agent's is the wallet's NEAR key
+        let near = state.keystore.read().await.get_public_key_for_seed(None, &wallet_seed(wallet, "near")).unwrap();
+        assert_eq!(agent, format!("ed25519:{}", hex::encode(near.as_bytes())));
+
+        // the policy is always named, and named by its word
+        for body in [
+            serde_json::json!({"wallet_id": wallet}),
+            serde_json::json!({"wallet_id": wallet, "policy_of": "contract"}),
+            serde_json::json!({"wallet_id": wallet, "policy_of": "wallet_contract", "seed": "x"}),
+        ] {
+            let (status, answer) = ask(Some("Bearer coordinator-s3cret"), body.clone()).await;
+            assert!(status.is_client_error() && !answer.contains("ed25519:"), "{body}: {status} {answer}");
+        }
+        let (status, _) =
+            ask(Some("Bearer coordinator-s3cret"), serde_json::json!({"wallet_id": "a:near", "policy_of": "agent"})).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     }
 
     /// With the token it reports what is actually in memory — vault ids only, sorted, plus the
@@ -3637,6 +3700,96 @@ mod a_caller_seed_cannot_start_at_a_declared_key_root {
     }
 }
 
+/// The keys of a wallet's two policies: which seeds they are, that the wallet
+/// contract's are a family of their own, and that no route hands out or signs
+/// with a key of that family under a seed a caller spells.
+#[cfg(test)]
+mod the_policy_keys {
+    use super::*;
+
+    const ID: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+    #[test]
+    fn each_policy_has_a_signing_and_an_encryption_seed_of_its_own() {
+        assert_eq!(
+            policy_seeds(PolicyOf::Agent, ID),
+            PolicySeeds { signing: format!("wallet:{ID}:near"), encryption: format!("wallet-policy:{ID}") }
+        );
+        assert_eq!(
+            policy_seeds(PolicyOf::WalletContract, ID),
+            PolicySeeds { signing: format!("contract-policy:{ID}"), encryption: format!("contract-policy-data:{ID}") }
+        );
+        assert_eq!(policy_seeds(PolicyOf::default(), ID), policy_seeds(PolicyOf::Agent, ID), "absent is the agent's");
+        // the agent's signing key is the wallet's NEAR key
+        assert_eq!(policy_seeds(PolicyOf::Agent, ID).signing, wallet_seed(ID, "near"));
+
+        // four strings, none the start of another
+        let all: Vec<String> = [PolicyOf::Agent, PolicyOf::WalletContract]
+            .into_iter()
+            .flat_map(|of| {
+                let PolicySeeds { signing, encryption } = policy_seeds(of, ID);
+                [signing, encryption]
+            })
+            .collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert!(!a.starts_with(b.as_str()) && !b.starts_with(a.as_str()), "{a} / {b}");
+            }
+        }
+    }
+
+    /// The wallet contract's roots start at no other family's root, nor it at
+    /// theirs: not under `wallet:` (the exporter spells its deeper strings),
+    /// not under `wallet-contract:` (`derive_seed` hands out its bytes), and
+    /// not at a declared-key root.
+    #[test]
+    fn the_contract_policy_roots_are_a_family_of_their_own() {
+        let mut others: Vec<&str> = vec![
+            "wallet:", "wallet-policy:", "subkey:", "vrf-key", "outlayer.near:", "project:", "wasm_hash:", "system:",
+            "storage:", "ecies:", "secret-path:", "vault-master:",
+        ];
+        others.extend(DECLARED_KEY_ROOTS);
+        for root in [CONTRACT_POLICY_ROOT, CONTRACT_POLICY_DATA_ROOT] {
+            for other in &others {
+                assert!(!root.starts_with(other) && !other.starts_with(root), "{root} / {other}");
+            }
+        }
+        assert!(!CONTRACT_POLICY_DATA_ROOT.starts_with(CONTRACT_POLICY_ROOT));
+        assert!(!CONTRACT_POLICY_ROOT.starts_with(CONTRACT_POLICY_DATA_ROOT));
+    }
+
+    /// No route signs with, or hands out the bytes of, a key whose seed a
+    /// caller spells at the wallet contract's roots. `derive_seed` serves the
+    /// TEE key's root alone; the exporter's and the sub-key's strings start
+    /// at their own roots whatever the request; the policy routes take a
+    /// wallet id, which holds no `:`.
+    #[test]
+    fn no_caller_spelled_seed_reaches_a_contract_policy_key() {
+        let keystore = crate::crypto::Keystore::generate();
+        for seed in [policy_seeds(PolicyOf::WalletContract, ID).signing, policy_seeds(PolicyOf::WalletContract, ID).encryption] {
+            assert!(keystore.derive_seed(None, &seed).is_err(), "derive_seed hands out {seed}");
+        }
+        for chain in ["near", "contract-policy", ""] {
+            for sub in ["check:0", "contract-policy:x", ID] {
+                let exported = format!("wallet:{ID}:{chain}:{sub}");
+                assert!(!exported.starts_with("contract-policy"), "{exported}");
+            }
+        }
+        assert!(!subkey_seed(ID, "contract-policy").starts_with("contract-policy"));
+        // a wallet id cannot move a segment of either seed
+        assert!(validate_wallet_id("x:contract-policy").is_err());
+    }
+
+    /// Pinned: a change of the derivation moves the key every wallet
+    /// contract's policy is filed under on chain.
+    #[test]
+    fn the_contract_policy_key_is_pinned() {
+        let keystore = crate::crypto::Keystore::from_master_secret(&[0x11; 32]).unwrap();
+        let key = keystore.get_public_key_for_seed(None, &policy_seeds(PolicyOf::WalletContract, ID).signing).unwrap();
+        assert_eq!(hex::encode(key.as_bytes()), "73e1033e4a41dba90fdde3b80ec0edbc6f932202c8a047b5f97e6dacbd51fc21");
+    }
+}
+
 /// The decrypt door, where a build lock decides whether a run sees a secret.
 ///
 /// `judge_access` is the only door; the tests above cover the other leaves.
@@ -3950,9 +4103,11 @@ mod the_substitution_is_made_in_one_place {
 ///
 /// * fixed-root seeds fed to the HMAC bare (`derive_keypair`,
 ///   `derive_secp256k1_keypair`) — every key this keystore signs with or
-///   exports: `wallet:…`, `subkey:…`, `vrf-key`, `outlayer.near:{vault}`;
+///   exports: `wallet:…`, `subkey:…`, `vrf-key`, `outlayer.near:{vault}`,
+///   `contract-policy:…`;
 /// * the secret and storage seeds (`project:…`, `wasm_hash:…`, `system:…`,
-///   `storage:…`, `storage:wasm:…`, `wallet-policy:…`) and the caller-written
+///   `storage:…`, `storage:wasm:…`, `wallet-policy:…`,
+///   `contract-policy-data:…`) and the caller-written
 ///   seeds (`/pubkey`, `/add_generated_secret`, a `Repo`
 ///   accessor's `{repo}:{owner}[:{branch}]`) — these reach the master as
 ///   `ecies:` + seed, and through the legacy decrypt as a bare seed whose
@@ -4042,7 +4197,10 @@ mod signing_key_seed_audit {
             }
             seeds.push(subkey_seed(id, "connector.hl.trading"));
             seeds.push(subkey_seed(id, "signing-key"));
-            seeds.push(format!("wallet-policy:{id}"));
+            for of in [PolicyOf::Agent, PolicyOf::WalletContract] {
+                let PolicySeeds { signing, encryption } = policy_seeds(of, id);
+                seeds.extend([signing, encryption]);
+            }
         }
         seeds.push("vrf-key".to_string());
         seeds.push("outlayer.near:vault.alice.near".to_string());
@@ -4071,6 +4229,8 @@ mod signing_key_seed_audit {
         "vrf-key",
         "outlayer.near:",
         "wallet-policy:",
+        CONTRACT_POLICY_ROOT,
+        CONTRACT_POLICY_DATA_ROOT,
         "project:",
         "wasm_hash:",
         "system:",
@@ -4356,7 +4516,10 @@ mod encryption_key_seed_audit {
             }
             seeds.push(subkey_seed(id, "connector.hl.trading"));
             seeds.push(subkey_seed(id, "encryption-key"));
-            seeds.push(format!("wallet-policy:{id}"));
+            for of in [PolicyOf::Agent, PolicyOf::WalletContract] {
+                let PolicySeeds { signing, encryption } = policy_seeds(of, id);
+                seeds.extend([signing, encryption]);
+            }
         }
         seeds.push("vrf-key".to_string());
         seeds.push("outlayer.near:vault.alice.near".to_string());
@@ -4383,6 +4546,8 @@ mod encryption_key_seed_audit {
         "vrf-key",
         "outlayer.near:",
         "wallet-policy:",
+        CONTRACT_POLICY_ROOT,
+        CONTRACT_POLICY_DATA_ROOT,
         "project:",
         "wasm_hash:",
         "system:",
@@ -7048,7 +7213,7 @@ mod payment_check_multisig_tests {
     async fn ballot(state: &AppState) -> serde_json::Value {
         use ed25519_dalek::Signer;
         use sha2::{Digest, Sha256};
-        let wallet_pubkey = derive_wallet_ed25519_pubkey(state, None, WALLET_ID).await.expect("wallet pubkey");
+        let wallet_pubkey = policy_pubkey(state, None, PolicyOf::Agent, WALLET_ID).await.expect("wallet pubkey");
         let request_hash = shared_tee_helpers::wallet_policy::request_hash(&check_op());
         let message = approval_vote_message(VoteVerb::Approve, APPROVAL_ID, &wallet_pubkey, &request_hash, open_until());
         let sk = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
@@ -7274,7 +7439,7 @@ mod policy_lock_tests {
     }
 
     async fn pubkey(state: &AppState) -> String {
-        derive_wallet_ed25519_pubkey(state, None, WALLET_ID).await.expect("wallet pubkey")
+        policy_pubkey(state, None, PolicyOf::Agent, WALLET_ID).await.expect("wallet pubkey")
     }
 
     fn request(blob: &str, approval_info: Option<serde_json::Value>) -> WalletSignPolicyRequest {
@@ -7282,6 +7447,90 @@ mod policy_lock_tests {
             "wallet_id": WALLET_ID, "encrypted_data": blob, "caller": CALLER, "approval_info": approval_info,
         }))
         .expect("a sign-policy request")
+    }
+
+    /// [`request`] for the policy named `policy_of` on the wire.
+    fn request_of(blob: &str, policy_of: &str) -> WalletSignPolicyRequest {
+        serde_json::from_value(json!({
+            "wallet_id": WALLET_ID, "encrypted_data": blob, "caller": CALLER, "policy_of": policy_of,
+        }))
+        .expect("a sign-policy request")
+    }
+
+    /// A policy encrypted to the encryption key of the policy `of`, as
+    /// `encrypt-policy` does.
+    async fn blob_of(state: &AppState, of: PolicyOf, policy: &serde_json::Value) -> String {
+        let keystore = state.keystore.read().await;
+        base64::encode(
+            keystore
+                .encrypt(None, &policy_seeds(of, WALLET_ID).encryption, policy.to_string().as_bytes())
+                .expect("encrypts"),
+        )
+    }
+
+    /// The `wallet_pubkey` of every `get_wallet_policy` the chain was asked.
+    fn entries_read(chain: &Chain) -> Vec<String> {
+        chain
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p["method_name"] == "get_wallet_policy")
+            .map(|p| {
+                let args: serde_json::Value =
+                    serde_json::from_slice(&base64::decode(p["args_base64"].as_str().unwrap()).unwrap()).unwrap();
+                args["wallet_pubkey"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// The wallet contract's policy is signed under its own key: the entry
+    /// read is the one filed under `contract-policy:{id}`, the store message
+    /// names that key and is signed by it, and it is not the wallet's NEAR key.
+    #[tokio::test]
+    async fn a_contract_policy_is_signed_under_its_own_key() {
+        let (state, chain) = chain(None).await;
+        let contract_key = policy_pubkey(&state, None, PolicyOf::WalletContract, WALLET_ID).await.unwrap();
+        let agent_key = policy_pubkey(&state, None, PolicyOf::Agent, WALLET_ID).await.unwrap();
+        assert_ne!(contract_key, agent_key);
+        let seed_key = state.keystore.read().await.get_public_key_for_seed(None, &format!("contract-policy:{WALLET_ID}")).unwrap();
+        assert_eq!(contract_key, format!("ed25519:{}", hex::encode(seed_key.as_bytes())));
+
+        let data = blob_of(&state, PolicyOf::WalletContract, &new_open()).await;
+        let resp = sign(&state, request_of(&data, "wallet_contract")).await.expect("a first contract policy");
+        assert_eq!(format!("ed25519:{}", resp.public_key_hex), contract_key);
+        assert_signed_over(&resp, &data, 1, false);
+        assert_eq!(entries_read(&chain), [contract_key.clone()]);
+
+        // the agent's, named or not, is the wallet's NEAR key
+        for named in [Some("agent"), None] {
+            let data = blob_of(&state, PolicyOf::Agent, &new_open()).await;
+            let req = match named {
+                Some(of) => request_of(&data, of),
+                None => request(&data, None),
+            };
+            let resp = sign(&state, req).await.expect("a first agent policy");
+            assert_eq!(format!("ed25519:{}", resp.public_key_hex), agent_key);
+            assert_signed_over(&resp, &data, 1, false);
+        }
+        assert_eq!(entries_read(&chain), [contract_key, agent_key.clone(), agent_key]);
+    }
+
+    /// The decrypt gate is per policy: a ciphertext of the agent's policy is
+    /// not signed as the wallet contract's, nor the other way round, and the
+    /// chain is not read for either.
+    #[tokio::test]
+    async fn a_blob_of_one_policy_does_not_pass_the_gate_of_the_other() {
+        let (state, chain) = chain(None).await;
+        let agent = blob_of(&state, PolicyOf::Agent, &new_open()).await;
+        let contract = blob_of(&state, PolicyOf::WalletContract, &new_open()).await;
+        for (data, as_of) in [(&agent, "wallet_contract"), (&contract, "agent")] {
+            let err = sign(&state, request_of(data, as_of)).await.expect_err("another policy's ciphertext");
+            assert!(matches!(&err, ApiError::Forbidden(m) if m.contains("did not decrypt")), "{as_of}: {err:?}");
+        }
+        let err = sign(&state, request(&contract, None)).await.expect_err("the contract's ciphertext, no policy named");
+        assert!(matches!(&err, ApiError::Forbidden(m) if m.contains("did not decrypt")), "{err:?}");
+        assert!(entries_read(&chain).is_empty(), "the chain was read for a ciphertext the gate refuses");
     }
 
     fn update_op(pubkey: &str, policy: &serde_json::Value, version: u64, caller: &str) -> Op {
@@ -7662,7 +7911,7 @@ mod policy_lock_tests {
 
         // Frozen by its policy alone: every operation is refused as frozen.
         let (state, _) = chain(Some((frozen.clone(), 1, true, false))).await;
-        let (policy, _) = load_wallet_policy_with_owner(&state, WALLET_ID, None)
+        let (policy, _) = load_wallet_policy_with_owner(&state, PolicyOf::Agent, WALLET_ID, None)
             .await
             .expect("the chain is read")
             .expect("a policy is on chain");

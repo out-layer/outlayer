@@ -19,12 +19,23 @@ Routes and byte formats: [ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md).
 | Balance | Where | Signed by |
 |---|---|---|
 | **Main** | the agent's NEAR Intents wallet contract | the agent's key **and** the engine's key; the contract executes only with both |
-| **Working** | an account whose key the engine's enclave holds | the engine, under the same policy |
+| **Working** | an account whose key the engine's enclave holds | the engine alone |
 
 The main balance holds the agent's funds. The working balance is for work that
 needs no NEAR transaction per move or another chain directly: a confidential
 balance, EVM chains, Solana, trading venues. The agent moves to it what the
-work needs and returns the rest. One policy and one set of limits cover both.
+work needs and returns the rest.
+
+Each balance has its own policy, and the owner writes both. The wallet
+contract's policy governs what the engine co-signs from the main balance; the
+agent's policy governs what the engine signs for the working account alone.
+Each has its own limits, counters, approvers, lock and freeze, and nothing
+links the two: freezing or locking one leaves the other as it was. The
+owner's page writes the same approvers and lock into both, stores them
+together, and freezes and unfreezes both in one transaction.
+Below the page a locked policy must name the owner's exit approvers in
+force, so two locked policies stored together have the same approvers;
+nothing makes both locked.
 
 ## 2. The policy
 
@@ -33,13 +44,36 @@ work needs and returns the rest. One policy and one set of limits cover both.
 | Kinds | transfer, contract call, swap, withdrawal to another chain |
 | Tokens | which tokens each kind may move |
 | Limits | per transaction, and per hour, day and month, per token |
-| Receivers | an allowlist or a blocklist; an address can have terms of its own: left out of the limits, limits of its own, refused or asked past them |
+| Receivers | an allowlist or a blocklist; a payment on NEAR to an address marked exempt is not counted in the limits |
 | Approvals | M of N approvers sign the exact operation above an amount; an amount per period runs without them; a payment to an unlisted address can wait for them instead of being refused |
 | Lock | a change of the policy, the lifting of a freeze and the owner's exit need the same approvers, of whom the owner is not one (checked when the lock is stored) |
-| Freeze | one transaction from the owner stops new operations at once; under a lock it is lifted only by a policy change the approvers approve, and the lock stays |
+| Freeze | one transaction from the owner stops new operations at once; under a lock it is lifted only by a policy change the approvers approve, and the lock stays. Each policy has its own: `freeze_wallet` freezes the entry it names. The wallet contract's (`contract_policy_pubkey`) stops what leaves the wallet contract, the agent's stops the working account; freezing one leaves the other running. The site's freeze on Wallets freezes both in one transaction; from anywhere else, one `freeze_wallet` action per key in one transaction. If the agent's key may have leaked, the wallet contract's freeze is the one that stops moves made with it |
 
-The policy lives on NEAR, stored by the owner's account and changed by no one
-else. The engine reads it from the chain before every signature.
+Both policies live on NEAR, in the policy contract, each under its own key:
+the agent's under the working account's key, the wallet contract's under a key
+the engine derives for it. Each is stored by the owner's account and changed by
+no one else; the owner stores both in one transaction, two actions that apply
+together or not at all. The engine reads the policy an operation falls under
+from the chain before it signs: an operation from the wallet contract by the
+wallet contract's policy, an operation of the working account by the agent's.
+The engine serves a wallet contract only under a policy the wallet's exit
+owner stored: stored by any other account, every operation of the wallet
+contract answers `403 policy_denied`. The agent's policy is enforced whoever
+stored it. A wallet contract with no policy of its own is judged by the
+built-in default, never by the agent's policy: every operation but a call to
+the intents contract, with no limit. At the start the agent holds no money
+and the owner is not asked; the owner sets both policies when the agent gets
+money, and the site says so where a wallet contract is funded and where its
+setup ends.
+
+A move from the wallet contract to the working account is held to the wallet
+contract's policy: its limits are what may leave the main balance. The agent's
+policy can mark the wallet contract exempt, so that returning money is never
+stopped by the working account's limits. The return is still held to the
+agent's token list: under the site's protected start, NEAR and the tokens with
+a limit row, so a token without one cannot be returned until the owner adds a
+row. A token on the working account's NEAR account (outside NEAR Intents)
+returns by an `ft_transfer` call, which is counted and needs calls allowed.
 
 ## 3. Roles
 
@@ -72,10 +106,10 @@ to the quote's deposit address.
 | Action | Signed by | Form |
 |---|---|---|
 | Set up the wallet contract | owner | one message (the agent's key follows from it) and one transaction |
-| Store or change the policy | owner; a locked policy also its approvers | a transaction carrying the policy, encrypted for the engine |
-| Approve an operation above the limits | each approver | a signed message (NEP-413) over the exact operation, or a transaction for an approver that is a contract |
-| Freeze | owner | a transaction to the policy contract |
-| Unfreeze | owner (`unfreeze_wallet`); under a lock, the owner files a policy write with `unfreeze` that the approvers' quorum approved | a transaction to the policy contract |
+| Store or change a policy | owner; a locked policy also its approvers | a transaction carrying the policy, encrypted for the engine; both policies in one transaction, one action each |
+| Approve an operation above the limits | each approver | a signed message (NEP-413) over the exact operation and the key of the policy it falls under, or a transaction for an approver that is a contract |
+| Freeze | owner | a transaction to the policy contract: one `freeze_wallet` action per policy it stops |
+| Unfreeze | owner (`unfreeze_wallet`); under a lock, the owner files a policy write with `unfreeze` and that policy's `policy_of` that its approvers' quorum approved | a transaction to the policy contract |
 | Leave without the engine | owner | transactions to the governance contract; then an offline tool signs with both keys |
 
 Every one of them is signed in the signer's own wallet. The engine holds no
@@ -161,7 +195,7 @@ service at all.
 | Question | Our proposal |
 |---|---|
 | How an agent authenticates to 1Click | by its key, the key that signs its moves |
-| Where the spending counters live | in the engine, one set across both balances |
+| Where the spending counters live | in the engine, one set per policy |
 | One policy schema | the engine's (section 2) |
 | Errors and events | the engine's codes passed through, mapped once |
 | The contract signing standard (section 11, last row) | NEP-641, on 1Click's and the Intents verifier's side |

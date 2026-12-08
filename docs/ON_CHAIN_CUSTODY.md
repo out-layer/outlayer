@@ -11,8 +11,9 @@ a NEAR account that runs the
 of the [NEAR Intents wallet contract](https://github.com/near/intents/tree/main/contracts/wallet).
 The wallet contract executes a request only under two ML-DSA-65 signatures:
 one by the agent's own key and one by a key held in OutLayer's Intel TDX
-enclave. The enclave signs only an operation the owner's policy allows, and
-the chain checks both signatures.
+enclave. The enclave signs only an operation the wallet contract's own
+policy (`wallet_contract`) allows, and the chain checks both signatures. The
+agent's working account is judged by the agent's policy (`agent`).
 
 This document is the reference: the model, the keys, the setup, an operation
 with every route, what each party's compromise reaches, the byte formats, and
@@ -37,12 +38,12 @@ wallet contract holds the main balance, and the OutLayer wallet is its
 | | TEE custody | On-chain custody |
 |---|---|---|
 | Where the balance lies | the wallet's own addresses: NEAR, NEAR Intents, EVM, Solana, a confidential balance, venue accounts | the wallet contract: a NEAR account, with its NEAR and its balance inside NEAR Intents |
-| Who signs a move | the enclave, within the owner's policy | the agent's key and the enclave's key, both ML-DSA-65; the wallet contract verifies both |
+| Who signs a move | the enclave, within the owner's policy of the wallet (`agent`) | the agent's key and the enclave's key, both ML-DSA-65; the wallet contract verifies both, and the enclave signs within the wallet contract's own policy (`wallet_contract`) |
 | What the agent holds | an API key (`wk_…`); no private key | its own ML-DSA-65 key (a 32-byte seed), and the API key of its working account |
 | Cost of a move | the operation's own cost; nothing is added per operation | one NEAR transaction to the wallet contract per move, with its gas, paid by the working account |
 | Operations | every wallet operation: transfers, calls, swaps, withdrawals, limit orders, confidential intents, message and transaction signing on NEAR, EVM and Solana, connectors | NEAR transfer, contract call, transfer inside NEAR Intents, swap and withdrawal to another chain through 1Click, withdrawal to NEAR |
-| What the owner does at setup | nothing is required; a policy and the registration for the owner's exit are the owner's choice | registers for the owner's exit, installs the wallet contract on an account, stores a policy |
-| The policy | judged in the enclave before it signs | judged in the enclave before it signs its half; the agent's half is required as well |
+| What the owner does at setup | nothing is required; a policy and the registration for the owner's exit are the owner's choice | registers for the owner's exit and installs the wallet contract on an account; the owner stores the wallet contract's policy and the working account's when the agent gets money |
+| The policy | the wallet's own, judged in the enclave before it signs | the wallet contract's own, judged in the enclave before it signs its half; the agent's half is required as well |
 | Leaving | the owner's exit yields the wallet's keys | the owner's exit yields the enclave's key of the wallet contract; the owner derives the agent's key with their own signature and signs for both sides |
 
 What on-chain custody adds:
@@ -79,7 +80,7 @@ for the enclave's key or names a contract.
 |---|---|---|
 | Agent | its ML-DSA-65 key: it signs the agent's HTTPS requests and the agent's half of every move out of the wallet contract | move nothing |
 | Enclave (Intel TDX) | nothing at rest; it derives its key for a wallet contract when it signs | move nothing out of the wallet contract |
-| Owner account | the right to store the policy, freeze and start an exit; approve while the policy is not locked | move nothing out of the wallet contract before an exit completes |
+| Owner account | the right to store the policies, freeze and start an exit; approve while a policy is not locked | move nothing out of the wallet contract before an exit completes |
 | Wallet contract | the agent's main balance; the pair of key hashes in its state | nothing: it executes a request that carries both signatures |
 | The wallet contract account's own NEAR access keys | none on a `0s` account or a sub-account the setup made; the owner's own, when the owner account is the agent's | everything on the account, past both signatures and past the policy |
 | The agent's OutLayer wallet (working account) | a key in the enclave, as every OutLayer wallet | relay a transaction and pay its gas; hold what the agent took out to work with |
@@ -142,7 +143,8 @@ compiled into the enclave and on the keystore DAO's list.
   agent's key. The message names `app.outlayer.ai` as the one place it is
   signed, and a wallet that shows the asking site shows where the request
   came from. The agent's key alone moves nothing out of the wallet contract:
-  every operation also needs the enclave's half, under the owner's policy.
+  every operation also needs the enclave's half, under the wallet contract's
+  policy.
 - **The link between a wallet and its wallet contract is checked on chain.**
   The enclave's key comes from the wallet's id, and the contract's state holds
   that key's hash: a wrong id derives a key whose hash is not in the contract.
@@ -183,7 +185,7 @@ it cannot read.
 | 2 | Owner | opens the link and connects the owner account |
 | 3 | Owner | signs one message with the owner key (a signature, not a transaction); the page checks it as NEP-413 over the message it built and checks that its key is a full-access key of the owner; the agent's ML-DSA-65 key follows from the signature |
 | 4 | Owner | presses one button: the owner's wallet signs one transaction, and the page then creates the wallet contract with the pair of key hashes and hands the agent the owner's signature and its key, sealed to the agent's one-time key, naming the account and the agent's public key (`POST /wallet/v1/contract/setup/owner`); none of the page's own work opens a wallet |
-| 5 | Owner | stores a policy for the wallet. Until one is stored the agent can already use the wallet contract for everything it does ([section 7](#7-limits-and-usage)), so the policy comes before the funds; once a policy is stored, the enclave signs only what it allows, and only under a policy the owner account stored |
+| 5 | Owner | when the agent gets money: stores the wallet contract's policy and the working account's, in one transaction ([section 7](#7-limits-and-usage)). At the start the agent holds no money and the owner is not asked; until the wallet contract's policy is stored, the built-in default judges it: every operation but a call to the intents contract. The site says so where its setup ends and where a wallet contract is funded. Once the policy is stored, the enclave signs only what it allows, and only if the wallet's exit owner stored it: stored by any other account, every operation of the wallet contract answers `403 policy_denied`. The working account's policy is enforced whoever stored it |
 | 6 | Agent | collects the account and the sealed signature, `GET /wallet/v1/contract/setup`, checks the signature and the account on chain, derives its key, stores its seed, and tells the API to drop the sealed signature: `POST /wallet/v1/contract/setup/collected` |
 
 A wallet prompt comes only from a click, first thing in it. The page asks the
@@ -280,7 +282,7 @@ the keystore DAO approved; in every case the account is taken only when its
 pair on chain holds the hash of this wallet's enclave key. A `0s` contract can be made by
 anyone with any agent key beside the hash of the wallet's enclave key, so a holder
 of the token who finishes first can name one with an agent key of their own
-and act as the agent, within the owner's policy, until the owner finishes a
+and act as the agent, within the wallet contract's policy, until the owner finishes a
 new setup, which replaces it. The agent itself refuses to collect such a
 setup: its seal is no signature of a full-access key of the owner. The link carries the token in its fragment,
 which the browser sends to no server, and a spent token says it was spent. A
@@ -515,9 +517,11 @@ the seed of its key. Both come back without the old files:
 
 1. The agent makes a new wallet API key (`wk_` and 64 hex characters) and
    gives the owner its SHA-256 fingerprint.
-2. The owner stores the policy with the fingerprint as the wallet's key
-   (`authorized_key_hashes`): on the policy page, in the list of keys, or
-   through the API with `Bearer near:` in the owner's scope. A locked policy
+2. The owner stores the working account's policy (`agent`) with the
+   fingerprint as the wallet's key (`authorized_key_hashes`), on the policy
+   page, in the list of keys, or through the API with `Bearer near:` in the
+   owner's scope. API keys follow the working account's policy alone; the
+   site does not write them into the wallet contract's policy. A locked policy
    needs its approvers for that, as for any change of policy. The list is the
    whole list: while a policy names keys, the key the wallet was created with
    steps aside, and a key the policy no longer names stops working. So the
@@ -569,15 +573,15 @@ setup is in the threat model
 ## 5. An operation
 
 The agent asks for an operation in the words every wallet uses: a transfer, a
-call, a swap, a withdrawal. The enclave judges that operation by the policy,
-then builds the wallet contract's request for it. Nothing the agent supplies
+call, a swap, a withdrawal. The enclave judges that operation by the wallet
+contract's policy, then builds the wallet contract's request for it. Nothing the agent supplies
 is decoded or trusted as a request.
 
 | Step | Who | What |
 |---|---|---|
 | 1 | Agent | sends the operation, signed by its key, under an id of its own choice: `POST /wallet/contract/v1/operations` |
 | 2 | Enclave | reads the wallet contract from the chain: its code hash, its pair of key hashes, that it has no extension and accepts signatures; takes the agent's public key the API recorded only when it hashes to the pair's first half, and verifies the request against it |
-| 3 | Enclave | reads the policy and checks that the owner account stored it; evaluates the operation; refuses here if the policy does; requires the approvers' signatures here if the policy asks for them |
+| 3 | Enclave | reads the wallet contract's policy from the chain, under the key it derives for that policy, and checks that the owner account stored it; evaluates the operation against that policy's usage; refuses here if the policy does; requires the approvers' signatures here if the policy asks for them |
 | 4 | Enclave | builds the request, hashes it, signs its half |
 | 5 | Agent | receives the request and the enclave's half; verifies the half against the enclave's key hash it holds; checks that the request is the operation it asked for; signs its half |
 | 6 | Working account | the API joins the two halves into the proof and relays `w_execute_signed(msg, proof)` from the wallet's own NEAR account, which pays the gas: `POST /wallet/contract/v1/operations/{id}/relay` |
@@ -658,7 +662,7 @@ token's own for a token. A token is its id inside NEAR Intents
 
 | `status` | Meaning | What the agent does |
 |---|---|---|
-| `pending_approval` | the policy asks for approvers; `approval_id` names the vote | waits, then asks again under the same id with the same operation |
+| `pending_approval` | the wallet contract's policy asks for approvers; `approval_id` names the vote | waits, then asks again under the same id with the same operation |
 | `awaiting_signature` | prepared and counted; `message` and `tee_half` are present | checks `message`, signs its half, relays |
 | `relayed` | the transaction `tx_hash` was sent and its outcome is not recorded | reads the operation; the read settles it |
 | `success` | the request executed on chain. For a swap or a withdrawal to another chain it says the input reached 1Click's deposit address; `route_status` on a read follows the route | — |
@@ -722,8 +726,8 @@ when it hashes to the enclave's key hash of the setup, and its signature. A swap
 | `400 insufficient_balance` | a swap or a withdrawal to another chain sends more than the wallet contract holds of the token inside NEAR Intents; checked before any quote |
 | `400 below_min_amount_out`, `upstream_rejected`, `no_liquidity`, `unsupported_token`, `unsupported_chain` | what 1Click answered to the quote |
 | `401 invalid_signature` | the request is not the agent's |
-| `403 policy_denied` | the policy, or the enclave judging the same operation again, refuses it; `message` says why |
-| `403 wallet_frozen` | the wallet is frozen |
+| `403 policy_denied` | the wallet contract's policy, or the enclave judging the same operation again, refuses it, or that policy was stored by an account other than the wallet's owner; `message` says why |
+| `403 wallet_frozen` | the wallet contract's policy is frozen, by the owner's freeze of its entry or by its own `frozen`; a freeze of the agent's entry alone does not stop an operation here |
 | `403 wallet_contract_refused` | the enclave does not serve the account as this wallet's wallet contract: it runs no approved build, has an extension, has signatures switched off, or its pair does not hold the hash of this wallet's enclave key; `message` says which |
 | `409 conflict` | the nonce was taken, or the `id` was used for another content |
 | `409 wallet_busy` | another operation is using this wallet; one operation of a wallet runs at a time |
@@ -778,18 +782,22 @@ A wallet contract's operation is not a row under `/wallet/v1/requests`.
 
 ## 6. Approvals
 
-The policy's approval rules apply to a wallet contract's operation as they do
-to the same kind of operation of any wallet: M-of-N approvers over one exact
-operation, with amounts below the policy's threshold passing without one.
+The wallet contract's policy's approval rules apply to a wallet contract's
+operation as any policy's apply to the same kind of operation of a wallet:
+M-of-N approvers over one exact operation, with amounts below the policy's
+threshold passing without one. The approvers are the wallet contract's
+policy's, and so is the key every vote names (`wallet_pubkey`, the key that
+policy is stored under): a vote on an approval of the working account
+releases nothing of the wallet contract, and the other way round.
 
 - An operation that needs approvers is answered `pending_approval` with
   `approval_id`. The vote is read and cast on like any other
   (`GET /wallet/v1/approval/{id}`, `POST /wallet/v1/approve/{id}`); its type
   is `wallet_contract`, and it lives 24 hours: the agent asks again within
-  them, voted or not, or the operation is closed. The policy's `webhook_url` receives `approval_needed`
+  them, voted or not, or the operation is closed. The wallet contract's policy's `webhook_url` receives `approval_needed`
   with `operation_id` (the agent's id), `approval_id`, `type` and `required`.
-- **Each change of status is told to the owner's webhook.** When the policy
-  names a `webhook_url`, it receives `operation_updated` with `operation_id`
+- **Each change of status is told to the owner's webhook.** When the wallet
+  contract's policy names a `webhook_url`, it receives `operation_updated` with `operation_id`
   (the agent's id), `type` (`wallet_contract`), `status`, `tx_hash` and
   `reason` as an operation becomes `awaiting_signature`, `relayed`, `success`,
   `failed` or `closed`. The address is the one the policy named when the
@@ -816,20 +824,71 @@ operation, with amounts below the policy's threshold passing without one.
 
 ## 7. Limits and usage
 
-- **A wallet with no policy works.** The policy is the wallet's, the same for
-  the working account and the wallet contract, and a wallet that has none is
-  judged as its working account is: every kind a wallet contract does is
-  allowed, with no limit and no approver, a swap and a withdrawal to another
-  chain included. The owner adds rules as the funds grow: a policy, then
+- **Two policies.** An agent with a wallet contract has two, each an entry of
+  its own in the policy contract with its own version, lock, freeze,
+  approvers, waiting changes and counters. The agent's (`policy_of: agent`)
+  is stored under the wallet's own key and governs the working account, which
+  the enclave signs for alone. The wallet contract's (`policy_of:
+  wallet_contract`) is stored under a key the enclave derives for it
+  (`contract-policy:{wallet_id}` in the wallet's scope) and governs every
+  operation of this page: the enclave reads it from the chain before it gives
+  its half. `GET /wallet/v1/contract` and the owner's wallet list name that
+  key as `contract_policy_pubkey`; in the owner's list
+  (`GET /wallet/v1/owner/wallets`) it is `null` for a wallet with no wallet
+  contract, or when it could not be read this time — ask again. Every policy route takes the selector:
+  `policy_of` on `POST /wallet/v1/encrypt-policy`, `sign-policy` and
+  `open-policy`, `?of=wallet_contract` on `GET /wallet/v1/policy`; absent is
+  `agent`, and `wallet_contract` for a wallet with no wallet contract is
+  `400 bad_request`. Each answer names the policy and the key it is stored
+  under (`wallet_pubkey`), and the keystore's statement over a policy's text
+  names that key on its `wallet` line: a client verifies each statement
+  against the key of the entry it reads or writes.
+- **One transaction stores both.** The owner sends two `store_wallet_policy`
+  actions, one per key, in one NEAR transaction: both apply or neither does.
+  OutLayer's site writes the same approvers and lock into both and freezes
+  and unfreezes both in one transaction. Below the site, the keystore signs
+  a locked policy of an owner's wallet only with the owner's exit approvers
+  and threshold in force, so two locked policies stored together have the
+  same approvers; nothing
+  makes both locked, or an unlocked one's approvers equal. With the working account's policy unlocked and the wallet
+  contract's locked, the owner's key alone rewrites the working account's
+  policy: a thief of it reaches the working account's balance plus what the
+  wallet contract's policy lets move there per period.
+- **A wallet contract with no policy works.** It is judged by the built-in
+  default, never by the agent's policy: every operation but a call to the
+  intents contract, with no limit and no approver, a swap and a withdrawal to
+  another chain included. At the start the agent holds no money and the owner
+  is not asked; the owner sets both policies when the agent gets money, and
+  the site says so where a wallet contract is funded and where its setup
+  ends. The owner adds rules as the funds grow: a policy, then
   limits, then approvers. A policy judges what is asked after it is stored:
   what the agent set up on another contract before (an approval of a token or
   an NFT to someone, a role, a delegate) is that contract's record and stays,
   and a freeze does not undo it. The owner looks at what the account has
   granted before funding it. Three things no policy opens: a call to a NEAR
   Intents contract, to the keystore DAO, and to the OutLayer contract.
-- **The limits are the wallet's.** The policy's limits per transaction, hour,
-  day and month count one set of counters for the working account and the
-  wallet contract together.
+- **Each policy counts its own.** A policy's limits per transaction, hour,
+  day and month count its own counters: an operation of the wallet contract,
+  a move to the working account included, counts in the wallet contract's;
+  what the working account does counts in the agent's. `GET /wallet/v1/policy`
+  answers the usage of the policy it reads. The site's protected start of the
+  agent's policy marks the wallet contract exempt (`rules.recipients`), so a
+  return of NEAR, or of a token inside NEAR Intents, to the wallet contract is
+  outside the working account's limits. It is still held to the token list:
+  under the protected start, NEAR and the tokens with a limit row; a token
+  without one cannot be returned until the owner adds a row.
+- **How a token went out decides how it comes back.** A token taken from the
+  wallet contract into NEAR Intents (`intents_transfer` to the working
+  account) goes back with `intents_transfer`, which an exempt wallet contract
+  leaves outside the working account's limits. A token taken out onto the
+  working account's NEAR account (`withdraw`) goes back only by an
+  `ft_transfer` call on the token's contract: the call's receiver is the
+  token contract, not the wallet contract, so it is counted in the working
+  account's limits, waits for that policy's approvers where it has them, and
+  needs that policy to allow calls, which the protected start does not. Under that start such a token stays on
+  the working account until the owner allows the call. An agent that will
+  return a token takes it with `intents_transfer`; when the work needs the
+  token on the NEAR account, the owner allows the call first.
 - **Usage is counted when the request is prepared**, with the answer that
   hands out the enclave's half: from that moment the agent holds everything it
   needs to execute the request. It is not given back: not when the request is
@@ -860,11 +919,26 @@ operation, with amounts below the policy's threshold passing without one.
   request carries the enclave's half, and the wallet contract accepts it with
   the agent's half until its ten minutes end. A wallet has one prepared
   request at a time, so that is one request at most.
-- **Two freezes.** `freeze_wallet` on the policy contract is the owner's
-  instant brake: one transaction from the owner account. `unfreeze_wallet`
-  lifts it, except under a lock: then only a policy write filed with
-  `sign-policy`'s `"unfreeze": true` and approved by the quorum lifts it, and
-  the lock stays. A freeze moves the policy's version on, which voids every
+- **Each policy has its own freeze.** `freeze_wallet` freezes the entry it
+  names. The wallet contract's entry (`contract_policy_pubkey`) stops what
+  leaves the wallet contract; the agent's entry (the wallet's own key) stops
+  the working account. Freezing one leaves the other running: nothing in the
+  policy contract, the enclave or the API links the two entries, and the
+  owner is responsible for freezing what they mean to stop. OutLayer's site
+  freezes both in one transaction from Wallets (`/wallet/manage`); from
+  anywhere else the owner sends one `freeze_wallet` action per key in one
+  transaction. If the agent's key may have leaked, the wallet contract's
+  entry is the one that stops moves made with that key. What already reached
+  the working account, or another hot wallet the wallet contract's policy
+  lets money move to, is stopped only by that wallet's own freeze. The same
+  holds for a lock: each policy is locked or unlocked on its own; the site
+  sets both together.
+- **Two freezes of one policy.** `freeze_wallet` on the policy contract is
+  the owner's instant brake: one transaction from the owner account.
+  `unfreeze_wallet` lifts it, except under a lock: then only a policy write
+  filed with `sign-policy`'s `"unfreeze": true` and that policy's
+  `policy_of`, approved by that policy's quorum, lifts it, and the lock
+  stays. A freeze moves the policy's version on, which voids every
   policy signature made before it. Votes on a change are bound to the
   policy's `updated_at` on chain, so any later write or freeze voids them. The
   policy's own `frozen` (`encrypt-policy` with `"frozen": true`) is part of the
@@ -872,7 +946,9 @@ operation, with amounts below the policy's threshold passing without one.
   that stores a lock is never among its approvers. While either freeze holds,
   nothing is prepared (`403 wallet_frozen`).
 - One operation of a wallet runs at a time (`409 wallet_busy`), so the limits
-  are counted correctly.
+  are counted correctly. The lock is the wallet's, across both policies: an
+  operation of the wallet contract and one of the working account wait for
+  each other.
 - The working account pays the gas of every relay, and keeps **0.5 NEAR** for
   it. Before a relay runs, the node checks that the working account could pay
   the 300 Tgas the relay attaches at the highest gas price the transaction can
@@ -895,13 +971,15 @@ the enclave like every OutLayer wallet's:
 | | In the wallet contract | On the working account |
 |---|---|---|
 | What | the main balance: NEAR on the account and tokens inside NEAR Intents | a confidential balance; a venue's trading account (Hyperliquid, Polymarket); a balance kept for limit orders; NEAR for gas |
-| Signed by | the agent and the enclave | the enclave, within the policy |
+| Signed by | the agent and the enclave, within the wallet contract's policy | the enclave, within the working account's policy |
 | Asked for with | the agent's signed request | the wallet's API key |
 
 Funds reach the working account by a move out of the wallet contract, under
 both signatures, and return to the wallet contract by an ordinary operation of
-the working account. How much stays on the working account is the agent's
-choice.
+the working account: a token that went out with `intents_transfer` returns
+with `intents_transfer`, one that went out with `withdraw` only by an
+`ft_transfer` call the working account's policy has to allow (section 7). How
+much stays on the working account is the agent's choice.
 
 | Where | How |
 |---|---|
@@ -1001,9 +1079,9 @@ The commands and the moves they build:
 | The enclave (memory read) | the enclave's key. No signature of the agent, so no move out of a wallet contract; and no move signed by the agent that the policy did not pass, since the agent signs last. What lies on the working account is under the enclave's key |
 | OutLayer's governance: a hostile build, a hostile upgrade of OutLayer's own contracts | the enclave's key, and still no move out of a wallet contract without the agent's signature. No contract OutLayer can change is on the path of the funds in a wallet contract |
 | The coordinator (the API in front of the enclave) | no move of its own and no request in the agent's name: the enclave verifies the agent's signature and reads the wallet contract itself. The agent checks the request before it signs, and the 1Click deposit address of a swap or a withdrawal to another chain at 1Click itself. At a setup the page seals the owner's signature to the key whose hash is in the link, the agent checks it and derives its key itself, and the page and the agent take the enclave's key hash only with a statement of a keystore the DAO approved. The coordinator supplies the request's nonce and the counters of what was spent |
-| The agent's machine | the agent's key. Every operation still passes the enclave's policy; the owner freezes the wallet, sets up another agent on another account and moves the assets there. Under a lock the owner cannot lift that freeze alone: the approvers' quorum lifts it with a policy write that carries `unfreeze`, and the assets move after that |
-| A prompt injection into the agent | an operation request, which the enclave judges by the policy |
-| The owner account's key | the agent's key, by the setup's signature. Under a lock: what the policy allows as it stands. A change of policy, lifting the owner's freeze and an exit need the approvers, and the owner's account is not one of them. An approver account that holds the owner's key votes with the thief. The owner freezes at once; the thief can freeze again, which leaves the funds safe but stuck. If the thief removes the owner's keys first, there is no brake. Without a lock the owner's key is the whole authority (threat model, section 2.8) |
+| The agent's machine | the agent's key. Every operation still passes the enclave's policy; the owner freezes both policies — the wallet contract's entry is the one that stops moves made with the agent's key, the agent's entry stops the working account — sets up another agent on another account and moves the assets there. Under a lock the owner cannot lift a freeze alone: each policy's approvers lift its own freeze with a policy write that carries `unfreeze` and that policy's `policy_of`, and the assets move after that |
+| A prompt injection into the agent | an operation request, which the enclave judges by the wallet contract's policy |
+| The owner account's key | the agent's key, by the setup's signature. Under a lock of both policies: what the wallet contract's policy allows as it stands; with the working account's policy unlocked, also the working account's balance and what the wallet contract's policy lets move there per period (section 7). A change of policy, lifting the owner's freeze and an exit need the approvers, and the owner's account is not one of them. An approver account that holds the owner's key votes with the thief. The owner freezes both policies at once; the thief can freeze again, which leaves the funds safe but stuck. If the thief removes the owner's keys first, there is no brake. Without a lock the owner's key is the whole authority (threat model, section 2.8) |
 | An access key of the wallet contract's account, where the owner kept one | everything on that account, at once: the key is above the contract, and neither the policy nor its lock applies |
 | A setup token, or the wallet's API key, which opens a setup and so holds its token | for a wallet with no wallet contract yet, the right to name one once, within 24 hours: the owner's account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build, always with the hash of this wallet's enclave key in its pair. A holder who finishes first with a `0s` contract of their own agent key acts as the agent, within the owner's policy, until the owner finishes a new setup: on the page, a new wallet contract for the owner's own key (section 4). The token ends when the setup is finished and says so after; the agent collects no setup whose seal is not the owner's signature. The sealed signature opens with the agent's one-time key alone. A wallet that has a wallet contract is not moved by either: its setup needs the owner's signature of the hand-over |
 | NEAR MPC | the enclave's key, through the master; not the agent's, which comes from the owner's own signature. No move out of a wallet contract |
@@ -1200,7 +1278,7 @@ keystore route that reads the chain or derives a key:
 | Keystore route | Asked by | Does |
 |---|---|---|
 | `/wallet/contract/key` | coordinator | the hash of the enclave's key of a wallet's wallet contract, with its standard and root, and a statement over them signed by the keystore's registration key |
-| `/wallet/contract/prepare` | coordinator | admits the wallet contract, holds the agent's public key to its hash in the pair, verifies the agent's request, judges the operation by the owner's policy against the wallet's usage (the coordinator's whole usage document, or nothing is judged), builds the request and signs the enclave's half |
+| `/wallet/contract/prepare` | coordinator | admits the wallet contract, holds the agent's public key to its hash in the pair, verifies the agent's request, judges the operation by the wallet contract's policy against that policy's usage (the coordinator's whole usage document, or nothing is judged), builds the request and signs the enclave's half |
 | `/wallet/contract/relay` | coordinator | admits the wallet contract, verifies the proof, signs the relaying transaction with the wallet's NEAR key |
 | `/wallet/contract/identity` | worker | whether a caller's wallet is the one an account is the wallet contract of |
 

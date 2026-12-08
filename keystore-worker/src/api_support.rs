@@ -754,6 +754,11 @@ pub struct WalletSolanaSignResponse {
 #[derive(Debug, Deserialize)]
 pub struct WalletSignPolicyRequest {
     pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
     /// The encrypted policy blob (base64 ciphertext), NOT a pre-computed hash. The keystore
     /// DECRYPT-VALIDATES it (AEAD) before signing — a caller-supplied
     /// raw hash, or any non-ciphertext, is rejected (it would be a tx-signing oracle).
@@ -926,6 +931,16 @@ pub struct ContractVote {
     pub authorization: String,
 }
 
+/// A request's `usage` as sent: absent is `None` (the stateless subset only),
+/// and anything present — `null` included — is `Some`, for
+/// `Usage::from_current_usage` to read. Plain `Option` reads `null` as absent,
+/// and `null` is exactly what a coordinator whose usage read failed sends:
+/// every velocity cap would go unchecked while its database is down, instead
+/// of refusing what it cannot measure.
+fn present_usage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
+}
+
 /// Unified wallet signing request (the single `/wallet/sign` endpoint).
 ///
 /// `op` is the canonical operation. The keystore derives
@@ -951,10 +966,12 @@ pub struct WalletSignRequest {
     /// Stateful usage state (per-token daily/hourly/monthly spend + hourly_tx_count),
     /// in the coordinator's `current_usage` JSON shape. The keystore is the sole policy
     /// evaluator; the coordinator merely SUPPLIES this state (it cannot decrypt the
-    /// policy). Absent → only the stateless subset is enforced. Trusted: a compromised
+    /// policy). Absent → only the stateless subset is enforced; present, it is read as a
+    /// usage document, so `null` — what a failed read on the coordinator sends — is
+    /// counters that could not be read ([`present_usage`]). Trusted: a compromised
     /// coordinator can under-report usage, but the keystore still enforces the stateless
     /// rules + multisig independently.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_usage")]
     pub usage: Option<serde_json::Value>,
     /// Agent Connect: which binding mode the coordinator believes this wallet
     /// operates in, and — for the leased mode — the DECODER the coordinator
@@ -1051,9 +1068,15 @@ impl WalletSignResponse {
 #[derive(Debug, Deserialize)]
 pub struct WalletCheckPolicyRequest {
     pub wallet_id: String,
-    pub op: shared_tee_helpers::wallet_policy::Op,
-    /// Stateful usage state (coordinator `current_usage` shape). Absent → stateless only.
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
     #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
+    pub op: shared_tee_helpers::wallet_policy::Op,
+    /// Stateful usage state (coordinator `current_usage` shape). Absent → stateless only;
+    /// `null` is counters that could not be read ([`present_usage`]).
+    #[serde(default, deserialize_with = "present_usage")]
     pub usage: Option<serde_json::Value>,
     /// See `WalletSignRequest::binding_kind`. The pre-flight check must answer
     /// what the signature would, or a caller could be told "allowed" and then
@@ -1089,6 +1112,11 @@ pub struct WalletCheckPolicyResponse {
 #[derive(Debug, Deserialize)]
 pub struct WalletEncryptPolicyRequest {
     pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
     pub policy_json: String,
 }
 
@@ -1108,6 +1136,11 @@ pub struct WalletEncryptPolicyResponse {
 #[serde(deny_unknown_fields)]
 pub struct WalletOpenPolicyRequest {
     pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
     /// The encrypted policy (base64), as the contract holds it.
     pub encrypted_data: String,
 }
@@ -1121,12 +1154,35 @@ pub struct WalletOpenPolicyResponse {
     pub statement: crate::custody::PolicyStatement,
 }
 
+/// Request for the key one of a wallet's policies is filed under on chain.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletPolicyPubkeyRequest {
+    pub wallet_id: String,
+    /// Which of the wallet's policies: `agent` or `wallet_contract`. Named
+    /// always: the answer is a key the contract files an entry under, and a
+    /// request that left it out would be answered with the other entry's.
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
+}
+
+/// The key the contract files the policy's entry under.
+#[derive(Debug, Serialize)]
+pub struct WalletPolicyPubkeyResponse {
+    /// `ed25519:<hex>`, as `get_wallet_policy` and `store_wallet_policy` take it.
+    pub wallet_pubkey: String,
+}
+
 /// Request to DECRYPT a wallet policy for owner-view / config sync (NOT the signing
 /// decision path — `/check-policy` and `/wallet/sign` never return the policy). The
 /// coordinator already caches the result in `wallet_accounts.policy_json`.
 #[derive(Debug, Deserialize)]
 pub struct WalletDecryptPolicyRequest {
     pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
     /// Encrypted policy blob (base64) read from chain by the caller.
     pub encrypted_policy_data: String,
 }

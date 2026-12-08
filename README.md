@@ -49,16 +49,16 @@ Live on mainnet: 1.5M attested executions, self-hosted Intel TDX servers, five c
 
 ### A policy evaluated next to the key
 
-One policy per wallet, stored encrypted in `outlayer.near`, changed only by its controller account, enforced in the enclave:
+A wallet's policy is stored encrypted in `outlayer.near`, changed only by its controller account, enforced in the enclave. An agent with a wallet contract (on-chain custody) has two policies of the same form, each an entry of its own under a key of its own: the working account's (`agent`), which judges what the enclave signs for the working account, and the wallet contract's own (`wallet_contract`), which judges what the enclave co-signs from that contract:
 
 - **What the wallet may do at all.** Transaction types (transfer, contract call, withdraw, swap, account deletion) and capabilities (cross-chain withdraw, limit order, payment check, confidential intents, EVM signing, Solana signing, raw signing). The capabilities are off by default under a policy.
 - **Limits.** Per transaction and per hour, day and month, per token. An hourly rate limit. Time windows.
 - **Addresses.** Whitelist or blacklist of recipients.
 - **Approvals.** M-of-N approvers sign a NEP-413 message over the exact operation with their own wallets. The enclave verifies the signatures itself; the coordinator only carries them. An amount per hour, day or month can go out without approval, and a payment to an address off the whitelist can wait for the approvers instead of being refused.
 - **Lock.** A locked policy changes only with its approvers' quorum, so one controller cannot rewrite two-of-two into one-of-one.
-- **Freeze.** One transaction from the controller straight to the contract. It needs nothing from OutLayer's API.
+- **Freeze.** One transaction from the controller straight to the contract. It needs nothing from OutLayer's API. Each policy has its own freeze and its own lock, and nothing links them: `freeze_wallet` freezes the entry it names. The wallet contract's entry stops what leaves the wallet contract, the working account's stops the working account; freezing one leaves the other running. OutLayer's site freezes, unfreezes and locks both together; from anywhere else, send one `freeze_wallet` action per key in one transaction. If the agent's key may have leaked, the wallet contract's freeze is the one that stops moves made with it.
 
-An agent can propose anything. What is outside the policy is never signed, however the request is worded. A wallet with no policy is unrestricted: store a policy before funding it.
+An agent can propose anything. What is outside the policy is never signed, however the request is worded. A wallet with no policy is unrestricted: store a policy before funding it. A wallet contract with no policy of its own is judged by the built-in default, never by the working account's policy: every operation but a call to the intents contract. At the start the agent holds no money and the owner is not asked; the owner sets both policies when the agent gets money, and the site says so where a wallet contract is funded and where its setup ends.
 
 ### You can leave
 
@@ -119,7 +119,7 @@ By default an agent acts as its own implicit account. With account binding it ac
 
 ### On-chain custody: two signatures, required by the chain
 
-An agent's wallet is an implicit account whose key is derived in the enclave: one API call, no transaction per operation, every feature. An owner who wants the chain itself to require two signatures installs a wallet contract on a NEAR account of their choice, and the agent's main balance lies there. The wallet contract executes a request only under both: the agent's own key and a key in OutLayer's enclave, which signs only for an operation the owner's policy allows. Both are ML-DSA-65 keys, so on an account with no access key (the default) every move out of the wallet contract needs a post-quantum signature of the agent's key; the conditions are in [docs/ON_CHAIN_CUSTODY.md](docs/ON_CHAIN_CUSTODY.md#post-quantum-signatures). Each move is a NEAR transaction with gas, relayed and paid by the agent's OutLayer wallet, and the owner can leave and sign for both sides. With `use_bound_identity` a program of a wallet that has no binding runs as the wallet contract's account. The model, the setup and the routes: [docs/ON_CHAIN_CUSTODY.md](docs/ON_CHAIN_CUSTODY.md).
+An agent's wallet is an implicit account whose key is derived in the enclave: one API call, no transaction per operation, every feature. An owner who wants the chain itself to require two signatures installs a wallet contract on a NEAR account of their choice, and the agent's main balance lies there. The wallet contract executes a request only under both: the agent's own key and a key in OutLayer's enclave, which signs only for an operation the wallet contract's own policy allows (the working account is judged by the agent's policy). Both are ML-DSA-65 keys, so on an account with no access key (the default) every move out of the wallet contract needs a post-quantum signature of the agent's key; the conditions are in [docs/ON_CHAIN_CUSTODY.md](docs/ON_CHAIN_CUSTODY.md#post-quantum-signatures). Each move is a NEAR transaction with gas, relayed and paid by the agent's OutLayer wallet, and the owner can leave and sign for both sides. With `use_bound_identity` a program of a wallet that has no binding runs as the wallet contract's account. The model, the setup and the routes: [docs/ON_CHAIN_CUSTODY.md](docs/ON_CHAIN_CUSTODY.md).
 
 ### Verifiable end to end
 

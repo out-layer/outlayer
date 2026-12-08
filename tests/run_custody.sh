@@ -100,7 +100,7 @@ SUITES=(
   "vault-recovery|vault_recovery_e2e.sh|PARENT|recovery procedures"
   "pricing|connector_pricing_e2e.sh|CALLER|connector prices on chain and the coordinator's cache"
   "owner-exit|owner_exit_e2e.sh|PARENT|the owner's exit through the DAO: registration, the window, wallets of a generation, the claim through NEAR MPC, and the owner's keys with no OutLayer service"
-  "on-chain-custody|on_chain_custody_e2e.sh|PARENT|Agent On-chain custody: the setup, two ML-DSA-65 signatures on every move, the owner's policy, approvals, the lock, the freezes, the owner's exit (about 4.5 NEAR of PARENT's)"
+  "on-chain-custody|on_chain_custody_e2e.sh|PARENT|Agent On-chain custody: the setup, two ML-DSA-65 signatures on every move, the owner's two policies (the wallet contract's and the agent's, each its own entry, purse, vote key and freeze; both stored in one transaction; an exempt return), approvals, the lock, the freezes, the owner's exit (about 4.8 NEAR of PARENT's)"
 )
 
 missing_for() { # missing_for "VAR1 VAR2" → prints the ones that are unset/empty

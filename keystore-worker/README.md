@@ -133,8 +133,8 @@ re-registers and retries.
 | `POST /payment-key/top-up` | worker token + TEE session | `{owner, nonce, amount}`: the keystore reads the key's row from the contract at the final block (a request carries no blob), adds the amount and answers the re-sealed blob, the key's SHA-256, `project_ids`, `max_per_call` and its `statement` of them — `OUTLAYER_PAYMENT_KEY/V1`, signed by the ed25519 registration key in the keystore DAO — never the key. The coordinator records a key's name only with that statement. `amount` `0` names a new key and re-seals nothing. A row the contract does not hold yet answers 503 |
 | `POST /add_generated_secret`, `/update_user_secrets` | coordinator token | secrets generated inside the keystore; secret updates |
 | `POST /encryption-pubkey` | coordinator token | public key a client seals an input to (`outlayer:encryption-keys`, `open`) |
-| `POST /wallet/*` (derive-address, sign, evm/*, solana/*, sign-policy, sign-secret-store, sign-secret-delete, check-policy, encrypt-policy, decrypt-policy, open-policy, derive-ephemeral-key) | coordinator token | custody wallets. `encrypt-policy` and `open-policy` answer a policy's ciphertext and plaintext with the `OUTLAYER_WALLET_POLICY/V1` statement (`dao`, `wallet`, `blob`, `policy`, `vote`) signed by the ed25519 registration key in the keystore DAO; without that key, or for a plaintext that is not JSON, they refuse |
-| `POST /wallet/contract/key`, `/wallet/contract/prepare`, `/wallet/contract/relay` | coordinator token | on-chain custody: the hash of the TEE's key of a wallet with its standard and root, in a statement signed by the registration key; its half of a request (the agent's public key comes with it and is held to the hash on chain) the owner's policy allows, judged against the coordinator's whole usage document (`daily`, `hourly`, `monthly`, `hourly_tx_count`; any other shape is refused); the relaying transaction ([docs/ON_CHAIN_CUSTODY.md](../docs/ON_CHAIN_CUSTODY.md)) |
+| `POST /wallet/*` (derive-address, sign, evm/*, solana/*, sign-policy, sign-secret-store, sign-secret-delete, check-policy, encrypt-policy, decrypt-policy, open-policy, policy-pubkey, derive-ephemeral-key) | coordinator token | custody wallets. `encrypt-policy` and `open-policy` answer a policy's ciphertext and plaintext with the `OUTLAYER_WALLET_POLICY/V1` statement (`dao`, `wallet`, `blob`, `policy`, `vote`) signed by the ed25519 registration key in the keystore DAO; without that key, or for a plaintext that is not JSON, they refuse. A wallet with a wallet contract has two policies: `sign-policy`, `check-policy`, `encrypt-policy`, `decrypt-policy` and `open-policy` take `policy_of` (`agent`, the default, or `wallet_contract`) and use that policy's keys ([The keys of a wallet's policies](#the-keys-of-a-wallets-policies)); `policy-pubkey` `{wallet_id, policy_of}` answers `{wallet_pubkey}`, the key the contract files that policy's entry under |
+| `POST /wallet/contract/key`, `/wallet/contract/prepare`, `/wallet/contract/relay` | coordinator token | on-chain custody: the hash of the TEE's key of a wallet with its standard and root, in a statement signed by the registration key; its half of a request (the agent's public key comes with it and is held to the hash on chain) the wallet contract's own policy (`wallet_contract`) allows, its votes bound to that policy's key, judged against the coordinator's whole usage document (`daily`, `hourly`, `monthly`, `hourly_tx_count`; any other shape is refused); the relaying transaction ([docs/ON_CHAIN_CUSTODY.md](../docs/ON_CHAIN_CUSTODY.md)) |
 | `POST /wallet/contract/identity` | worker token | whether a caller's wallet is the one an account is the wallet contract of, before a program runs as that account |
 | `POST /sign-vault-verification` | coordinator token | verifies a vault and submits `mark_vault_verified` on the DAO |
 | `POST /derive-vault-tee-key` | coordinator or worker token | public key a vault must carry for the keystore |
@@ -341,7 +341,7 @@ The TEE's key is an ML-DSA-65 key whose 32-byte seed is
 at (`DECLARED_KEY_ROOTS`). The seed is derived in `src/custody.rs` (`tee_key`,
 through `Keystore::derive_seed`), is neither cached nor logged, and the key
 signs one thing: its half of a request that `/wallet/contract/prepare` built
-for an operation the owner's policy allowed, with fresh random bytes. An owner
+for an operation the wallet contract's policy allowed, with fresh random bytes. An owner
 who leaves derives the same key from their master
 (`custody_core::keys::tee_key`).
 
@@ -356,6 +356,29 @@ The builds of that contract the keystore signs for are the keystore DAO's list
 (`get_approved_wallet_contracts`, set by `ApproveWalletContract`), read on
 every request, and of them the ones whose standard this build knows
 (`custody_core::standard`); an account that runs any other code is refused.
+
+### The keys of a wallet's policies
+
+A wallet with a wallet contract has two policies, each an entry of its own in the
+OutLayer contract under the key it is filed under: the agent's own (`agent`), over
+the working account the keystore signs for alone, and the wallet contract's
+(`wallet_contract`), over what `/wallet/contract/prepare` co-signs. Each has a
+key that signs its store message (whose public half, `ed25519:<hex>`, is the
+entry's `wallet_pubkey` and what an approver's vote is bound to) and a key it is
+encrypted to, both in the wallet's scope (`api::policy_seeds`):
+
+| | signs the store message | encrypts the policy |
+|---|---|---|
+| `agent` | `wallet:{id}:near`, the wallet's NEAR key | `wallet-policy:{id}` |
+| `wallet_contract` | `contract-policy:{id}` | `contract-policy-data:{id}` |
+
+`contract-policy:` and `contract-policy-data:` are roots of their own: not under
+`wallet:`, whose deeper strings the exporter spells, nor under `wallet-contract:`,
+whose bytes `derive_seed` hands out. A policy has two seeds because the legacy
+decrypt takes a seed's Ed25519 public key as its AEAD key, and the signing key's
+public half is on chain. `/wallet/sign` judges under `agent`, `/wallet/contract/prepare`
+under `wallet_contract`; a contract with no policy of its own is judged by the
+stand-in for a wallet with none, never by the agent's.
 
 ### Signing keys
 

@@ -19,8 +19,10 @@ wallet so that nothing moves without the owner signing it.
 A wallet with on-chain custody keeps its main balance in a wallet
 contract, which executes a request only under two signatures: the agent's
 own key and a key in the enclave. There the enclave's key alone moves
-nothing out of the wallet contract; see
-[On-chain custody](#on-chain-custody).
+nothing out of the wallet contract, and the enclave gives its signature only
+under the wallet contract's own policy, a second policy beside the wallet's,
+stored in the same contract under a key the enclave derives for it; see
+[ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md).
 
 ---
 
@@ -92,7 +94,7 @@ not rows in a database we control:
 
 | What | Where it lives | Who can read it | Who can change it |
 |---|---|---|---|
-| Wallet policy | encrypted in the NEAR contract | the enclave decrypts it; our coordinator keeps a readable copy (below) | only its controller account |
+| Wallet policy (and a wallet contract's own) | encrypted in the NEAR contract | the enclave decrypts it; our coordinator keeps a readable copy (below) | only its controller account |
 | Freeze flag | the same contract entry | anyone | only the controller |
 | Secrets | encrypted in the NEAR contract, bound to an owner and a profile | only the enclave decrypts them | their owner |
 | Approved builds | the DAO contract | anyone | the DAO owner, at this stage |
@@ -153,7 +155,13 @@ Two facts about the policy matter more than any other on this page:
 The controller can also freeze the wallet by sending one transaction
 directly to the contract. That path does not involve our API at all, so a
 freeze works even if OutLayer is unreachable or uncooperative, and while
-the contract is paused (section 11).
+the contract is paused (section 11). `freeze_wallet` freezes the entry it
+names. An agent with a wallet contract has two entries, the working
+account's and the wallet contract's, each frozen and locked on its own:
+freezing one leaves the other running. The wallet contract's entry is the one
+that stops moves made with the agent's key; to stop both, the controller sends
+one `freeze_wallet` action per key in one transaction, as OutLayer's site does
+([ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md), section 7).
 
 ## 5. Making the owner's signature mandatory
 
@@ -204,24 +212,27 @@ refused, asking or not:
 A payment that asks is held to everything else first — its type, its token,
 the limits — and neither rule raises a limit.
 
-`rules.recipients` gives an address terms of its own. `exempt: true` takes a
-payment to it on NEAR (`transfer`, `withdraw`, `intents_transfer`) out of the
-general limits, the hourly count and the approval trigger; a withdrawal to
-another chain, a call or any other kind aimed at it is judged as before — an
-address names no chain, and the same string elsewhere is another holder.
-`limits` are the address's own caps, counted over every operation whose
-destination is the address (a delete naming it is refused; what a call's
-arguments send is not seen), and `over` says what happens past one: `refuse` (the default) or `ask`,
-which waits for the approvers whatever `auto_up_to` says. A rule does not list
-an address: the address filter still applies, and the policy is refused when
-stored if a rule names an address the filter refuses.
+`rules.recipients` lists addresses a payment to which is not counted:
+`[{"address": "0s…", "exempt": true}]`. A payment on NEAR to one (`transfer`,
+`withdraw` to that account, `intents_transfer`) is outside the general limits,
+the hourly count and the approval trigger. Everything else still applies:
+the freeze, the kinds, the tokens, the address list, the hours and the
+capabilities. A withdrawal to another chain is counted — an address names no
+chain, and the same string elsewhere is another holder — and so is a call or
+any other kind aimed at it: a NEP-141 token sent back from the wallet's NEAR
+account is an `ft_transfer` call. An entry does not list an address: the policy
+is refused when stored if it names an address the address list refuses.
 
-The coordinator records every spend under its recipient as well as in the
-wallet's total; the engine takes the payments to exempt addresses off the total
-before it compares it with a limit, and reads an address's own caps from its
-part. The policy stays in the keystore: the coordinator does not know which
-addresses are exempt. When the breakdown cannot be read, an address's own cap
-refuses and nothing is taken off the total.
+The coordinator records every payment under its recipient as well as in the
+total of the policy that judged it, whatever the rules say (a wallet contract's
+policy keeps totals of its own); the enclave takes the payments to
+exempt addresses off the totals before it compares them with a limit or with
+`auto_up_to`. So making an address exempt frees what was paid to it earlier in
+the window, and dropping the exemption counts it again. The breakdown is the
+coordinator's counter, with the standing of the daily limit (see
+[Limits we state plainly](#11-limits-we-state-plainly)); when it cannot be read,
+nothing is taken off the totals. The `usage` a policy read returns is the gross
+total.
 
 With this policy in place:
 

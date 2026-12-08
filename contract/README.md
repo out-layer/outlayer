@@ -527,6 +527,11 @@ carries `refunded_to`.
 
 Controller only, no wallet signature: the emergency stop for a compromised
 agent key. Both emit `WalletFrozenChanged { wallet_pubkey, owner, frozen }`.
+Each acts on the one entry `wallet_pubkey` names, and no entry is linked to
+another: an agent with a wallet contract has two (the working account's key
+and the wallet contract's `contract_policy_pubkey`), and freezing one leaves
+the other running. To stop both, send one `freeze_wallet` action per key in
+one transaction.
 `freeze_wallet` moves the policy's version on by one, so a policy
 signature made before the freeze — one with `unfreeze` included — cannot be
 filed after it; a frozen wallet can be frozen again for

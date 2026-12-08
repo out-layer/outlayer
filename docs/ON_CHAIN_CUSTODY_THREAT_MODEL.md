@@ -13,16 +13,20 @@ at risk, and what the owner does about it. The design itself is in
 | The TEE is read at the hardware level (DRAM interposer) | physical access to a powered-off keystore server, its root | **none** | nothing |
 | NEAR MPC is compromised | 11 of the 16 mainnet nodes | **none** | nothing |
 | OutLayer's governance is used against its users | a quorum of the keystore DAO's members | **none** | leaves through the owner exit (24 to 48 hours on mainnet) before a change of the DAO contract's code or a new approved build takes effect (72 hours after its vote, the DAO's delay as it is set) |
-| The agent's machine or model is compromised | the agent's host, or a prompt injection | **what the policy allows** without the owner; with no policy stored, everything on the wallet contract | freezes; then sets up a new agent key and wallet contract, allows that account in the policy, unfreezes and moves the funds, or leaves through the exit; replaces the agent's API and payment keys |
+| The agent's machine or model is compromised | the agent's host, or a prompt injection | **what the policy allows** without the owner; with no policy stored, everything on the wallet contract | freezes both policies — the wallet contract's is the one that stops moves made with the agent's key; then sets up a new agent key and wallet contract, allows that account in the policy, unfreezes and moves the funds, or leaves through the exit; replaces the agent's API and payment keys |
 | The wallet's API key (`wk_`) is stolen | the `wk_` key | **none** of what the wallet contract holds. The key does not move the record of a wallet that has a wallet contract: `PUT /wallet/v1/contract` names only the account on record, and a setup of such a wallet is finished only with the owner's signature of the hand-over. Of a wallet with no contract yet, the key opens and finishes a setup alone: the thief names a `0s` wallet contract of their own agent key and this wallet's TEE key, and what is sent to that address afterwards is **what the policy allows**. If the owner also signs on a setup link the thief opened, the page makes the agent's key again and seals it to the thief: then as for a compromised agent (with no policy stored, everything on the wallet contract) | checks the address against their own agent's before sending funds; signs only on a link their own agent gave them; replaces the API key (a policy naming `authorized_key_hashes`) and sets the agent up again |
 | The owner's session (`os_`) is taken from the browser | the session token | **none** of the funds: the session reads the policies of every wallet the account owns (rules, addresses, the webhook URL) and prepares a policy, which the keystore signs for the owner's own account as caller alone and only the owner's transaction stores; it files changes of a locked policy for the approvers (three at a time, apart from the agent's), and reaches no operation | withdraws the device on the inbox's devices page (at once), or removes the signing key from the account (its sessions end within about two rechecks) |
-| The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | freezes in one transaction; under a lock the stolen key cannot lift it. The approvers lift it with a policy that pays only an account the thief does not hold, and the lock stays. The thief can freeze again: the funds are safe but stuck until the key is the owner's alone |
+| The owner's key is stolen, policy locked | the owner's key | **what the policy allows** per period, on a wallet contract account with no access key | freezes both policies in one transaction, one `freeze_wallet` action per key; under a lock the stolen key cannot lift either freeze. The approvers lift it with a policy that pays only an account the thief does not hold, and the lock stays. The thief can freeze again: the funds are safe but stuck until the key is the owner's alone |
 | A relayer, proxy or RPC on the path | a position on the network | **none** | nothing |
 | A quantum computer | one that inverts elliptic-curve derivations | **none** on an account with no access key, while the agent's key is the agent's alone and the owner's signature that makes it has not leaked, for every move but a swap or a withdrawal to another chain (2.10, row "TLS"); with the agent's key as well, everything, past the policy | keeps the agent's seed outside OutLayer; uses a `0s` account or a sub-account the setup made |
 
 **What the policy allows** is the owner's choice: the kinds of operation,
 the tokens, limits per transaction and per period (hour, day and month),
-receivers on an allowlist, and approvals by M of N above a threshold.
+receivers on an allowlist, and approvals by M of N above a threshold. "The
+policy" in this model is the wallet contract's own policy (`wallet_contract`):
+the enclave judges every operation from the wallet contract by it. The
+agent's working account has a policy of its own (`agent`), with its own
+limits, approvers and lock; section 4 and section 2.7 say where the two meet.
 
 On a wallet contract account with no access key (the `0s…` default and a
 sub-account the setup made), nothing leaves the wallet contract without both
@@ -169,21 +173,33 @@ A build that leaks the master is approved through the keystore DAO.
 
 Malware on the agent's host, a stolen key A, or a prompt injection.
 
-* **Funds at risk:** what the policy allows without the owner. A wallet with no policy is
-  judged by the default one, which limits nothing: until the owner stores a policy, a
+* **Funds at risk:** what the policy allows without the owner. A wallet contract with no
+  policy of its own is judged by the built-in default, whatever the working account's
+  policy says: every operation but a call to the intents contract. At the start the
+  agent holds no money and the owner is not asked; the owner sets both policies when
+  the agent gets money, and the site says so where a wallet contract is funded and
+  where its setup ends. Until the owner stores the wallet contract's policy, a
   compromised agent moves everything the wallet contract holds. Every operation passes the enclave's
   policy: the kinds of operation the owner allowed, the limits per
   transaction and per period, the allowlist of receivers, approvals above the
   threshold. An injected request is judged like any other.
 * **Cost:** the cheapest of all; a prompt injection is free. This is what the
   policy is for.
-* **The owner** freezes the wallet with one transaction from their own wallet,
-  straight to the contract. A freeze stops new requests at once; a request
-  prepared in the last ten minutes can still execute. The owner then sets up
+* **The owner** freezes both policies with one transaction from their own
+  wallet, straight to the contract. Each policy has its own freeze:
+  `freeze_wallet` freezes the entry it names, and nothing links the two. The
+  wallet contract's entry (`contract_policy_pubkey`) is the one that stops
+  moves made with the agent's key; the agent's entry stops the working
+  account. Freezing one leaves the other running. The site's freeze on
+  Wallets freezes both in one transaction; from anywhere else the owner sends
+  one `freeze_wallet` action per key in one transaction. A freeze stops new
+  requests at once; a request prepared in the last ten minutes can still
+  execute. The owner then sets up
   a new agent key and wallet contract, allows that account in the policy,
   unfreezes and moves the funds, or leaves through the owner exit. Under a
-  lock the change of the policy and the unfreeze are one write, under the
-  approvers' quorum. The agent's API key and payment key were on the same host, so the
+  lock the change of the policy and the unfreeze are one write, under that
+  policy's approvers' quorum: a write carrying `unfreeze` and that policy's
+  `policy_of` lifts that policy's freeze alone. The agent's API key and payment key were on the same host, so the
   owner replaces them too.
 
 ### 2.7 The owner's key is stolen
@@ -198,8 +214,11 @@ Malware on the agent's host, a stolen key A, or a prompt injection.
   The approvers and the owner then move the funds out, and the owner replaces
   the key. A wallet contract installed on the owner's own account is under
   that account's keys.
-* **A freeze the stolen key cannot lift.** The owner freezes the wallet with
-  one transaction from their account. While the policy is locked the contract
+* **A freeze the stolen key cannot lift.** The owner freezes both policies
+  with one transaction from their account: one `freeze_wallet` action per key,
+  as the site's freeze on Wallets sends them. Each policy is frozen, locked and
+  unlocked on its own; a policy that is left unfrozen, or unlocked, keeps
+  running under the stolen key. While a policy is locked the contract
   does not lift that freeze for the owner's account: a policy write lifts it
   only when its signature carries `unfreeze`, which the enclave gives only
   with the approvers' quorum, and the lock stays. The freeze moves the
@@ -225,6 +244,15 @@ Malware on the agent's host, a stolen key A, or a prompt injection.
   from the account leaves the owner unable to send it, and the approvers have
   no brake of their own: what leaves is still what the policy allows per
   period.
+* **Both policies, or the weaker one.** The wallet contract's policy and the
+  working account's are two entries, each with its own lock and approvers.
+  The owner's page writes the same approvers and lock into both and stores
+  them in one transaction. Below the page a locked policy must name the
+  owner's exit approvers and threshold in force, so two locked policies
+  stored together have the same approvers; nothing makes both locked. With the working account's policy unlocked and the wallet
+  contract's locked, a thief of the owner's key rewrites the working account's
+  policy at once and reaches the working account's balance plus what the
+  wallet contract's policy lets move to the working account per period.
 * **Approvers are keys the owner's key does not reach.** Which keys an
   approver account holds is the owner's choice and is not checked: an approver
   account the owner's key controls (a sub-account, an account under the same
@@ -243,7 +271,7 @@ Malware on the agent's host, a stolen key A, or a prompt injection.
   are gone stays locked, and a freeze under it stays.
 * **With a lock** a change of the policy, its unlock, its delete, lifting the
   owner's freeze and the owner exit need the approvers' quorum, and the
-  owner's account has no vote. The owner freezes in one transaction; the
+  owner's account has no vote. The owner freezes both policies in one transaction; the
   stolen key gets what the policy allows until the freeze lands. Its limits
   are those of section 2.7: the approvers must be keys the owner's key does
   not reach, which nothing checks; the thief can freeze again, which leaves
@@ -326,7 +354,7 @@ The agent works the way an exchange runs its wallets:
 * **The cold wallet** is the wallet contract: everything above. The main
   balance stays there, under two signatures.
 * **The hot wallet** is the agent's TEE custody account, OutLayer's
-  enclave-held account, signed by the enclave alone under the same policy:
+  enclave-held account, signed by the enclave alone under its own policy:
   one API call per move and no NEAR transaction per move, on EVM chains,
   Solana, trading venues, a confidential balance, and connectors to web2
   services.
@@ -334,9 +362,13 @@ The agent works the way an exchange runs its wallets:
 For work that needs the hot wallet, the agent moves the amount the operation
 needs out of the cold wallet, as one operation under both signatures and the
 policy, does the work, and sends everything back to the cold wallet when it
-is done: its OutLayer skills instruct it to. One policy covers both, with the
-same limits and approvers, and the owner sets how much may leave the cold
-wallet.
+is done: its OutLayer skills instruct it to. Each wallet has its own policy:
+the cold wallet's limits are how much may leave it, the hot wallet's govern
+what the enclave signs alone, and the owner's page writes the same approvers
+and lock into both (section 2.7). Returning to the cold wallet is not stopped
+by the hot wallet's limits when its policy marks the cold wallet exempt, as
+the page's protected start does; the hot wallet's token list still holds
+(under the protected start, NEAR and the tokens with a limit row).
 
 ## 5. What is already running
 

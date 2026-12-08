@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 #
 # Agent On-chain custody on testnet: an owner sets up a wallet contract for their agent, the
-# agent moves its funds under two ML-DSA-65 signatures, and the owner's policy decides what is
-# signed. The agent's side is tests/lib/custody_agent.mjs (custody-core's byte formats, held to
+# agent moves its funds under two ML-DSA-65 signatures, and the owner's two policies decide what
+# is signed: the wallet contract's (`policy_of: wallet_contract`, under `contract_policy_pubkey`)
+# over what leaves the wallet contract, the agent's (`policy_of: agent`, under the wallet's own
+# key) over the working account. The agent's side is tests/lib/custody_agent.mjs (custody-core's byte formats, held to
 # its vectors before anything runs; `npm ci --ignore-scripts` in tests/ once for its
 # pinned @noble/post-quantum); the owner's page is played by near-cli and the recovery tool.
 #
 #   P   the keystore DAO lists the build; the agent's side matches custody-core's vectors,
 #       the keystore's statement vector among them
 #   F   an owner registers the exit and gets a wallet (generation 1, seed 0) from an agent link
+#   W9  a wallet with no wallet contract has no wallet contract's policy: `?of=wallet_contract`
+#       on GET /wallet/v1/policy, and `policy_of: wallet_contract` on encrypt-policy, are 400;
+#       `?of=` naming no policy is 400
 #   S1  the setup: the agent opens it with a one-time X-Wing key; the owner reads it, holds that
 #       key to `to` of the link (its SHA3-256), checks the keystore's statement over the hash of
 #       the TEE key (its signature, the standard and the root, then is_keystore_approved on the
@@ -21,14 +26,28 @@
 #       agent; the agent says it stored its key: the sealed key is dropped, `done` stays true,
 #       and saying it again changes nothing
 #   S2  on chain: the account runs the approved build, answers `w_public_key` with the pair of
-#       hashes the coordinator recorded, and has no access key
+#       hashes the coordinator recorded, and has no access key; GET /wallet/v1/contract names
+#       the key the wallet contract's policy is stored under (`contract_policy_pubkey`)
 #   S3  the setup token is spent; a setup naming an account outside the owner's, or an agent
 #       key that does not hash to the pair's first half, is refused; the agent cannot name an
 #       account whose TEE key is another wallet's, one with no wallet contract, or its own
 #       with another agent key
 #   S4  a second wallet (seed 1) set up on the owner's own account: the owner's keys stay
-#   N   no policy on chain: the wallet contract works, judged by the stand-in the wallet's own
-#       key is judged by; one yoctoNEAR moves under both signatures
+#   N   no policy on chain: the wallet contract works under the built-in default; one
+#       yoctoNEAR moves under both signatures, a call to the Intents contract is refused
+#   W2  the agent's policy alone (calls only): the working account's transfer is refused by
+#       it, and the wallet contract, with no policy of its own, still runs under the default —
+#       a transfer passes, a call to the Intents contract is refused; GET ?of=wallet_contract
+#       answers `policy: none` under the contract policy's key
+#   W7  a ciphertext encrypted as one of the two policies is refused when signed as the other
+#   W6  the owner stores both policies in ONE transaction (two store_wallet_policy actions, one
+#       per key): both land, each entry's version moves on by one; the encrypt and sign answers
+#       name each policy and its key. The agent's: transfers and calls, 0.001 NEAR a day, the
+#       wallet contract exempt (`rules.recipients`). The wallet contract's: transfers only,
+#       0.05 NEAR a transaction, 0.02 a day without the approver
+#   W1  each door is judged by its own policy: 0.01 NEAR the agent's policy refuses on the
+#       working account is prepared on the wallet contract (M1); a call the agent's policy
+#       allows on the working account is refused on the wallet contract (403 policy_denied)
 #   M1  a transfer within the policy: asked, the request checked and the TEE's half verified
 #       by the agent against the TEE hash of the pair, signed last, relayed by the working
 #       account; the recipient is paid once. Every signed request carries a 4412-character
@@ -48,10 +67,23 @@
 #       new id answers 409 operation_waiting naming it in `waiting_operation_id`, is no
 #       operation and is not counted in the day's usage;
 #       the same id answers where it stands; with the first relayed the new id is prepared
+#   W4  two purses: an operation of the wallet contract counts in the contract's usage
+#       (GET /wallet/v1/policy?of=wallet_contract) and not in the agent's; a transfer of the
+#       working account counts in the agent's and not in the contract's, and passes the agent's
+#       0.001 a day while the contract's purse is far past it
+#   W8  an exempt return: past the agent's daily limit the working account cannot pay
+#       RECIPIENT, and pays the wallet contract (exempt in the agent's policy) all the same; a
+#       call to the wallet contract with the same deposit is counted and refused
+#   W5  two freezes: with the agent's entry frozen the working account starts nothing (403
+#       wallet_frozen) and the wallet contract's operation is prepared, relayed and executed;
+#       with the wallet contract's entry frozen its operations are refused (403 wallet_frozen)
+#       and the working account pays; each lifted by the owner's unfreeze_wallet of its key
 #   S5  a new account with no key: the owner funds a one-time key with an ordinary transfer,
 #       the key creates the wallet contract at its 0s address (NEP-616) by StateInit and
 #       deletes its own account; the account has no key and no balance, runs the approved
-#       build and holds the pair; the setup takes it; the spent token answers 409; a move
+#       build and holds the pair; the setup takes it; the spent token answers 409; the owner
+#       stores its wallet contract's policy (`policy_of: wallet_contract`, under the key
+#       GET /wallet/v1/contract names); a move
 #   Z   STORAGE_MOVES calls (default 0) with no deposit from that zero-balance contract
 #       (then, with STORAGE_REST seconds, a rest and one more call):
 #       its storage against the zero-balance limit of 770 bytes
@@ -67,10 +99,13 @@
 #       (before the agent asks), and asked again it stays closed
 #   P2  above `auto_up_to`: the operation waits; listed as pending; the approver votes; the
 #       agent's repeat under the same id is prepared and goes through
+#   W3  the approval of P2 is decided under the wallet contract's policy: it names that
+#       policy and its key; the approver's vote over the agent policy's key is refused (401),
+#       the approval stays pending and the operation keeps waiting
 #   I1  use_bound_identity: a program run with the flag runs as the wallet contract's account
 #       (needs a trial key for the wallet; steps aside loudly without one)
-#   NM  an agent on a new machine: the owner's own signature (Bearer near:) stores a policy
-#       naming a new key, which runs the wallet while the old one stops; a setup again shows
+#   NM  an agent on a new machine: the owner's own signature (Bearer near:) stores an agent's
+#       policy naming a new key, which runs the wallet while the old one stops; a setup again shows
 #       the wallet contract on record, is refused on the setup token alone and with the owner's
 #       word of another setup (401), and with the owner's word hands the same agent key over
 #       for the same account
@@ -78,11 +113,13 @@
 #       policy_denied), nothing to sign
 #   U   under the approver's policy, what a wallet contract does not do (a delete, a call to
 #       the OutLayer contract) is refused (400) and opens no vote
-#   RV  refused after its vote: the approver votes, the owner lowers `per_transaction` below
-#       the amount, the repeat is refused; the operation is closed (an approval is used once)
-#       and the same move under a new id is judged anew
-#   L   a locked policy on a wallet with a wallet contract (wallet 0; APPROVER and APPROVER2,
-#       2 of 2). The keystore signs the lock only when the owner's exit needs the same quorum
+#   RV  refused after its vote: the approver votes, the owner lowers `per_transaction` of the
+#       wallet contract's policy below the amount, the repeat is refused; the operation is
+#       closed (an approval is used once) and the same move under a new id is judged anew
+#   L   a locked wallet contract's policy (wallet 0, `policy_of: wallet_contract`, under
+#       `contract_policy_pubkey`; APPROVER and APPROVER2, 2 of 2): every write, freeze and
+#       read of L's rows is of that entry; the agent's stays unlocked. The keystore signs
+#       the lock only when the owner's exit needs the same quorum
 #       in the DAO, and never with an approver pinned to a key; with the set named, the owner
 #       alone stores the first locked policy
 #   LF  under the lock the owner alone freezes: nothing is prepared (an operation prepared
@@ -121,18 +158,23 @@
 #   PARENT=outlayer-alice.testnet ./tests/on_chain_custody_e2e.sh --apply
 # APPROVER (default outlayer-carol) votes; APPROVER2 (default RECIPIENT) is the lock's second
 # approver; RECIPIENT (default outlayer-daniel) is paid; STRANGER (default outlayer-bob) sends
-# the on-chain refusals. About 4.6 NEAR of PARENT's, most of it left on the run's accounts. The
+# the on-chain refusals. About 4.8 NEAR of PARENT's, most of it left on the run's accounts. The
 # working account relays: nearcore reserves 300 Tgas at its pessimistic gas price before a relay
-# runs (0.3 NEAR on testnet), so it is funded with 1 NEAR. RV and L are the owner's: four policy writes
+# runs (0.3 NEAR on testnet), so it is funded with 1 NEAR; W4 and W8 spend 0.0025 NEAR of it
+# (0.0005 to RECIPIENT, 0.002 back to the wallet contract) and W5's probes a few millionths.
+# W2 and W6 are three policy writes (0.1 NEAR attached to each, W6's two in one transaction),
+# W5 four freeze/unfreeze transactions. RV and L are the owner's: four policy writes
 # (0.1 NEAR attached to each), one more exit fee (0.01 NEAR) and one more exit window (60 s);
 # the approvers pay the gas of their exit votes. O and LE relay what they prepare (0.003 NEAR
-# to RECIPIENT from wallet 0; C fills the 0.02 a day the wallet has without the approver to
-# 0.001 short of it, so P2 waits for its vote), and T one more move of 0.001 from the 0s wallet.
+# to RECIPIENT from wallet 0; C fills the 0.02 a day the wallet contract's policy allows
+# without the approver to 0.001 short of it, so P2 waits for its vote; W2, W4 and W5 move one
+# yoctoNEAR each so the window keeps room for C), and T one more move of 0.001 from the 0s
+# wallet.
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/hos_common.sh"
 source "$HOS_LIB_DIR/near_sign.sh"
 
-[[ "${1:-}" == "--apply" ]] || { sed -n '3,100p' "$0" >&2; warn "Dry run. Pass --apply."; exit 0; }
+[[ "${1:-}" == "--apply" ]] || { sed -n '3,/^$/p' "$0" >&2; warn "Dry run. Pass --apply."; exit 0; }
 [[ "$NETWORK" == testnet ]] || { echo "✗ this suite runs on testnet" >&2; exit 1; }
 
 DAO="${DAO:-dao.outlayer.testnet}"
@@ -301,6 +343,150 @@ refused_on_chain() {
   else fail "$row $what was not refused by the wallet contract as '$error': $(near_refusal || true)${OUT:0:160}"; fi
 }
 
+# tx <signer> <contract> <method> <args-json> <deposit> — a transaction; its output in OUT.
+# One refused for its nonce was never applied (near-cli read the key's nonce from a node a
+# block behind) and is sent again.
+tx() {
+  local attempt rc
+  for attempt in 1 2 3; do
+    OUT=$(near --quiet contract call-function as-transaction "$2" "$3" json-args "$4" \
+      prepaid-gas '100 Tgas' attached-deposit "$5" sign-as "$1" network-config "$NETWORK" \
+      sign-with-keychain send 2>&1); rc=$?
+    sleep 3
+    grep -q 'Transaction nonce .* must be account\[access_key\].nonce' <<<"$OUT" || return $rc
+  done
+  return $rc
+}
+# policy_chain [key] — the policy entry under the key on chain as version/locked/frozen: by
+# default wallet 0's wallet contract's (CPUB0); chain_shows waits for it.
+policy_chain() { near_view "$CONTRACT_ID" get_wallet_policy "$(jq -nc --arg k "${1:-${CPUB0:-}}" '{wallet_pubkey:$k}')" | jq -r '"\(.version)/\(.locked)/\(.frozen)"' 2>/dev/null; }
+chain_shows() { # chain_shows <row and what> <version/locked/frozen> [key]
+  local i got=""
+  for i in 1 2 3 4 5 6; do got=$(policy_chain "${3:-}"); [[ "$got" == "$2" ]] && break; sleep 3; done
+  [[ "$got" == "$2" ]] && pass "$1: the chain shows version/locked/frozen $got" || fail "$1: the chain shows $got, expected $2"
+}
+# entry_version <key> — the version of the policy entry under the key on chain; 0 when the key
+# has no entry, nothing when the chain did not answer.
+entry_version() {
+  near_view "$CONTRACT_ID" get_wallet_policy "$(jq -nc --arg k "$1" '{wallet_pubkey:$k}')" \
+    | jq -er 'if . == null then 0 else (.version | select(type == "number")) end' 2>/dev/null
+}
+# entry_versions_are <a-key> <a-version> <c-key> <c-version> — both entries show the versions
+# named, waited for.
+entry_versions_are() {
+  local i
+  for i in 1 2 3 4 5 6 7 8; do
+    [[ "$(entry_version "$1")/$(entry_version "$3")" == "$2/$4" ]] && return 0
+    sleep 3
+  done
+  return 1
+}
+# policy_signed <wk> <agent|wallet_contract> <policy-json> — one of the wallet's two policies
+# encrypted and signed for the owner to store: ENC_ANSWER is the encrypt answer, SIGN_ANSWER
+# the sign answer, P_ENC the ciphertext and P_ARGS the store_wallet_policy arguments. 1 when
+# either step answered no ciphertext or no signature (HTTP and BODY say why).
+ENC_ANSWER=""; SIGN_ANSWER=""; P_ENC=""; P_ARGS=""
+policy_signed() {
+  local wk=$1 of=$2
+  P_ENC=""; P_ARGS=""; SIGN_ANSWER=""
+  api_wk "$wk" POST /wallet/v1/encrypt-policy "$(jq -c --arg of "$of" '. + {policy_of:$of}' <<<"$3")" >/dev/null
+  ENC_ANSWER=$BODY
+  P_ENC=$(jq -r '.encrypted_base64 // ""' <<<"$BODY" 2>/dev/null); [[ -n "$P_ENC" ]] || return 1
+  api_wk "$wk" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$P_ENC" --arg c "$OWNER" --arg of "$of" '{encrypted_data:$ed, caller:$c, policy_of:$of}')" >/dev/null
+  SIGN_ANSWER=$BODY
+  [[ "$HTTP" == 200 && -n "$(jq -r '.signature_hex // ""' <<<"$BODY" 2>/dev/null)" ]] || return 1
+  P_ARGS=$(jq -c --arg ed "$P_ENC" '{wallet_pubkey:("ed25519:" + .public_key_hex), encrypted_data:$ed, wallet_signature:.signature_hex, version, locked, valid_until}' <<<"$BODY")
+}
+# store_one <store args> — the owner's store_wallet_policy of one entry.
+store_one() { tx "$OWNER" "$CONTRACT_ID" store_wallet_policy "$1" '0.1 NEAR'; }
+# store_both <store args> <store args> — the owner stores two entries in ONE transaction: two
+# store_wallet_policy actions, both applied or neither.
+store_both() {
+  OUT=$(near --quiet transaction construct-transaction "$OWNER" "$CONTRACT_ID" \
+    add-action function-call store_wallet_policy json-args "$1" prepaid-gas '100.0 Tgas' attached-deposit '0.1 NEAR' \
+    add-action function-call store_wallet_policy json-args "$2" prepaid-gas '100.0 Tgas' attached-deposit '0.1 NEAR' \
+    skip network-config "$NETWORK" sign-with-keychain send 2>&1)
+}
+# The working account of wallet 0, through its wk_ (WK0): the agent's door, judged by the
+# agent's policy. Each sets HTTP and BODY.
+wa_transfer() { # wa_transfer <to> <yoctoNEAR>
+  api_wk "$WK0" POST /wallet/v1/transfer "$(jq -nc --arg to "$1" --arg a "$2" '{chain:"near", to:$to, amount:$a}')" >/dev/null
+}
+wa_call() { # wa_call <receiver> <method> <deposit>
+  api_wk "$WK0" POST /wallet/v1/call "$(jq -nc --arg r "$1" --arg m "$2" --arg d "$3" '{receiver_id:$r, method_name:$m, args:{}, deposit:$d, gas:"30000000000000"}')" >/dev/null
+}
+# wa_until <error code | ok> <command…> — the command until it is refused with the code named
+# (or answers 200 for `ok`): a write on chain reaches the coordinator within a minute. Only
+# for probes whose passing moves next to nothing.
+wa_until() {
+  local want=$1 i; shift
+  for i in $(seq 1 20); do
+    "$@"
+    if [[ "$want" == ok ]]; then [[ "$HTTP" == 200 ]] && return 0
+    elif [[ "$(jq -r '.error // ""' <<<"$BODY" 2>/dev/null)" == "$want" ]]; then return 0; fi
+    sleep 3
+  done
+  return 1
+}
+# spent_of <agent|wallet_contract> — the day's NEAR the policy's own purse counts, as the
+# owner's policy page shows it; nothing when it was not read.
+spent_of() {
+  api_wk "$WK0" GET "/wallet/v1/policy?of=$1" >/dev/null
+  [[ "$HTTP" == 200 ]] || return 1
+  jq -r '.usage.daily.native.spent // "0" | tostring' <<<"$BODY" 2>/dev/null
+}
+# What the wallet contract has spent of its daily NEAR: its own purse.
+spent_today() { spent_of wallet_contract; }
+# spent_moves <agent|wallet_contract> <before> — the purse's figure once it is not <before>,
+# waited for; <before> when it did not move.
+spent_moves() {
+  local i now=""
+  for i in 1 2 3 4 5 6; do now=$(spent_of "$1"); [[ -n "$now" && "$now" != "$2" ]] && break; sleep 3; done
+  printf '%s' "${now:-$2}"
+}
+# A write on chain reaches the coordinator within a minute, and a wallet has one prepared
+# operation at a time, so neither wait leaves one behind. ASKED is the id of the last ask.
+# ask_until <name> <op> <status> — the agent asks under ONE id until the answer's status is
+# the one named: a refusal writes no operation, so the id is judged anew each time.
+ASKED=""
+ask_until() {
+  local i
+  ASKED="$1-$TS"
+  for i in $(seq 1 20); do
+    ask "$ASKED" "$2"
+    [[ "$(jq -r '.status // ""' <<<"$BODY" 2>/dev/null)" == "$3" ]] && return 0
+    sleep 3
+  done
+  return 1
+}
+# refused_until <name> <op> <error> — the agent asks until the refusal named, a new id each
+# time. An ask the coordinator still prepares is an operation: it is signed and relayed to its
+# end before the next ask.
+refused_until() {
+  local i
+  for i in $(seq 1 20); do
+    ASKED="$1$i-$TS"; ask "$ASKED" "$2"
+    [[ "$(jq -r '.error // ""' <<<"$BODY" 2>/dev/null)" == "$3" ]] && return 0
+    if [[ "$(jq -r '.status // ""' <<<"$BODY" 2>/dev/null)" == awaiting_signature ]]; then
+      keep_prepared early
+      relay_signed "$ASKED" early
+      [[ "$HTTP" == 200 ]] && settle "$ASKED"
+    fi
+    sleep 3
+  done
+  return 1
+}
+# run_prepared <row> <name> <op> — the operation in BODY is waiting for the agent: checked,
+# signed last, relayed, settled.
+run_prepared() {
+  keep_prepared "$2"
+  check_prepared "$2" "$3" && pass "$1 prepared: the request is the transfer asked for, and the TEE's half is valid" \
+    || fail "$1 the prepared request is not the operation asked for"
+  relay_signed "$ASKED" "$2"
+  if [[ "$HTTP" == 200 ]] && settle "$ASKED" && [[ "$STATUS" == success ]]; then pass "$1 the agent's half last: executed"
+  else fail "$1 relay: $HTTP status=$STATUS $(why)"; fi
+}
+
 # ── P ────────────────────────────────────────────────────────────────────────
 log "P  the build and the agent's side"
 APPROVED=$(near_view "$DAO" get_approved_wallet_contracts '{}')
@@ -362,6 +548,20 @@ else echo "✗ the owner's wallet was not created: $HTTP $(why)" >&2; exit 1; fi
 # The working account pays the gas of each relay.
 if fund_account "$WACC0" 1; then pass "F  the working account funded with 1 NEAR"
 else fail "F  the working account could not be funded"; fi
+
+# ── W9 ───────────────────────────────────────────────────────────────────────
+log "W9 a wallet with no wallet contract has the agent's policy alone"
+api_wk "$WK0" GET '/wallet/v1/policy?of=wallet_contract' >/dev/null
+[[ "$HTTP" == 400 && "$(jq -r '.error // ""' <<<"$BODY")" == bad_request ]] && grep -q 'has no wallet contract' <<<"$BODY" \
+  && pass "W9 GET /wallet/v1/policy?of=wallet_contract of a wallet with no wallet contract: 400 bad_request" \
+  || fail "W9 ?of=wallet_contract with no wallet contract answered $HTTP $(why)"
+api_wk "$WK0" POST /wallet/v1/encrypt-policy "$(jq -nc --arg w "$WID0" '{wallet_id:$w, policy_of:"wallet_contract", rules:{transaction_types:["transfer"]}}')" >/dev/null
+[[ "$HTTP" == 400 && -z "$(jq -r '.encrypted_base64 // ""' <<<"$BODY")" ]] && grep -q 'has no wallet contract' <<<"$BODY" \
+  && pass "W9 encrypt-policy as policy_of wallet_contract there: 400, nothing encrypted" \
+  || fail "W9 encrypt-policy as wallet_contract with no wallet contract answered $HTTP $(why)"
+api_wk "$WK0" GET '/wallet/v1/policy?of=contract' >/dev/null
+[[ "$HTTP" == 400 ]] && grep -q 'names no policy' <<<"$BODY" && pass "W9 ?of= naming no policy (contract): 400" \
+  || fail "W9 ?of=contract answered $HTTP $(why)"
 
 # ── S1 ───────────────────────────────────────────────────────────────────────
 log "S1 the setup"
@@ -519,6 +719,13 @@ KEYS=$(access_keys "$AGENT_ACC")
 api_wk "$WK0" GET /wallet/v1/contract >/dev/null
 [[ "$HTTP" == 200 && "$(jq -c '[.account_id, .agent_public_key, .agent_key_hash]' <<<"$BODY")" == "$(jq -nc --arg a "$AGENT_ACC" --arg k "$AGENT_PUB" --arg h "$AGENT_HASH" '[$a,$k,$h]')" ]] \
   && pass "S2 GET /wallet/v1/contract names it, with the agent's key and its hash" || fail "S2 /wallet/v1/contract: $HTTP $(why)"
+# The key the wallet contract's policy is stored under: its own entry, apart from the agent's.
+CPUB0=$(jq -r '.contract_policy_pubkey // ""' <<<"$BODY")
+[[ "$CPUB0" =~ ^ed25519:[0-9a-f]{64}$ ]] && pass "S2 it names the key of the wallet contract's policy ($CPUB0)" \
+  || fail "S2 contract_policy_pubkey is '$CPUB0'"
+api_wk "$WK0" GET /wallet/v1/contract >/dev/null
+[[ "$(jq -r '.contract_policy_pubkey // ""' <<<"$BODY")" == "$CPUB0" ]] && pass "S2 asked again, the same key: it is kept" \
+  || fail "S2 contract_policy_pubkey changed between two reads"
 
 # ── S4 + S3 ──────────────────────────────────────────────────────────────────
 log "S4 a second wallet, on the owner's own account"
@@ -596,24 +803,133 @@ ask "n-intents-$TS" "$(jq -nc '{kind:"call", to:"intents.near", method:"add_publ
 [[ "$HTTP" == 400 ]] && grep -q 'NEAR Intents contract' <<<"$BODY" && pass "N  a call to the Intents contract is refused (400)" \
   || fail "N  a call to the Intents contract answered $HTTP $(why)"
 
-# ── the owner's policy ───────────────────────────────────────────────────────
-log "the owner stores a policy: 0.05 NEAR a transfer, 0.02 a day without the approver"
+# policy_reads <agent|wallet_contract> <jq filter> <want> — GET /wallet/v1/policy?of=… until
+# the filter over the answer is <want>, waited for; BODY is the last answer.
+policy_reads() {
+  local i
+  for i in 1 2 3 4 5 6; do
+    api_wk "$WK0" GET "/wallet/v1/policy?of=$1" >/dev/null
+    [[ "$HTTP" == 200 && "$(jq -c "$2" <<<"$BODY" 2>/dev/null)" == "$3" ]] && return 0
+    sleep 3
+  done
+  return 1
+}
+# A probe of the working account that moves next to nothing: a millionth of a NEAR.
+WA_PROBE=1000000000000000000
+
+# ── W2 ───────────────────────────────────────────────────────────────────────
+log "W2 the agent's policy alone: the wallet contract runs under the default, not under it"
+AGENT_CALLS_ONLY=$(jq -nc --arg w "$WID0" '{wallet_id:$w, rules:{transaction_types:["call"]}}')
+WPUB0=""
+if policy_signed "$WK0" agent "$AGENT_CALLS_ONLY"; then
+  WPUB0="ed25519:$(jq -r .public_key_hex <<<"$SIGN_ANSWER")"
+  [[ "$(jq -c '[.policy_of, .wallet_pubkey]' <<<"$ENC_ANSWER")" == "$(jq -nc --arg k "$WPUB0" '["agent",$k]')" && "$(jq -r .policy_of <<<"$SIGN_ANSWER")" == agent ]] \
+    && pass "W2 encrypt-policy and sign-policy name the agent's policy and the key it is stored under ($WPUB0)" \
+    || fail "W2 the answers: encrypt $(jq -c '[.policy_of, .wallet_pubkey]' <<<"$ENC_ANSWER" 2>/dev/null), sign $(jq -c '[.policy_of, .public_key_hex]' <<<"$SIGN_ANSWER" 2>/dev/null)"
+  [[ "$WPUB0" =~ ^ed25519:[0-9a-f]{64}$ && "$WPUB0" != "$CPUB0" ]] && pass "W2 the agent's policy and the wallet contract's are two entries under two keys" \
+    || fail "W2 the agent's policy key '$WPUB0' against the contract's '$CPUB0'"
+  store_one "$P_ARGS" && pass "W2 the owner stored the agent's policy alone: calls only" || fail "W2 store_wallet_policy: $(near_why "$OUT")"
+else fail "W2 the agent's policy was not signed: $HTTP $(why)"; fi
+policy_reads agent '[.policy_of, .wallet_pubkey, .policy, .rules.transaction_types]' "$(jq -nc --arg k "$WPUB0" '["agent",$k,"stored",["call"]]')" \
+  && pass "W2 GET /wallet/v1/policy reads the agent's: stored, calls only" \
+  || fail "W2 GET /wallet/v1/policy: $HTTP $(jq -c '[.policy_of, .wallet_pubkey, .policy, .rules.transaction_types]' <<<"$BODY" 2>/dev/null)"
+policy_reads wallet_contract '[.policy_of, .wallet_pubkey, .policy]' "$(jq -nc --arg k "$CPUB0" '["wallet_contract",$k,"none"]')" \
+  && pass "W2 GET /wallet/v1/policy?of=wallet_contract: no policy of its own (policy: none), under the contract policy's key" \
+  || fail "W2 ?of=wallet_contract: $HTTP $(jq -c '[.policy_of, .wallet_pubkey, .policy]' <<<"$BODY" 2>/dev/null)"
+wa_until policy_denied wa_transfer "$RECIPIENT" "$WA_PROBE" && [[ "$HTTP" == 403 ]] \
+  && pass "W2 the agent's policy is in force on the working account: its transfer is refused (403 policy_denied)" \
+  || fail "W2 the working account's transfer under a calls-only policy answered $HTTP $(why)"
+ask "w2-$TS" "$TRANSFER_ONE"
+if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == awaiting_signature ]]; then
+  keep_prepared w2
+  check_prepared w2 "$TRANSFER_ONE" || fail "W2 the prepared request is not the operation asked for: $(cat "$WORK/w2.msg")"
+  relay_signed "w2-$TS" w2
+  if [[ "$HTTP" == 200 ]] && settle "w2-$TS" && [[ "$STATUS" == success ]]; then
+    pass "W2 the same transfer from the wallet contract, with no policy of its own, is prepared and executed: the default judges it, not the agent's policy"
+  else fail "W2 relay: $HTTP status=$STATUS $(why)"; fi
+else fail "W2 a transfer of the wallet contract with the agent's policy alone: $HTTP $(why)"; fi
+ask "w2-intents-$TS" "$(jq -nc '{kind:"call", to:"intents.near", method:"add_public_key", args_base64:"e30=", gas:"30000000000000", deposit:"1"}')"
+[[ "$HTTP" == 400 ]] && grep -q 'NEAR Intents contract' <<<"$BODY" && pass "W2 under the default a call to the Intents contract is still refused (400)" \
+  || fail "W2 a call to the Intents contract answered $HTTP $(why)"
+
+# ── W6 + W7 ──────────────────────────────────────────────────────────────────
+log "W6 the owner stores both policies in one transaction"
+# The agent's: transfers and calls, 0.001 NEAR a day, the wallet contract exempt (a return to
+# it is outside the working account's limits).
+AGENT_POLICY=$(jq -nc --arg w "$WID0" --arg c "$AGENT_ACC" '{wallet_id:$w,
+  rules:{transaction_types:["transfer","call"], limits:{daily:{native:"1000000000000000000000"}}, recipients:[{address:$c, exempt:true}]}}')
+# The wallet contract's: transfers only, 0.05 NEAR a transfer, 0.02 a day without the approver.
 APPROVER_PUB=$(jq -r .public_key "$CREDS_DIR/$APPROVER.json")
 POLICY=$(jq -nc --arg w "$WID0" --arg a "$APPROVER" --arg k "$APPROVER_PUB" '{wallet_id:$w,
   rules:{transaction_types:["transfer"], limits:{per_transaction:{native:"50000000000000000000000"}}},
   approval:{threshold:{required:1}, approvers:[{id:$a, pubkey:$k}], auto_up_to:{daily:{native:"20000000000000000000000"}}}}')
-api_wk "$WK0" POST /wallet/v1/encrypt-policy "$POLICY" >/dev/null
-PENC=$(jq -r '.encrypted_base64 // ""' <<<"$BODY")
-api_wk "$WK0" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$PENC" --arg c "$OWNER" '{encrypted_data:$ed, caller:$c}')" >/dev/null
-if [[ "$HTTP" == 200 ]]; then
-  WPUB0="ed25519:$(jq -r .public_key_hex <<<"$BODY")"
-  ARGS=$(jq -c --arg ed "$PENC" '{wallet_pubkey:("ed25519:" + .public_key_hex), encrypted_data:$ed, wallet_signature:.signature_hex, version, locked, valid_until}' <<<"$BODY")
-  OUT=$(near contract call-function as-transaction "$CONTRACT_ID" store_wallet_policy json-args "$ARGS" \
-    prepaid-gas '100 Tgas' attached-deposit '0.1 NEAR' sign-as "$OWNER" network-config "$NETWORK" sign-with-keychain send 2>&1) \
-    && pass "policy stored by the owner" || fail "store_wallet_policy: $(near_why "$OUT")"
-  unset ARGS
-  sleep 5
-else fail "sign-policy: $HTTP $(why)"; fi
+# The versions before: the agent's as the newest block holds it, the contract's (none yet) 0.
+A_V0=""; policy_reads agent '.version | type' '"number"' && A_V0=$(jq -r .version <<<"$BODY")
+C_V0=$(entry_version "$CPUB0")
+[[ "$A_V0" =~ ^[0-9]+$ && "$C_V0" =~ ^[0-9]+$ ]] || fail "W6 the entries' versions were not read: agent '$A_V0', contract '$C_V0'"
+A_ENC=""; C_ENC=""; A_ARGS=""; C_ARGS=""
+if policy_signed "$WK0" agent "$AGENT_POLICY"; then
+  A_ENC=$P_ENC A_ARGS=$P_ARGS
+  [[ "$(jq -c '[.policy_of, .wallet_pubkey]' <<<"$ENC_ANSWER")" == "$(jq -nc --arg k "$WPUB0" '["agent",$k]')" \
+     && "$(jq -c '[.policy_of, ("ed25519:" + .public_key_hex), .version]' <<<"$SIGN_ANSWER")" == "$(jq -nc --arg k "$WPUB0" --argjson v "$(( ${A_V0:-0} + 1 ))" '["agent",$k,$v]')" ]] \
+    && pass "W6 the agent's policy: encrypted and signed under the wallet's own key, version $(( ${A_V0:-0} + 1 ))" \
+    || fail "W6 the agent's answers: $(jq -c '[.policy_of, .wallet_pubkey]' <<<"$ENC_ANSWER" 2>/dev/null) $(jq -c '[.policy_of, .public_key_hex, .version]' <<<"$SIGN_ANSWER" 2>/dev/null)"
+else fail "W6 the agent's policy was not signed: $HTTP $(why)"; fi
+if policy_signed "$WK0" wallet_contract "$POLICY"; then
+  C_ENC=$P_ENC C_ARGS=$P_ARGS
+  [[ "$(jq -c '[.policy_of, .wallet_pubkey]' <<<"$ENC_ANSWER")" == "$(jq -nc --arg k "$CPUB0" '["wallet_contract",$k]')" \
+     && "$(jq -c '[.policy_of, ("ed25519:" + .public_key_hex), .version]' <<<"$SIGN_ANSWER")" == "$(jq -nc --arg k "$CPUB0" --argjson v "$(( ${C_V0:-0} + 1 ))" '["wallet_contract",$k,$v]')" ]] \
+    && pass "W6 the wallet contract's policy: encrypted and signed under contract_policy_pubkey, version $(( ${C_V0:-0} + 1 ))" \
+    || fail "W6 the wallet contract's answers: $(jq -c '[.policy_of, .wallet_pubkey]' <<<"$ENC_ANSWER" 2>/dev/null) $(jq -c '[.policy_of, .public_key_hex, .version]' <<<"$SIGN_ANSWER" 2>/dev/null)"
+else fail "W6 the wallet contract's policy was not signed: $HTTP $(why)"; fi
+
+log "W7 a ciphertext is one policy's"
+# cross_signed <ciphertext> <policy_of> — sign-policy of a ciphertext as the policy named:
+# 0 when refused with nothing signed, because it does not decrypt as that policy.
+cross_signed() {
+  api_wk "$WK0" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$1" --arg c "$OWNER" --arg of "$2" '{encrypted_data:$ed, caller:$c, policy_of:$of}')" >/dev/null
+  [[ "$HTTP" == 403 && -z "$(jq -r '.signature_hex // ""' <<<"$BODY" 2>/dev/null)" ]] && grep -q 'did not decrypt' <<<"$BODY"
+}
+if [[ -n "$A_ENC" && -n "$C_ENC" ]]; then
+  cross_signed "$A_ENC" wallet_contract && pass "W7 the agent's ciphertext signed as the wallet contract's policy: refused (403), nothing signed" \
+    || fail "W7 the agent's ciphertext as wallet_contract answered $HTTP $(why)"
+  cross_signed "$C_ENC" agent && pass "W7 the wallet contract's ciphertext signed as the agent's policy: refused (403), nothing signed" \
+    || fail "W7 the wallet contract's ciphertext as agent answered $HTTP $(why)"
+else skip "W7 the two ciphertexts are not there (W6)"; fi
+
+if [[ -n "$A_ARGS" && -n "$C_ARGS" ]]; then
+  store_both "$A_ARGS" "$C_ARGS" && pass "W6 one transaction of two store_wallet_policy actions, one per key" \
+    || fail "W6 the transaction of both: $(near_why "$OUT")"
+  if entry_versions_are "$WPUB0" "$(( A_V0 + 1 ))" "$CPUB0" "$(( C_V0 + 1 ))"; then
+    pass "W6 both entries landed: the agent's at version $(( A_V0 + 1 )), the wallet contract's at $(( C_V0 + 1 ))"
+  else fail "W6 the entries show agent '$(entry_version "$WPUB0")' and contract '$(entry_version "$CPUB0")', expected $(( A_V0 + 1 )) and $(( C_V0 + 1 ))"; fi
+  unset A_ARGS C_ARGS
+fi
+policy_reads wallet_contract '[.policy_of, .wallet_pubkey, .policy, .rules.transaction_types]' "$(jq -nc --arg k "$CPUB0" '["wallet_contract",$k,"stored",["transfer"]]')" \
+  && pass "W6 GET ?of=wallet_contract reads the wallet contract's: stored, transfers only" \
+  || fail "W6 ?of=wallet_contract: $HTTP $(jq -c '[.policy_of, .wallet_pubkey, .policy, .rules.transaction_types]' <<<"$BODY" 2>/dev/null)"
+policy_reads agent '[.policy_of, .rules.recipients]' "$(jq -nc --arg c "$AGENT_ACC" '["agent",[{address:$c, exempt:true}]]')" \
+  && pass "W6 GET /wallet/v1/policy reads the agent's: the wallet contract exempt" \
+  || fail "W6 GET /wallet/v1/policy: $HTTP $(jq -c '[.policy_of, .rules.recipients]' <<<"$BODY" 2>/dev/null)"
+api_wk "$WK0" POST /wallet/v1/invalidate-cache "$(jq -nc --arg w "$WID0" '{wallet_id:$w}')" >/dev/null
+# The agent's new policy reaches the working account: a transfer the calls-only one refused.
+wa_until ok wa_transfer "$AGENT_ACC" "$WA_PROBE" \
+  && pass "W6 the agent's new policy is in force: the working account's transfer goes through" \
+  || fail "W6 the working account's transfer under the new policy answered $HTTP $(why)"
+
+# ── W1 ───────────────────────────────────────────────────────────────────────
+log "W1 each door is judged by its own policy"
+CALL_WRAP=$(jq -nc '{kind:"call", to:"wrap.testnet", method:"ft_metadata", args_base64:"e30=", gas:"5000000000000", deposit:"0"}')
+wa_transfer "$RECIPIENT" 10000000000000000000000
+[[ "$HTTP" == 403 && "$(jq -r '.error // ""' <<<"$BODY")" == policy_denied ]] \
+  && pass "W1 the working account's 0.01 NEAR to $RECIPIENT is over the agent's 0.001 a day: refused (403 policy_denied); M1 asks the same from the wallet contract" \
+  || fail "W1 0.01 NEAR from the working account answered $HTTP $(why)"
+refused_until w1c "$CALL_WRAP" policy_denied && [[ "$HTTP" == 403 ]] \
+  && pass "W1 a call from the wallet contract, whose policy names only transfers, is refused (403 policy_denied)" \
+  || fail "W1 a call of the wallet contract answered $HTTP $(why)"
+wa_call wrap.testnet ft_metadata 0
+[[ "$HTTP" == 200 ]] && pass "W1 the same call from the working account, which the agent's policy allows, goes through" \
+  || fail "W1 the working account's call answered $HTTP $(why)"
 
 # ── M1 ───────────────────────────────────────────────────────────────────────
 log "M1 a transfer within the policy"
@@ -622,6 +938,7 @@ ask "m1-$TS" "$TRANSFER_SMALL"
 if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == awaiting_signature ]]; then
   keep_prepared m1
   pass "M1 prepared: awaiting the agent's half"
+  pass "W1 0.01 NEAR the agent's policy refuses on the working account is prepared on the wallet contract: its own policy judges it"
   check_prepared m1 "$TRANSFER_SMALL" && pass "M1 the request is the transfer asked for, and the TEE's half is valid under the TEE hash of the pair" \
     || fail "M1 the prepared request is not the operation asked for: $(cat "$WORK/m1.msg")"
   [[ "$(jq -r 'has("message_hash")' <<<"$BODY")" == false && "$(jq -r '.tee_half | type' <<<"$BODY")" == object ]] \
@@ -748,8 +1065,7 @@ else fail "A  ask: $HTTP $(why)"; fi
 
 # ── O ────────────────────────────────────────────────────────────────────────
 log "O  one prepared operation of a wallet at a time"
-# What the wallet has spent of its daily NEAR, as the owner's policy page shows it.
-spent_today() { api_wk "$WK0" GET /wallet/v1/policy >/dev/null; jq -r '.usage.daily.native.spent // "0" | tostring' <<<"$BODY" 2>/dev/null; }
+# What the wallet contract has spent of its daily NEAR: spent_today, its own purse.
 U0=$(spent_today)
 ask "o1-$TS" "$TRANSFER_TINY"
 if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == awaiting_signature ]]; then
@@ -785,6 +1101,106 @@ if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == awaiting_signature ]]; 
     else fail "O  a new id after the relay: $HTTP $(why)"; fi
   else fail "O  relay of the first: $HTTP status=$STATUS $(why)"; fi
 else fail "O  ask: $HTTP $(why)"; fi
+
+# ── W4 ───────────────────────────────────────────────────────────────────────
+log "W4 two purses: each policy counts its own"
+api_wk "$WK0" GET /wallet/v1/policy >/dev/null
+[[ "$HTTP" == 200 && "$(jq -c '[.policy_of, .wallet_pubkey, (.usage | type)]' <<<"$BODY" 2>/dev/null)" == "$(jq -nc --arg k "$WPUB0" '["agent",$k,"object"]')" ]] \
+  && pass "W4 GET /wallet/v1/policy answers the agent's policy with its usage, under the wallet's own key" \
+  || fail "W4 GET /wallet/v1/policy: $HTTP $(jq -c '[.policy_of, .wallet_pubkey, (.usage | type)]' <<<"$BODY" 2>/dev/null)"
+api_wk "$WK0" GET '/wallet/v1/policy?of=wallet_contract' >/dev/null
+[[ "$HTTP" == 200 && "$(jq -c '[.policy_of, .wallet_pubkey, (.usage | type)]' <<<"$BODY" 2>/dev/null)" == "$(jq -nc --arg k "$CPUB0" '["wallet_contract",$k,"object"]')" ]] \
+  && pass "W4 GET ?of=wallet_contract answers the wallet contract's policy with its own usage, under its key" \
+  || fail "W4 GET ?of=wallet_contract: $HTTP $(jq -c '[.policy_of, .wallet_pubkey, (.usage | type)]' <<<"$BODY" 2>/dev/null)"
+CU0=$(spent_of wallet_contract); AU0=$(spent_of agent)
+if [[ "$CU0" =~ ^[0-9]+$ && "$AU0" =~ ^[0-9]+$ ]]; then
+  ask "w4-$TS" "$TRANSFER_ONE"
+  if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == awaiting_signature ]]; then
+    CU1=$(spent_moves wallet_contract "$CU0"); AU1=$(spent_of agent)
+    [[ "$(sub "$CU1" "$CU0")" == 1 && "$AU1" == "$AU0" ]] \
+      && pass "W4 a yoctoNEAR of the wallet contract counts in its own purse ($CU0 → $CU1) and not in the agent's ($AU0)" \
+      || fail "W4 after the wallet contract's yoctoNEAR the contract's purse went $CU0 → $CU1 and the agent's $AU0 → $AU1"
+    keep_prepared w4
+    relay_signed "w4-$TS" w4
+    [[ "$HTTP" == 200 ]] && settle "w4-$TS" && [[ "$STATUS" == success ]] || fail "W4 relay: $HTTP status=$STATUS $(why)"
+  else fail "W4 ask: $HTTP $(why)"; fi
+  W4_SPEND=500000000000000000000   # 0.0005 NEAR, inside the agent's 0.001 a day
+  CU1=$(spent_of wallet_contract); AU1=$(spent_of agent)
+  wa_transfer "$RECIPIENT" "$W4_SPEND"
+  if [[ "$HTTP" == 200 ]]; then
+    AU2=$(spent_moves agent "$AU1"); CU2=$(spent_of wallet_contract)
+    [[ "$(sub "$AU2" "$AU1")" == "$W4_SPEND" && "$CU2" == "$CU1" ]] \
+      && pass "W4 0.0005 NEAR of the working account counts in the agent's purse ($AU1 → $AU2) and not in the contract's ($CU1)" \
+      || fail "W4 after the working account's 0.0005 the agent's purse went $AU1 → $AU2 and the contract's $CU1 → $CU2"
+    [[ "$(sub "$CU2" 1000000000000000000000)" =~ ^[1-9][0-9]*$ ]] \
+      && pass "W4 the working account paid inside the agent's 0.001 a day while the wallet contract's purse holds $CU2: the other purse is not its limit" \
+      || fail "W4 the wallet contract's purse holds '$CU2', not past the agent's daily limit: the row shows nothing"
+  else fail "W4 the working account's 0.0005 NEAR answered $HTTP $(why)"; fi
+else fail "W4 the purses were not read: contract '$CU0', agent '$AU0'"; fi
+
+# ── W8 ───────────────────────────────────────────────────────────────────────
+log "W8 an exempt return: the wallet contract is outside the working account's limits"
+W8_AMOUNT=2000000000000000000000   # 0.002 NEAR, over the agent's 0.001 a day on its own
+wa_transfer "$RECIPIENT" "$W8_AMOUNT"
+[[ "$HTTP" == 403 && "$(jq -r '.error // ""' <<<"$BODY")" == policy_denied ]] \
+  && pass "W8 0.002 NEAR to $RECIPIENT is past the agent's daily limit: refused (403 policy_denied)" \
+  || fail "W8 0.002 NEAR to $RECIPIENT answered $HTTP $(why)"
+CB0=$(balance "$AGENT_ACC")
+wa_transfer "$AGENT_ACC" "$W8_AMOUNT"
+if [[ "$HTTP" == 200 ]]; then
+  pass "W8 the same 0.002 NEAR to the wallet contract, exempt in the agent's policy, goes through past the limit"
+  GOT=""; for _ in 1 2 3 4 5 6 7 8; do GOT=$(sub "$(balance "$AGENT_ACC")" "$CB0"); [[ "$GOT" == "$W8_AMOUNT" ]] && break; sleep 3; done
+  [[ "$GOT" == "$W8_AMOUNT" ]] && pass "W8 the wallet contract received 0.002 NEAR" || fail "W8 the wallet contract's balance moved by $GOT"
+else fail "W8 0.002 NEAR to the exempt wallet contract answered $HTTP $(why)"; fi
+wa_call "$AGENT_ACC" w_public_key "$W8_AMOUNT"
+[[ "$HTTP" == 403 && "$(jq -r '.error // ""' <<<"$BODY")" == policy_denied ]] \
+  && pass "W8 a call to the wallet contract with the same deposit is counted: past the daily limit, refused (403 policy_denied)" \
+  || fail "W8 a call to the exempt wallet contract with 0.002 NEAR answered $HTTP $(why)"
+
+# ── W5 ───────────────────────────────────────────────────────────────────────
+log "W5 two freezes: each entry stops its own door"
+# frozen_pair_is <agent's>/<contract's> — the freeze flags of the two entries as the chain
+# shows them, waited for.
+frozen_pair_is() {
+  local i
+  for i in 1 2 3 4 5 6; do
+    [[ "$(policy_chain "$WPUB0" | cut -d/ -f3)/$(policy_chain "$CPUB0" | cut -d/ -f3)" == "$1" ]] && return 0
+    sleep 3
+  done
+  return 1
+}
+tx "$OWNER" "$CONTRACT_ID" freeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
+  && frozen_pair_is true/false && pass "W5 the owner froze the agent's entry; the wallet contract's is not frozen" \
+  || fail "W5 freeze_wallet of the agent's entry: $(near_why "$OUT"); the chain shows $(policy_chain "$WPUB0") and $(policy_chain "$CPUB0")"
+wa_until wallet_frozen wa_transfer "$AGENT_ACC" "$WA_PROBE" && [[ "$HTTP" == 403 ]] \
+  && pass "W5 with the agent's entry frozen the working account starts nothing (403 wallet_frozen)" \
+  || fail "W5 the working account with its entry frozen answered $HTTP $(why)"
+if ask_until w5a "$TRANSFER_ONE" awaiting_signature; then
+  pass "W5 with the agent's entry frozen the wallet contract's operation is prepared"
+  run_prepared "W5 (relayed by the working account whose entry is frozen)" w5a "$TRANSFER_ONE"
+else fail "W5 the wallet contract's operation with the agent's entry frozen: $HTTP $(why)"; fi
+tx "$OWNER" "$CONTRACT_ID" unfreeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
+  || fail "W5 unfreeze_wallet of the agent's entry: $(near_why "$OUT")"
+wa_until ok wa_transfer "$AGENT_ACC" "$WA_PROBE" && pass "W5 the owner's unfreeze of the agent's entry: the working account pays again" \
+  || fail "W5 the working account after the unfreeze answered $HTTP $(why)"
+tx "$OWNER" "$CONTRACT_ID" freeze_wallet "$(jq -nc --arg k "$CPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
+  && frozen_pair_is false/true && pass "W5 the owner froze the wallet contract's entry; the agent's is not frozen" \
+  || fail "W5 freeze_wallet of the contract's entry: $(near_why "$OUT"); the chain shows $(policy_chain "$WPUB0") and $(policy_chain "$CPUB0")"
+refused_until w5c "$TRANSFER_ONE" wallet_frozen && [[ "$HTTP" == 403 ]] \
+  && pass "W5 with the wallet contract's entry frozen nothing is prepared for it (403 wallet_frozen)" \
+  || fail "W5 the wallet contract's operation with its entry frozen answered $HTTP $(why)"
+wa_transfer "$AGENT_ACC" "$WA_PROBE"
+[[ "$HTTP" == 200 ]] && pass "W5 with the wallet contract's entry frozen the working account pays" \
+  || fail "W5 the working account with the contract's entry frozen answered $HTTP $(why)"
+policy_reads wallet_contract '[.frozen, .contract_frozen]' '[true,true]' && policy_reads agent '[.frozen, .contract_frozen]' '[false,false]' \
+  && pass "W5 GET /wallet/v1/policy: the wallet contract's frozen by its entry, the agent's not" \
+  || fail "W5 GET /wallet/v1/policy frozen/contract_frozen: $(jq -c '[.policy_of, .frozen, .contract_frozen]' <<<"$BODY" 2>/dev/null)"
+tx "$OWNER" "$CONTRACT_ID" unfreeze_wallet "$(jq -nc --arg k "$CPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
+  || fail "W5 unfreeze_wallet of the contract's entry: $(near_why "$OUT")"
+if ask_until w5d "$TRANSFER_ONE" awaiting_signature; then
+  pass "W5 the owner's unfreeze of the wallet contract's entry: its operations are prepared again"
+  run_prepared W5 w5d "$TRANSFER_ONE"
+else fail "W5 the wallet contract's operation after the unfreeze: $HTTP $(why)"; fi
 
 # ── S5 + Z ───────────────────────────────────────────────────────────────────
 log "S5 a new account with no key: the 0s wallet contract (NEP-616)"
@@ -844,17 +1260,16 @@ if new_wallet 2; then
       pass "S5 the agent collected its key: the owner's signature, the pair on chain and the 0s address checked"
     else fail "S5 the agent's collect: $COLLECTED"; fi
 
-    # the owner's policy for this wallet: transfers and calls
+    # the owner's policy for this wallet contract: transfers and calls, under the key
+    # GET /wallet/v1/contract names for it
+    api_wk "$WK2" GET /wallet/v1/contract >/dev/null; CPUB2=$(jq -r '.contract_policy_pubkey // ""' <<<"$BODY")
     POLICY2=$(jq -nc --arg w "$WID2" '{wallet_id:$w, rules:{transaction_types:["transfer","call"], limits:{per_transaction:{native:"50000000000000000000000"}}}}')
-    api_wk "$WK2" POST /wallet/v1/encrypt-policy "$POLICY2" >/dev/null; PENC=$(jq -r '.encrypted_base64 // ""' <<<"$BODY")
-    api_wk "$WK2" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$PENC" --arg c "$OWNER" '{encrypted_data:$ed, caller:$c}')" >/dev/null
-    [[ "$HTTP" == 200 && -n "$(jq -r '.signature_hex // ""' <<<"$BODY" 2>/dev/null)" ]] \
-      || fail "S5 sign-policy answered no signature: $HTTP $(why)"
-    ARGS=$(jq -c --arg ed "$PENC" '{wallet_pubkey:("ed25519:" + .public_key_hex), encrypted_data:$ed, wallet_signature:.signature_hex, version, locked, valid_until}' <<<"$BODY")
-    OUT=$(near contract call-function as-transaction "$CONTRACT_ID" store_wallet_policy json-args "$ARGS" \
-      prepaid-gas '100 Tgas' attached-deposit '0.1 NEAR' sign-as "$OWNER" network-config "$NETWORK" sign-with-keychain send 2>&1) \
-      || fail "S5 store_wallet_policy: $(near_why "$OUT")"
-    unset ARGS; sleep 5
+    if policy_signed "$WK2" wallet_contract "$POLICY2"; then
+      [[ "$CPUB2" =~ ^ed25519: && "$(jq -r '"ed25519:" + .public_key_hex' <<<"$SIGN_ANSWER")" == "$CPUB2" ]] \
+        || fail "S5 the policy was signed under $(jq -r .public_key_hex <<<"$SIGN_ANSWER"), not the contract policy's key '$CPUB2'"
+      store_one "$P_ARGS" || fail "S5 store_wallet_policy: $(near_why "$OUT")"
+      unset P_ARGS; sleep 5
+    else fail "S5 the wallet contract's policy was not signed: $HTTP $(why)"; fi
     SAVED_ACCOUNT=$ACCOUNT_OF_AGENT SAVED_SEED=$AGENT_SEED_FILE
     export ACCOUNT_OF_AGENT="$ACC0S" AGENT_SEED_FILE="$WORK/s5.seed" TEE_OF_AGENT="$TEE2"
 
@@ -1053,6 +1468,25 @@ if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == pending_approval && -n 
     && [[ "$P2_UNTIL" == "$(jq -r '.expires_at | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601' <<<"$DETAILS")" ]] \
     && pass "P2 the approval names its end for the vote: valid_until is its expires_at, within a day" \
     || fail "P2 valid_until '$P2_UNTIL' against expires_at $(jq -r .expires_at <<<"$DETAILS")"
+  # W3: the approval is the wallet contract's policy's, and a vote names that policy's key.
+  [[ "$(jq -c '[.policy_of, .wallet_pubkey]' <<<"$DETAILS")" == "$(jq -nc --arg k "$CPUB0" '["wallet_contract",$k]')" ]] \
+    && pass "W3 the approval of a wallet contract's operation is decided under the wallet contract's policy, and names its key" \
+    || fail "W3 the approval names $(jq -c '[.policy_of, .wallet_pubkey]' <<<"$DETAILS" 2>/dev/null)"
+  if [[ -n "$WPUB0" ]]; then
+    NONCE_B64=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+    VOTE=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$(jq -r .private_key "$CREDS_DIR/$APPROVER.json")" "$RECOVERY_BIN" sign-nep413 \
+      --message "approve:$APPROVAL_ID:$WPUB0:$(jq -r .request_hash <<<"$DETAILS"):$P2_UNTIL" --recipient "$CONTRACT_ID" --nonce-base64 "$NONCE_B64" | jq -r .signature)
+    api - POST "/wallet/v1/approve/$APPROVAL_ID" "$(jq -nc --arg s "$VOTE" --arg pk "$APPROVER_PUB" --arg a "$APPROVER" --arg n "$NONCE_B64" \
+      '{signature:$s, public_key:$pk, account_id:$a, nonce:$n}')" >/dev/null
+    [[ "$HTTP" == 401 ]] && pass "W3 the approver's vote naming the agent policy's key is refused (401 $(jq -r '.error // ""' <<<"$BODY"))" \
+      || fail "W3 a vote naming the agent policy's key answered $HTTP $(why)"
+    [[ "$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$APPROVAL_ID" | jq -r '.status // ""')" == pending ]] \
+      && pass "W3 the approval stays pending" || fail "W3 after the vote for the other key the approval is not pending"
+    ask "p2-$TS" "$TRANSFER_MID"
+    [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == pending_approval ]] \
+      && pass "W3 the operation still waits for the approver: a vote for the agent's policy releases nothing of the wallet contract" \
+      || fail "W3 the repeat after the vote for the other key: $HTTP $(why)"
+  else skip "W3 the vote for the agent policy's key: the agent's key is not known (W2)"; fi
   APPROVE_MSG="approve:$APPROVAL_ID:$(jq -r .wallet_pubkey <<<"$DETAILS"):$(jq -r .request_hash <<<"$DETAILS"):$P2_UNTIL"
   NONCE_B64=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   VOTE=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$(jq -r .private_key "$CREDS_DIR/$APPROVER.json")" "$RECOVERY_BIN" sign-nep413 \
@@ -1102,13 +1536,16 @@ owner_api() {
   HTTP=$(curl "${args[@]}" <<<"Authorization: Bearer near:$(OWNER_KEY_FILE="$OWNER_CREDS" node "$HOS_LIB_DIR/owner_token.mjs" "$OWNER" 0)" 2>/dev/null)
   BODY=$(tr -d '\n' < "$out"); rm -f "$out" ${bodyf:+"$bodyf"}
 }
-# owner_policy <jq filter over GET /wallet/v1/policy> — the owner stores the policy the filter makes.
+# owner_policy <agent|wallet_contract> <jq filter over GET /wallet/v1/policy?of=…> — the owner
+# stores that policy as the filter makes it, under its own key.
 owner_policy() {
-  owner_api GET /wallet/v1/policy; local current=$BODY
-  owner_api POST /wallet/v1/encrypt-policy "$(jq -c "$1" <<<"$current")"
+  local of=$1
+  owner_api GET "/wallet/v1/policy?of=$of"; local current=$BODY
+  [[ "$HTTP" == 200 && "$(jq -r .policy_of <<<"$current")" == "$of" ]] || return 1
+  owner_api POST /wallet/v1/encrypt-policy "$(jq -c "$2" <<<"$current" | jq -c --arg of "$of" '. + {policy_of:$of}')"
   local enc; enc=$(jq -r '.encrypted_base64 // ""' <<<"$BODY"); [[ -n "$enc" ]] || return 1
-  owner_api POST /wallet/v1/sign-policy "$(jq -nc --arg e "$enc" --arg c "$OWNER" '{encrypted_data:$e, caller:$c}')"
-  [[ "$HTTP" == 200 ]] || return 1
+  owner_api POST /wallet/v1/sign-policy "$(jq -nc --arg e "$enc" --arg c "$OWNER" --arg of "$of" '{encrypted_data:$e, caller:$c, policy_of:$of}')"
+  [[ "$HTTP" == 200 && "$(jq -r .policy_of <<<"$BODY")" == "$of" ]] || return 1
   local args; args=$(jq -c --arg e "$enc" '{wallet_pubkey:("ed25519:"+.public_key_hex), encrypted_data:$e, wallet_signature:.signature_hex, version, locked, valid_until}' <<<"$BODY")
   near contract call-function as-transaction "$CONTRACT_ID" store_wallet_policy json-args "$args" \
     prepaid-gas '100 Tgas' attached-deposit '0.1 NEAR' sign-as "$OWNER" network-config "$NETWORK" sign-with-keychain send >/dev/null 2>&1
@@ -1119,11 +1556,14 @@ key_works() { # key_works <wk_> — the key answers within a minute
 owner_api GET /wallet/v1/contract
 [[ "$HTTP" == 200 && "$(jq -r .account_id <<<"$BODY")" == "$AGENT_ACC" ]] \
   && pass "NM the owner reaches the wallet by its own signature: seed 0 holds $AGENT_ACC" || fail "NM the owner's token: $HTTP $(why)"
+[[ "$(jq -r '.contract_policy_pubkey // ""' <<<"$BODY")" == "$CPUB0" ]] \
+  && pass "NM the owner reads the same contract_policy_pubkey the agent does" \
+  || fail "NM the owner's contract_policy_pubkey is '$(jq -r '.contract_policy_pubkey // ""' <<<"$BODY")', the agent's '$CPUB0'"
 ( umask 077; printf 'wk_%s' "$(openssl rand -hex 32)" > "$WORK/new.wk" )
 NEW_HASH=$(printf '%s' "$(cat "$WORK/new.wk")" | shasum -a 256 | cut -d' ' -f1)
 api_wk "$(cat "$WORK/new.wk")" GET '/wallet/v1/address?chain=near' >/dev/null
 [[ "$HTTP" == 401 ]] || fail "NM the new key answered $HTTP before any policy named it"
-if owner_policy "$(printf '{wallet_id, rules, approval, capabilities, refund_addresses, authorized_key_hashes: ["%s"]} | with_entries(select(.value != null))' "$NEW_HASH")" \
+if owner_policy agent "$(printf '{wallet_id, rules, approval, capabilities, refund_addresses, authorized_key_hashes: ["%s"]} | with_entries(select(.value != null))' "$NEW_HASH")" \
    && key_works "$(cat "$WORK/new.wk")"; then
   pass "NM the owner's policy names the new key, and it runs the wallet"
   api_wk "$WK0" GET '/wallet/v1/address?chain=near' >/dev/null
@@ -1163,7 +1603,7 @@ else fail "NM the new machine's agent key: $(jq -c '{done, error}' <<<"$BODY" 2>
 rm -f "$WORK/again.seed" "$WORK/new.seed" "$WORK/new.x"
 
 # Back as it was: a policy that names no key brings the creation key back.
-if owner_policy '{wallet_id, rules, approval, capabilities, refund_addresses} | with_entries(select(.value != null))' && key_works "$WK0"; then
+if owner_policy agent '{wallet_id, rules, approval, capabilities, refund_addresses} | with_entries(select(.value != null))' && key_works "$WK0"; then
   pass "NM a policy naming no key brings the creation key back"
 else fail "NM the creation key did not come back"; fi
 rm -f "$WORK/new.wk"
@@ -1192,7 +1632,7 @@ RV_APPROVAL=$(jq -r '.approval_id // ""' <<<"$BODY")
 if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == pending_approval && -n "$RV_APPROVAL" ]]; then
   approver_vote approve "$RV_APPROVAL"
   [[ "$HTTP" == 200 ]] && pass "RV the approver voted for 0.001 NEAR" || fail "RV the vote: $HTTP $(why)"
-  if owner_policy '{wallet_id, rules: (.rules | .limits.per_transaction.native = "500000000000000000000"), approval, capabilities, refund_addresses} | with_entries(select(.value != null))'; then
+  if owner_policy wallet_contract '{wallet_id, rules: (.rules | .limits.per_transaction.native = "500000000000000000000"), approval, capabilities, refund_addresses} | with_entries(select(.value != null))'; then
     sleep 5
     ask "rv-$TS" "$TRANSFER_TINY"
     [[ "$HTTP" == 403 && -z "$(jq -r '.tee_half // ""' <<<"$BODY")" ]] && pass "RV with per_transaction lowered to 0.0005 NEAR the repeat is refused (403)" \
@@ -1217,37 +1657,16 @@ exit_tool() {
 exit_record() { near_view "$DAO" get_exit_owner "$(jq -nc --arg a "$OWNER" '{account:$a}')"; }
 # exit_set — the exit approvers in force, sorted, and their threshold.
 exit_set() { exit_record | jq -c '[(.approvers | sort), .threshold]' 2>/dev/null; }
-# tx <signer> <contract> <method> <args-json> <deposit> — a transaction; its output in OUT.
-# One refused for its nonce was never applied (near-cli read the key's nonce from a node a
-# block behind) and is sent again.
-tx() {
-  local attempt rc
-  for attempt in 1 2 3; do
-    OUT=$(near --quiet contract call-function as-transaction "$2" "$3" json-args "$4" \
-      prepaid-gas '100 Tgas' attached-deposit "$5" sign-as "$1" network-config "$NETWORK" \
-      sign-with-keychain send 2>&1); rc=$?
-    sleep 3
-    grep -q 'Transaction nonce .* must be account\[access_key\].nonce' <<<"$OUT" || return $rc
-  done
-  return $rc
-}
 # exit_vote <approve|reject> <approver> <nonce> — an approver's vote on the owner's pending action.
 exit_vote() { tx "$2" "$DAO" "${1}_exit" "$(jq -nc --arg o "$OWNER" --argjson n "$3" '{owner:$o, nonce:$n}')" '1 yoctoNEAR'; }
-# The policy record of wallet 0 on chain as version/locked/frozen; chain_shows waits for it.
-policy_chain() { near_view "$CONTRACT_ID" get_wallet_policy "$(jq -nc --arg k "${WPUB0:-}" '{wallet_pubkey:$k}')" | jq -r '"\(.version)/\(.locked)/\(.frozen)"' 2>/dev/null; }
-chain_shows() { # chain_shows <row and what> <version/locked/frozen>
-  local i got=""
-  for i in 1 2 3 4 5 6; do got=$(policy_chain); [[ "$got" == "$2" ]] && break; sleep 3; done
-  [[ "$got" == "$2" ]] && pass "$1: the chain shows version/locked/frozen $got" || fail "$1: the chain shows $got, expected $2"
-}
 # policy_ask <policy-json> — wallet 0's key asks the keystore to sign a policy for the owner.
 # 0: signed, BODY is the signature and L_ENC the ciphertext. 2: held for the approvers
 # (L_AID, L_RID, L_HASH). 1: refused, HTTP and BODY say why.
-policy_ask() { # policy_ask <policy-json> [unfreeze true|false]
+policy_ask() { # policy_ask <policy-json> [unfreeze true|false] — of the wallet contract's policy
   L_ENC=""; L_AID=""; L_RID=""; L_HASH=""
-  api_wk "$WK0" POST /wallet/v1/encrypt-policy "$1" >/dev/null
+  api_wk "$WK0" POST /wallet/v1/encrypt-policy "$(jq -c '. + {policy_of:"wallet_contract"}' <<<"$1")" >/dev/null
   L_ENC=$(jq -r '.encrypted_base64 // ""' <<<"$BODY" 2>/dev/null); [[ -n "$L_ENC" ]] || return 1
-  api_wk "$WK0" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$L_ENC" --arg c "$OWNER" --argjson u "${2:-false}" '{encrypted_data:$ed, caller:$c, unfreeze:$u}')" >/dev/null
+  api_wk "$WK0" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$L_ENC" --arg c "$OWNER" --argjson u "${2:-false}" '{encrypted_data:$ed, caller:$c, unfreeze:$u, policy_of:"wallet_contract"}')" >/dev/null
   if [[ "$(jq -r '.status // ""' <<<"$BODY" 2>/dev/null)" == pending_approval ]]; then
     L_AID=$(jq -r .approval_id <<<"$BODY"); L_RID=$(jq -r .request_id <<<"$BODY"); L_HASH=$(jq -r .request_hash <<<"$BODY")
     return 2
@@ -1280,48 +1699,6 @@ policy_request() {
   done
   return 1
 }
-# A write on chain reaches the coordinator within a minute, and a wallet has one prepared
-# operation at a time, so neither wait leaves one behind. ASKED is the id of the last ask.
-# ask_until <name> <op> <status> — the agent asks under ONE id until the answer's status is
-# the one named: a refusal writes no operation, so the id is judged anew each time.
-ASKED=""
-ask_until() {
-  local i
-  ASKED="$1-$TS"
-  for i in $(seq 1 20); do
-    ask "$ASKED" "$2"
-    [[ "$(jq -r '.status // ""' <<<"$BODY" 2>/dev/null)" == "$3" ]] && return 0
-    sleep 3
-  done
-  return 1
-}
-# refused_until <name> <op> <error> — the agent asks until the refusal named, a new id each
-# time. An ask the coordinator still prepares is an operation: it is signed and relayed to its
-# end before the next ask.
-refused_until() {
-  local i
-  for i in $(seq 1 20); do
-    ASKED="$1$i-$TS"; ask "$ASKED" "$2"
-    [[ "$(jq -r '.error // ""' <<<"$BODY" 2>/dev/null)" == "$3" ]] && return 0
-    if [[ "$(jq -r '.status // ""' <<<"$BODY" 2>/dev/null)" == awaiting_signature ]]; then
-      keep_prepared early
-      relay_signed "$ASKED" early
-      [[ "$HTTP" == 200 ]] && settle "$ASKED"
-    fi
-    sleep 3
-  done
-  return 1
-}
-# run_prepared <row> <name> <op> — the operation in BODY is waiting for the agent: checked,
-# signed last, relayed, settled.
-run_prepared() {
-  keep_prepared "$2"
-  check_prepared "$2" "$3" && pass "$1 prepared: the request is the transfer asked for, and the TEE's half is valid" \
-    || fail "$1 the prepared request is not the operation asked for"
-  relay_signed "$ASKED" "$2"
-  if [[ "$HTTP" == 200 ]] && settle "$ASKED" && [[ "$STATUS" == success ]]; then pass "$1 the agent's half last: executed"
-  else fail "$1 relay: $HTTP status=$STATUS $(why)"; fi
-}
 
 log "L  a locked policy on a wallet with a wallet contract: approvers $APPROVER + $APPROVER2 (2 of 2)"
 # 0.05 NEAR a transfer, 0.2 a day without the approvers; LC raises the first to 0.1.
@@ -1335,8 +1712,8 @@ PER_OLD=50000000000000000000000; PER_NEW=100000000000000000000000; L_PER=$PER_OL
 TRANSFER_OVER=$(jq -nc --arg to "$RECIPIENT" '{kind:"transfer", to:$to, amount:"60000000000000000000000"}')   # 0.06 NEAR
 WANT_SET=$(jq -nc --arg a "$APPROVER" --arg b "$APPROVER2" '[([$a,$b] | sort), 2]')
 L_LOCKED=""; L_V=""
-if [[ -z "${WPUB0:-}" || "$(policy_chain | cut -d/ -f2)" != false ]]; then
-  fail "L  wallet 0 has no unlocked policy on chain to lock ($(policy_chain))"
+if [[ -z "${CPUB0:-}" || "$(policy_chain | cut -d/ -f2)" != false ]]; then
+  fail "L  wallet 0's wallet contract has no unlocked policy on chain to lock ($(policy_chain))"
 else
   L_V=$(policy_chain | cut -d/ -f1)
   policy_ask "$(lock_policy "$PER_OLD" true)"; RC=$?
@@ -1385,13 +1762,13 @@ else
 
   # ── LF ─────────────────────────────────────────────────────────────────────
   log "LF under the lock the owner alone freezes; the quorum lifts the freeze and the lock stays"
-  tx "$OWNER" "$CONTRACT_ID" freeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
+  tx "$OWNER" "$CONTRACT_ID" freeze_wallet "$(jq -nc --arg k "$CPUB0" '{wallet_pubkey:$k}')" '0 NEAR' \
     && { L_V=$((L_V + 1)); pass "LF freeze_wallet by the owner alone went through (the version moves on to $L_V)"; } \
     || fail "LF freeze_wallet: $(near_why "$OUT")"
   chain_shows "LF frozen" "$L_V/true/true"
   refused_until lf "$TRANSFER_TINY" wallet_frozen && [[ "$HTTP" == 403 ]] \
     && pass "LF nothing is prepared for a frozen wallet (403 wallet_frozen)" || fail "LF an operation of a frozen wallet: $HTTP $(why)"
-  if tx "$OWNER" "$CONTRACT_ID" unfreeze_wallet "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR'; then
+  if tx "$OWNER" "$CONTRACT_ID" unfreeze_wallet "$(jq -nc --arg k "$CPUB0" '{wallet_pubkey:$k}')" '0 NEAR'; then
     fail "LF unfreeze_wallet by the owner alone went through under the lock"
   elif grep -q "the freeze is lifted by a policy write the approvers' quorum signs with unfreeze" <<<"$(near_why "$OUT")"; then
     pass "LF the owner alone does not unfreeze a locked wallet"
@@ -1417,9 +1794,9 @@ else
     chain_shows "LZ the contract's flag is clear" "$L_V/true/false"
     refused_until lz "$TRANSFER_TINY" wallet_frozen && [[ "$HTTP" == 403 ]] \
       && pass "LZ frozen by the policy alone: nothing is prepared (403 wallet_frozen)" || fail "LZ an operation of a wallet its policy freezes: $HTTP $(why)"
-    api_wk "$WK0" GET /wallet/v1/policy >/dev/null
-    [[ "$(jq -r '"\(.frozen)/\(.policy_frozen)/\(.contract_frozen)"' <<<"$BODY" 2>/dev/null)" == true/true/false ]] \
-      && pass "LZ GET /policy: frozen, by the policy, not by the contract" \
+    api_wk "$WK0" GET '/wallet/v1/policy?of=wallet_contract' >/dev/null
+    [[ "$(jq -r '"\(.policy_of)/\(.frozen)/\(.policy_frozen)/\(.contract_frozen)"' <<<"$BODY" 2>/dev/null)" == wallet_contract/true/true/false ]] \
+      && pass "LZ GET /policy?of=wallet_contract: frozen, by the policy, not by the contract" \
       || fail "LZ GET /policy frozen/policy_frozen/contract_frozen: $(jq -r '"\(.frozen)/\(.policy_frozen)/\(.contract_frozen)"' <<<"$BODY" 2>/dev/null)"
     if policy_freeze false "LZ lift"; then
       chain_shows "LZ lifted" "$L_V/true/false"
@@ -1448,10 +1825,10 @@ else
     [[ -z "$(jq -r '.signature_hex // ""' <<<"$BODY")" ]] && pass "LC the owner alone gets no signature: the write is held for the approvers" \
       || fail "LC a held write carries a signature"
     api - GET "/wallet/v1/approval/$C_AID" >/dev/null
-    [[ "$(jq -c '[.request_type, .required_approvals, .request_data.version, .request_data.locked]' <<<"$BODY")" == "[\"policy_update\",2,$((L_V + 1)),true]" ]] \
-      && pass "LC the approvers see a policy_update to version $((L_V + 1)), still locked, needing 2 votes" \
-      || fail "LC the approval: $(jq -c '[.request_type, .required_approvals, .request_data.version, .request_data.locked]' <<<"$BODY" 2>/dev/null)"
-    tx "$OWNER" "$CONTRACT_ID" delete_wallet_policy "$(jq -nc --arg k "$WPUB0" '{wallet_pubkey:$k}')" '0 NEAR'
+    [[ "$(jq -c '[.request_type, .required_approvals, .request_data.version, .request_data.locked, .policy_of, .wallet_pubkey]' <<<"$BODY")" == "[\"policy_update\",2,$((L_V + 1)),true,\"wallet_contract\",\"$CPUB0\"]" ]] \
+      && pass "LC the approvers see a policy_update of the wallet contract's policy (its key) to version $((L_V + 1)), still locked, needing 2 votes" \
+      || fail "LC the approval: $(jq -c '[.request_type, .required_approvals, .request_data.version, .request_data.locked, .policy_of, .wallet_pubkey]' <<<"$BODY" 2>/dev/null)"
+    tx "$OWNER" "$CONTRACT_ID" delete_wallet_policy "$(jq -nc --arg k "$CPUB0" '{wallet_pubkey:$k}')" '0 NEAR'
     RC=$?; WHY=$(near_why "$OUT")
     [[ $RC -ne 0 ]] && grep -q 'policy is locked' <<<"$WHY" && pass "LC the owner cannot delete the policy instead: refused on chain (policy is locked)" \
       || fail "LC delete_wallet_policy under the lock: rc=$RC $WHY"

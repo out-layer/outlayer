@@ -262,21 +262,34 @@ pub(crate) fn usages() -> Vec<(&'static str, Option<Value>)> {
             })),
         ),
         ("only a daily window", Some(json!({"daily": {"native": "98"}}))),
+        // What the coordinator sends when its usage read failed.
+        ("a failed read", Some(Value::Null)),
         ("an amount that is no number", Some(json!({"hourly": {"native": "lots"}, "daily": {"native": "lots"}, "monthly": {}, "hourly_tx_count": 0}))),
     ]
 }
 
-/// The pre-flight of the wallet's own key for `op`, as a test elsewhere in
-/// the crate asks it: the door itself is this module's parent's own.
+/// A request body with `usage` as the coordinator sends it: absent when there
+/// is none, never `null` — a present `null` is counters that could not be read.
+fn with_usage(mut body: Value, usage: &Option<Value>) -> Value {
+    if let Some(usage) = usage {
+        body["usage"] = usage.clone();
+    }
+    body
+}
+
+/// The pre-flight of the wallet's own key for `op`, asked about the policy
+/// `of` by name, as a test elsewhere in the crate asks it: the door itself is
+/// this module's parent's own.
 pub(crate) async fn pre_flight(
     state: &AppState,
     headers: HeaderMap,
+    of: PolicyOf,
     wallet_id: &str,
     op: &Value,
     usage: &Option<Value>,
 ) -> Result<WalletCheckPolicyResponse, ApiError> {
     let req: WalletCheckPolicyRequest =
-        serde_json::from_value(json!({"wallet_id": wallet_id, "op": op, "usage": usage})).unwrap();
+        serde_json::from_value(with_usage(json!({"wallet_id": wallet_id, "op": op, "policy_of": of}), usage)).unwrap();
     wallet_check_policy_handler(State(state.clone()), headers, Json(req)).await.map(|Json(answer)| answer)
 }
 
@@ -315,7 +328,7 @@ async fn sign_cell(stand: &Stand, op: &Value, usage: &Option<Value>) -> String {
         Ok(op) => op,
         Err(e) => return format!("not an operation: {e}"),
     };
-    let req: WalletSignRequest = serde_json::from_value(json!({"wallet_id": WALLET, "op": op, "usage": usage})).unwrap();
+    let req: WalletSignRequest = serde_json::from_value(with_usage(json!({"wallet_id": WALLET, "op": op}), usage)).unwrap();
     match wallet_sign_handler(State(stand.state.clone()), HeaderMap::new(), Json(req)).await {
         Ok(Json(resp)) => {
             let signed = serde_json::to_value(&resp).unwrap();
@@ -331,7 +344,7 @@ async fn check_cell(stand: &Stand, op: &Value, usage: &Option<Value>) -> String 
         Ok(op) => op,
         Err(e) => return format!("not an operation: {e}"),
     };
-    let req: WalletCheckPolicyRequest = serde_json::from_value(json!({"wallet_id": WALLET, "op": op, "usage": usage})).unwrap();
+    let req: WalletCheckPolicyRequest = serde_json::from_value(with_usage(json!({"wallet_id": WALLET, "op": op}), usage)).unwrap();
     match wallet_check_policy_handler(State(stand.state.clone()), HeaderMap::new(), Json(req)).await {
         Ok(Json(resp)) => {
             let mut answer = serde_json::to_value(&resp).unwrap();
@@ -520,7 +533,7 @@ async fn each_rule_lets_one_operation_through_and_refuses_another() {
     ];
     for (case, policy, op, usage, want) in cases {
         stand.chain.lock().unwrap().policy = Some((false, policy));
-        let answer = pre_flight(&stand.state, HeaderMap::new(), WALLET, &op, &Some(usage))
+        let answer = pre_flight(&stand.state, HeaderMap::new(), PolicyOf::Agent, WALLET, &op, &Some(usage))
             .await
             .unwrap_or_else(|e| panic!("{case}: the pre-flight failed: {e:?}"));
         match want {
