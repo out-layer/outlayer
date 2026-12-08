@@ -111,6 +111,18 @@ anyhow::bail!("Feature X is not supported. Please use Y instead.");
   `/wallet/v1/*` anyway, so a closed default protects nothing (decided by
   Vadim, 2026-10-04).
 
+## A wallet with no policy runs under the default
+A wallet with no policy of its own — an agent's wallet, and a wallet
+contract's policy beside an agent's — is judged by the built-in default
+(`default_for_a_wallet_with_none`: every kind but a call to the intents
+contract). At the start an agent holds no money and the owner is not asked for
+anything; the owner writes a policy when the agent gets money. Do not turn a
+missing policy into a refusal, and do not judge a wallet contract by the
+agent's policy when its own is missing. What the site does instead: it says,
+wherever the owner funds a wallet contract or finishes its setup, that the
+contract has no policy yet and links to the page that stores both (decided by
+Vadim, 2026-12-08).
+
 ## WIT interfaces are an ABI: a published version never changes
 A deployed component carries the name, version and exact types of every host
 interface it imports (`near:storage/api@0.1.0`), never the SDK crate's version.
