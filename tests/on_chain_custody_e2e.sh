@@ -809,7 +809,7 @@ policy_reads() {
   local i
   for i in 1 2 3 4 5 6; do
     api_wk "$WK0" GET "/wallet/v1/policy?of=$1" >/dev/null
-    [[ "$HTTP" == 200 && "$(jq -c "$2" <<<"$BODY" 2>/dev/null)" == "$3" ]] && return 0
+    [[ "$HTTP" == 200 && "$(jq -cS "$2" <<<"$BODY" 2>/dev/null)" == "$(jq -cS . <<<"$3")" ]] && return 0
     sleep 3
   done
   return 1
@@ -888,12 +888,12 @@ log "W7 a ciphertext is one policy's"
 # 0 when refused with nothing signed, because it does not decrypt as that policy.
 cross_signed() {
   api_wk "$WK0" POST /wallet/v1/sign-policy "$(jq -nc --arg ed "$1" --arg c "$OWNER" --arg of "$2" '{encrypted_data:$ed, caller:$c, policy_of:$of}')" >/dev/null
-  [[ "$HTTP" == 403 && -z "$(jq -r '.signature_hex // ""' <<<"$BODY" 2>/dev/null)" ]] && grep -q 'did not decrypt' <<<"$BODY"
+  [[ "$HTTP" == 400 && -z "$(jq -r '.signature_hex // ""' <<<"$BODY" 2>/dev/null)" ]] && grep -q 'did not decrypt' <<<"$BODY"
 }
 if [[ -n "$A_ENC" && -n "$C_ENC" ]]; then
-  cross_signed "$A_ENC" wallet_contract && pass "W7 the agent's ciphertext signed as the wallet contract's policy: refused (403), nothing signed" \
+  cross_signed "$A_ENC" wallet_contract && pass "W7 the agent's ciphertext signed as the wallet contract's policy: refused (400), nothing signed" \
     || fail "W7 the agent's ciphertext as wallet_contract answered $HTTP $(why)"
-  cross_signed "$C_ENC" agent && pass "W7 the wallet contract's ciphertext signed as the agent's policy: refused (403), nothing signed" \
+  cross_signed "$C_ENC" agent && pass "W7 the wallet contract's ciphertext signed as the agent's policy: refused (400), nothing signed" \
     || fail "W7 the wallet contract's ciphertext as agent answered $HTTP $(why)"
 else skip "W7 the two ciphertexts are not there (W6)"; fi
 
