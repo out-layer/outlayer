@@ -44,6 +44,8 @@ use crate::outlayer_storage::client::StorageConfig;
 pub mod sandbox;
 mod wasi_p1;
 mod wasi_p2;
+#[cfg(test)]
+pub(crate) use wasi_p2::p2_engine_config;
 mod pinned_http;
 
 /// VRF configuration for host functions

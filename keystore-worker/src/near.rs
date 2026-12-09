@@ -782,9 +782,10 @@ impl NearClient {
         Ok(SecretWithVault { profile, vault_id })
     }
 
-    /// Fetch the contract hash of an account.
+    /// Fetch the contract hash of an account, read at a final block, with
+    /// that block's hash.
     ///
-    /// Returns the base58-encoded sha256 of the WASM code the account
+    /// The hash is the base58-encoded sha256 of the WASM code the account
     /// will execute, regardless of whether the bytes were deployed
     /// inline (`DeployContract`) or referenced from on-chain storage
     /// (NEP-591 `UseGlobalContract`). For inline deploys the value
@@ -793,27 +794,18 @@ impl NearClient {
     /// (`11111111111111111111111111111111`) and stores the real hash
     /// in `global_contract_hash`. We surface both as the same opaque
     /// string so the DAO whitelist (which keys on the WASM hash) can
-    /// validate either deploy shape.
+    /// validate either deploy shape. `None` when the account has
+    /// neither — typically a not-deployed account.
     ///
-    /// Returns `None` when the account has neither — typically a
-    /// not-deployed account.
+    /// Views of the account's contract made at the returned block
+    /// (`BlockReference::BlockId(BlockId::Hash(..))`) are answered by the
+    /// code this hash names.
     ///
     /// Implementation note: `near-primitives 0.26` predates NEP-591, so
     /// its `AccountView` doesn't carry the `global_contract_hash` field.
     /// We hit JSON-RPC directly with `reqwest` and parse both fields
     /// from the raw response instead of bumping the toolchain just for
     /// this one read.
-    pub async fn view_account_code_hash(
-        &self,
-        account_id: &AccountId,
-    ) -> Result<Option<String>> {
-        self.view_account_code_hash_at_final(account_id).await.map(|(code_hash, _)| code_hash)
-    }
-
-    /// [`Self::view_account_code_hash`] with the hash of the final block the
-    /// RPC answered from: views of the account's contract made at that block
-    /// (`BlockReference::BlockId(BlockId::Hash(..))`) are answered by the
-    /// code this hash names.
     pub async fn view_account_code_hash_at_final(
         &self,
         account_id: &AccountId,
@@ -1415,7 +1407,7 @@ mod tests {
         let client = NearClient::new(KEYED_DEAD_URL, "outlayer.testnet").expect("client");
         let account: AccountId = "outlayer.testnet".parse().unwrap();
         let e = client
-            .view_account_code_hash(&account)
+            .view_account_code_hash_at_final(&account)
             .await
             .expect_err("nothing listens on port 9");
         let text = format!("{e:#} {e:?}");

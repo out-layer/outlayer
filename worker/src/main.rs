@@ -392,44 +392,24 @@ async fn main() -> Result<()> {
         info!("   ⚠️  This mode is for testnet only - use TEE registration for production!");
     }
 
-    // Initialize compiled cache (requires secret key from registration/config)
-    // This caches pre-compiled wasmtime components for ~10x faster WASM startup.
-    // Only a worker that executes has use for it — and only such a worker holds
-    // an operator key (a downloader or compiler holds none, see Config).
+    // The compiled cache keeps the native code wasmtime makes of a component, so
+    // a call does not compile it again. Only a worker that executes has use for
+    // it. Its files are signed with a key derived from the operator key.
     let compiled_cache: Option<Arc<Mutex<CompiledCache>>> = if config.wasm_cache_max_size_mb > 0
         && config.capabilities.can_execute()
     {
-        // Get secret key bytes from operator signer
-        let secret_key = &config.get_operator_signer().secret_key;
-        let secret_key_bytes: [u8; 32] = match secret_key {
-            near_crypto::SecretKey::ED25519(ed_key) => {
-                // ED25519 secret key is 64 bytes (seed + public), we need first 32 (seed)
-                let mut bytes = [0u8; 32];
-                bytes.copy_from_slice(&ed_key.0[..32]);
-                bytes
+        let seed = compiled_cache::signing_seed(&config.get_operator_signer().secret_key);
+        let compiled_cache_dir = std::path::PathBuf::from(&config.wasm_cache_dir).join("compiled");
+        match CompiledCache::new(compiled_cache_dir.clone(), config.wasm_cache_max_size_mb, &seed) {
+            Ok(cache) => {
+                info!("⚡ Compiled cache enabled: dir={}, max_size={}MB",
+                    compiled_cache_dir.display(), config.wasm_cache_max_size_mb);
+                Some(Arc::new(Mutex::new(cache)))
             }
-            _ => {
-                warn!("⚠️ Compiled cache requires ED25519 key, skipping");
-                [0u8; 32] // Won't be used
+            Err(e) => {
+                warn!("⚠️ Failed to initialize compiled cache: {:#}", e);
+                None
             }
-        };
-
-        // Only create cache if we have a valid key
-        if secret_key_bytes != [0u8; 32] {
-            let compiled_cache_dir = std::path::PathBuf::from(&config.wasm_cache_dir).join("compiled");
-            match CompiledCache::new(compiled_cache_dir.clone(), config.wasm_cache_max_size_mb, &secret_key_bytes) {
-                Ok(cache) => {
-                    info!("⚡ Compiled cache enabled: dir={}, max_size={}MB",
-                        compiled_cache_dir.display(), config.wasm_cache_max_size_mb);
-                    Some(Arc::new(Mutex::new(cache)))
-                }
-                Err(e) => {
-                    warn!("⚠️ Failed to initialize compiled cache: {}", e);
-                    None
-                }
-            }
-        } else {
-            None
         }
     } else if config.wasm_cache_max_size_mb == 0 {
         info!("⚡ Compiled cache disabled (WASM_CACHE_MAX_SIZE_MB=0)");
@@ -5823,14 +5803,14 @@ mod k2_a_keystore_that_cannot_answer_refuses_the_run {
     }
 }
 
-/// The compiled cache is keyed by the bytes, not by the coordinates.
+/// The hash the run reports is measured from the bytes that run.
 ///
 /// Read from the source rather than exercised, because the mistake this guards
-/// against is a single argument at a single call site, and the failure it
-/// produces is silent: the run succeeds, the attestation reports a hash, and
-/// the wasm that actually executed is whatever was compiled under the same
-/// coordinates earlier. Nothing downstream can notice — the keystore judges a
-/// build lock honestly, against a number describing code that did not run.
+/// against is a single argument at a single call site. The compiled cache names
+/// its entries by hashing the bytes itself (`ContentKey`), so a wrong hash here
+/// costs only the cache: the executor sees it differ and compiles. What stays
+/// on this call site is the attestation: the hash it reports is the one the
+/// keystore judges a build lock against.
 #[cfg(test)]
 mod the_compiled_cache_is_keyed_by_content {
     const SOURCE: &str = include_str!("main.rs");

@@ -42,14 +42,20 @@ static WASM_ENGINE_P2: OnceLock<Engine> = OnceLock::new();
 /// This engine has component_model=true and is NOT compatible with P1 modules.
 fn get_p2_engine() -> &'static Engine {
     WASM_ENGINE_P2.get_or_init(|| {
-        let mut config = Config::new();
-        config.wasm_component_model(true); // P2 ONLY: component model
-        config.async_support(true);        // Required for wasi-http
-        config.consume_fuel(true);         // Instruction metering
-        config.epoch_interruption(true);   // Allow interrupting host calls (wasi-http)
         tracing::info!("⚡ Initialized global WASM engine for P2 (component model)");
-        Engine::new(&config).expect("Failed to create P2 WASM engine")
+        Engine::new(&p2_engine_config()).expect("Failed to create P2 WASM engine")
     })
+}
+
+/// The configuration of the P2 engine: the one the compiled cache's artifacts
+/// are made with and checked against.
+pub(crate) fn p2_engine_config() -> Config {
+    let mut config = Config::new();
+    config.wasm_component_model(true); // P2 ONLY: component model
+    config.async_support(true);        // Required for wasi-http
+    config.consume_fuel(true);         // Instruction metering
+    config.epoch_interruption(true);   // Allow interrupting host calls (wasi-http)
+    config
 }
 use wasmtime_wasi::{DirPerms, FilePerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi::p2::bindings::Command;
@@ -58,7 +64,7 @@ use wasmtime_wasi_http::body::HyperOutgoingBody;
 use wasmtime_wasi_http::types::{HostFutureIncomingResponse, OutgoingRequestConfig};
 
 use crate::api_client::ResourceLimits;
-use crate::compiled_cache::CompiledCache;
+use crate::compiled_cache::{CompiledCache, ContentKey};
 use crate::connector_manifest::{EgressRecord, NetworkPolicy};
 use crate::outlayer_rpc::RpcHostState;
 use crate::outlayer_storage::{StorageClient, StorageHostState, add_storage_to_linker};
@@ -366,8 +372,9 @@ impl HostState {
 ///   compiled cache's key. It must be the content hash and nothing else: a key
 ///   that names coordinates (a repo and a commit) is shared by every build made
 ///   from them, and the entry filed under it would then be served for bytes it
-///   was not compiled from. Content-keyed, a hit means byte-identical source by
-///   definition, so no separate check is needed and none can be forgotten.
+///   was not compiled from. The cache is looked up under the hash of the bytes
+///   it is handed ([`ContentKey`]); a hash passed here that differs from it
+///   leaves the cache unused for this run.
 /// * `compiled_cache` - Optional compiled component cache for ~10x speedup
 /// * `input_data` - JSON input via stdin
 /// * `limits` - Resource limits (memory, instructions, time)
@@ -397,23 +404,33 @@ pub async fn execute(
     let engine = get_p2_engine();
 
     // Try to load from compiled cache first (if checksum provided)
-    let component = if let (Some(checksum), Some(cache)) = (wasm_content_sha256, compiled_cache) {
+    // Hashed outside the cache's lock; the cache files nothing under any other name.
+    let content_key = compiled_cache.map(|_| ContentKey::of(wasm_bytes));
+    let cache_and_key = match (wasm_content_sha256, compiled_cache, content_key) {
+        (Some(checksum), Some(cache), Some(key)) if key.as_str() == checksum => Some((cache, key)),
+        (Some(checksum), Some(_), Some(key)) => {
+            tracing::warn!("Compiled cache not used: the job's hash {} is not the bytes' {}", checksum, key.as_str());
+            None
+        }
+        _ => None,
+    };
+    let component = if let Some((cache, key)) = cache_and_key {
         // Try cache hit
-        let cached = cache.lock().ok().and_then(|mut c| c.get(checksum, &engine));
+        let cached = cache.lock().ok().and_then(|mut c| c.get(&key, engine));
 
         if let Some(cached_component) = cached {
-            debug!("⚡ Using compiled cache for {}", checksum);
+            debug!("⚡ Using compiled cache for {}", key.as_str());
             cached_component
         } else {
             // Cache miss - compile from bytes
-            debug!("🔨 Compiling component (cache miss): {}", checksum);
+            debug!("🔨 Compiling component (cache miss): {}", key.as_str());
             let component = Component::from_binary(&engine, wasm_bytes)
                 .context("Not a valid WASI Preview 2 component")?;
 
             // Store in cache for next time
             if let Ok(mut c) = cache.lock() {
-                if let Err(e) = c.put(checksum, &component) {
-                    tracing::warn!("Failed to cache compiled component: {}", e);
+                if let Err(e) = c.put(&key, &component) {
+                    tracing::warn!("Failed to cache compiled component: {:#}", e);
                 }
             }
 
