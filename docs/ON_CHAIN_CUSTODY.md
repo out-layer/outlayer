@@ -7,13 +7,19 @@
 
 An agent with on-chain custody keeps its main balance in a **wallet contract**:
 a NEAR account that runs the
-[two-key ML-DSA-65 variant](https://github.com/out-layer/intents/tree/onchain-custody/contracts/wallet/signatures/two-key-ml-dsa-65)
+[two-key ML-DSA-65 variant](https://github.com/out-layer/intents/tree/d2e004de9c5bfbb9f5e2a01bdd17127a3620c405/contracts/wallet/signatures/two-key-ml-dsa-65)
 of the [NEAR Intents wallet contract](https://github.com/near/intents/tree/main/contracts/wallet).
 The wallet contract executes a request only under two ML-DSA-65 signatures:
 one by the agent's own key and one by a key held in OutLayer's Intel TDX
 enclave. The enclave signs only an operation the wallet contract's own
 policy (`wallet_contract`) allows, and the chain checks both signatures. The
 agent's working account is judged by the agent's policy (`agent`).
+
+The two-key standard is kept on the `onchain-custody` branch of
+[`out-layer/intents`](https://github.com/out-layer/intents/tree/onchain-custody);
+it is not part of `near/intents`. The links here name one commit of that
+branch. Which code an account runs is said by its code hash, and the enclave
+signs only for a hash on the list the keystore DAO approves.
 
 This document is the reference: the model, the keys, the setup, an operation
 with every route, what each party's compromise reaches, the byte formats, and

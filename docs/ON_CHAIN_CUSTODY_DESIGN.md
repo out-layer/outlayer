@@ -41,7 +41,7 @@ at its word:
 - **One more signing standard.** The contract is built so that "additional
   variants can be implemented by anyone", each deployed as its own global
   contract. Agent On-chain custody adds one: `wallet-two-key-ml-dsa-65`
-  ([`contracts/wallet/signatures/two-key-ml-dsa-65`](https://github.com/out-layer/intents/tree/onchain-custody/contracts/wallet/signatures/two-key-ml-dsa-65)),
+  ([`contracts/wallet/signatures/two-key-ml-dsa-65`](https://github.com/out-layer/intents/tree/d2e004de9c5bfbb9f5e2a01bdd17127a3620c405/contracts/wallet/signatures/two-key-ml-dsa-65)),
   an implementation of `SignatureSchema` behind the `wallet!` macro. Its
   public key is the pair `hash(A) ‖ hash(E)` of two ML-DSA-65 keys, each
   hashed as NEAR hashes an ML-DSA-65 access key (NEP-645); its proof is two
@@ -375,5 +375,5 @@ or on a venue carries the identity that holds its funds.
 
 - [ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md): the setup, the routes, statuses, limits, byte formats
 - [OWNER_EXIT.md](OWNER_EXIT.md): the owner exit
-- [`wallet-two-key-ml-dsa-65`](https://github.com/out-layer/intents/tree/onchain-custody/contracts/wallet/signatures/two-key-ml-dsa-65): the signing standard and its tests
+- [`wallet-two-key-ml-dsa-65`](https://github.com/out-layer/intents/tree/d2e004de9c5bfbb9f5e2a01bdd17127a3620c405/contracts/wallet/signatures/two-key-ml-dsa-65): the signing standard and its tests
 - [`contracts/wallet`](https://github.com/near/intents/tree/main/contracts/wallet): the NEAR Intents wallet contract
