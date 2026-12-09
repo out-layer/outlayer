@@ -338,6 +338,24 @@ if [[ "$MINTED" == true ]]; then
   PAYMENT_KEY=$(jq -r '.payment_key // empty' <<<"$K")
   [[ -n "$PAYMENT_KEY" ]] \
     || { echo "✗ could not create a payment key for the fresh wallet: $(jq -r '.error // .message // .' <<<"$K" | head -c 200)" >&2; exit 1; }
+
+  # WAIT FOR THE DEPOSIT TO REACH THE KEY. `create-payment-key` answers once its
+  # top-up transaction is sent; the key can spend the deposit only after the
+  # coordinator credits it, which follows the top-up's callback reaching a final
+  # block. Until then a call answers 402 with `available=0` — a correct answer
+  # about a key with nothing on it yet, which K1/W1/W2 would report as theirs.
+  SPENDABLE=""
+  for _ in $(seq 1 20); do
+    B=$(curl -sS -m 20 -H @<(printf '%s\n' "X-Payment-Key: $PAYMENT_KEY") "$COORDINATOR_URL/payment-keys/balance")
+    AV=$(jq -r '.available // "0"' <<<"$B" 2>/dev/null)
+    if python3 -c "from decimal import Decimal; exit(0 if Decimal('${AV:-0}') > 0 else 1)" 2>/dev/null; then SPENDABLE=$AV; break; fi
+    sleep 3
+  done
+  [[ -n "$SPENDABLE" ]] || {
+    echo "✗ the payment key holds nothing 60 s after create-payment-key (available=${AV:-0}):" >&2
+    echo "  its top-up was never credited — check the coordinator log for /topup/complete" >&2
+    exit 1
+  }
   pass "minted and funded a wallet of this run's own — no shared limits are spent"
 fi
 [[ -n "$PAYMENT_KEY" ]] || { echo "✗ PAYMENT_KEY is required when WALLET_SEED names an existing wallet" >&2; exit 1; }

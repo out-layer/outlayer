@@ -1458,8 +1458,32 @@ if [[ "$HTTP" == 200 && "$(jq -r .status <<<"$BODY")" == pending_approval && -n 
   ask "p2-$TS" "$TRANSFER_MID"
   [[ "$(jq -r .status <<<"$BODY")" == pending_approval ]] && pass "P2 asked again before the vote: still waiting" || fail "P2 a repeat before the vote: $HTTP $(why)"
   api_wk "$WK0" GET /wallet/v1/pending_approvals >/dev/null
-  [[ "$(jq -r --arg id "$APPROVAL_ID" '[.approvals[]? | select(.approval_id == $id) | .type][0] // ""' <<<"$BODY")" == wallet_contract ]] \
-    && pass "P2 the wallet's pending approvals list it as wallet_contract" || fail "P2 pending_approvals: $HTTP $(why)"
+  [[ "$(jq -c --arg id "$APPROVAL_ID" '[.approvals[]? | select(.approval_id == $id) | [.type, .policy_of]][0] // []' <<<"$BODY")" == '["wallet_contract","wallet_contract"]' ]] \
+    && pass "P2 the wallet's pending approvals list it as wallet_contract, decided under the contract's policy" || fail "P2 pending_approvals: $HTTP $(why)"
+  # W10: the owner's list is one policy entry's. Asked by the wallet contract's
+  # policy key it holds this operation, each row naming that key and policy;
+  # asked by the agent's policy key it does not.
+  OWNER_PAGE="$WORK/owner-page"; mkdir -p "$OWNER_PAGE"
+  owner_list() {
+    OWN=$(INBOX_URL="$COORDINATOR_URL" OWNER="$OWNER" OWNER_KEY_FILE="$OWNER_CREDS" RECIPIENT="$CONTRACT_ID" \
+          STATE_DIR="$OWNER_PAGE" SESSION_SECONDS=3600 node "$REPO_ROOT/tests/lib/tasks_owner.mjs" "$@" 2>/dev/null)
+  }
+  owner_list sign-in a "$OWNER_CREDS"
+  owner_list raw GET "/wallet/v1/pending_approvals_by_pubkey?near_pubkey=$CPUB0" "" a
+  W10_ROW=$(jq -c --arg id "$APPROVAL_ID" '[.body.pending_approvals[]? | select(.id == $id) | [.policy_of, .wallet_pubkey]][0] // []' <<<"$OWN" 2>/dev/null)
+  [[ "$(jq -r .status <<<"$OWN" 2>/dev/null)" == 200 && "$W10_ROW" == "$(jq -nc --arg k "$CPUB0" '["wallet_contract",$k]')" ]] \
+    && pass "W10 the owner's list by the contract policy's key holds the operation, naming that key and policy" \
+    || fail "W10 the owner's list by the contract policy's key: $(jq -c '{status, ids: [.body.pending_approvals[]?.id], row: "'"$W10_ROW"'"}' <<<"$OWN" 2>/dev/null)"
+  if [[ -n "$WPUB0" ]]; then
+    owner_list raw GET "/wallet/v1/pending_approvals_by_pubkey?near_pubkey=$WPUB0" "" a
+    [[ "$(jq -r .status <<<"$OWN" 2>/dev/null)" == 200 \
+       && "$(jq -r --arg id "$APPROVAL_ID" '[.body.pending_approvals[]? | select(.id == $id)] | length' <<<"$OWN" 2>/dev/null)" == 0 \
+       && "$(jq -r .body.policy_of <<<"$OWN" 2>/dev/null)" == agent ]] \
+      && pass "W10 the owner's list by the agent policy's key does not hold the contract's operation" \
+      || fail "W10 the owner's list by the agent policy's key: $(jq -c '{status, policy_of: .body.policy_of, ids: [.body.pending_approvals[]?.id]}' <<<"$OWN" 2>/dev/null)"
+  else
+    skip "W10 the agent policy's key was not learnt (W2), the list by it is not asked"
+  fi
   DETAILS=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$APPROVAL_ID")
   # The vote names the approval's end: `expires_at` in unix seconds, within the day it lives.
   P2_UNTIL=$(jq -r '.valid_until // ""' <<<"$DETAILS")
