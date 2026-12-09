@@ -293,6 +293,19 @@ PAID_ANSWER="$R"
 PAID=$(jq -r '.payment_key // empty' <<<"$R")
 if [[ -n "$PAID" ]]; then
   note "payment key created, nonce $(jq -r '.nonce' <<<"$R")"
+  # The key exists at once; its deposit is credited when the top-up settles on
+  # chain, seconds later. K5/K6 spend the key, so they wait for the money on it.
+  PK_OWNER=${PAID%%:*}; PK_REST=${PAID#*:}; PK_NONCE=${PK_REST%%:*}
+  WANT=$(awk -v d="$DEPOSIT_USDC" 'BEGIN{printf "%d", d*1000000 + 0.5}')
+  AVAILABLE=0
+  for _ in $(seq 1 30); do
+    AVAILABLE=$(curl -sS -m 20 "$COORDINATOR_URL/public/payment-keys/$PK_OWNER/$PK_NONCE/balance" | jq -r '.available // "0"' 2>/dev/null)
+    [[ "$AVAILABLE" =~ ^[0-9]+$ ]] && (( AVAILABLE >= WANT )) && break
+    sleep 2
+  done
+  [[ "$AVAILABLE" =~ ^[0-9]+$ ]] && (( AVAILABLE >= WANT )) \
+    && note "the key's deposit is credited (available $AVAILABLE)" \
+    || warn "the key's deposit was not credited within a minute: available ${AVAILABLE:-?} of $WANT"
 else
   warn "payment key not created: $(jq -r '[.error, .message] | map(select(. != null)) | join(" — ")' <<<"$R" | head -c 220)"
 fi
