@@ -1,10 +1,5 @@
 # On-chain custody: an agent with a wallet contract
 
-> Both networks: `https://api.outlayer.ai` (mainnet, keystore DAO
-> `dao.outlayer.near`) and `https://testnet-api.outlayer.ai` (testnet,
-> `dao.outlayer.testnet`). A request's `chain_id` names its network. Operations
-> inside NEAR Intents are mainnet only.
-
 An agent with on-chain custody keeps its main balance in a **wallet contract**:
 a NEAR account that runs the
 [two-key ML-DSA-65 variant](https://github.com/out-layer/intents/tree/d2e004de9c5bfbb9f5e2a01bdd17127a3620c405/contracts/wallet/signatures/two-key-ml-dsa-65)
