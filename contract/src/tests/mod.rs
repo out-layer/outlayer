@@ -1000,7 +1000,6 @@ mod project_pricing_tests {
 
 mod subscription_sale_tests {
     use crate::payment::{plan_for_sale, SubscriptionPlan};
-    use crate::*;
     use near_sdk::json_types::U128;
 
     fn plan(index: u8, name: &str, price_usd: u128, active: bool) -> SubscriptionPlan {
@@ -1154,6 +1153,59 @@ mod subscription_purchase_path_tests {
         })
         .unwrap();
         c.ft_on_transfer(accounts(2), U128(amount), msg);
+    }
+
+    /// Each sale is recorded under its key with its own number, the plan and
+    /// what was kept; a refused sale records nothing; a key's records older
+    /// than the window go at its next sale.
+    #[test]
+    fn a_sale_is_recorded_under_its_key() {
+        use crate::purchases::PURCHASE_RECORD_TTL_NS;
+        let mut c = shop(true);
+        buy(&mut c, 10_000_000, 0);
+        buy(&mut c, 25_000_000, 0);
+        let sold = c.get_subscription_purchases(accounts(1), 1);
+        let seen: Vec<_> = sold.iter().map(|r| (r.seq, r.plan, r.paid_usd.0, r.payer.clone())).collect();
+        assert_eq!(seen, vec![(0, 0, 10_000_000, accounts(2)), (1, 0, 25_000_000, accounts(2))]);
+        assert!(c.get_subscription_purchases(accounts(1), 2).is_empty(), "another key sold nothing");
+
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buy(&mut c, 1, 0)));
+        assert!(refused.is_err(), "too little for the plan");
+        assert_eq!(c.get_subscription_purchases(accounts(1), 1).len(), 2);
+
+        // A sale inside the window keeps the key's records; one past it drops
+        // those older than the window, and keeps the younger.
+        let buy_at = |c: &mut Contract, at: u64| {
+            testing_env!(ctx(token()).block_timestamp(at).build());
+            let msg = serde_json::to_string(&FtTransferAction::BuySubscription { nonce: 1, owner: Some(accounts(1)), plan: 0 }).unwrap();
+            c.ft_on_transfer(accounts(2), U128(10_000_000), msg);
+        };
+        let seqs = |c: &Contract| c.get_subscription_purchases(accounts(1), 1).iter().map(|r| r.seq).collect::<Vec<_>>();
+        let first = sold[0].sold_at;
+        buy_at(&mut c, first + PURCHASE_RECORD_TTL_NS - 1);
+        assert_eq!(seqs(&c), vec![0, 1, 2]);
+        buy_at(&mut c, first + PURCHASE_RECORD_TTL_NS);
+        assert_eq!(seqs(&c), vec![2, 3]);
+    }
+
+    /// A key takes at most `MAX_PURCHASES_PER_KEY` sales within the window;
+    /// one more is refused, and is taken again once the window has passed.
+    #[test]
+    fn a_key_takes_a_bounded_number_of_sales_per_window() {
+        use crate::purchases::{MAX_PURCHASES_PER_KEY, PURCHASE_RECORD_TTL_NS};
+        let mut c = shop(true);
+        for _ in 0..MAX_PURCHASES_PER_KEY {
+            buy(&mut c, 10_000_000, 0);
+        }
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buy(&mut c, 10_000_000, 0)));
+        assert!(refused.is_err());
+        assert_eq!(c.get_subscription_purchases(accounts(1), 1).len(), MAX_PURCHASES_PER_KEY);
+
+        let later = c.get_subscription_purchases(accounts(1), 1)[0].sold_at + PURCHASE_RECORD_TTL_NS;
+        testing_env!(ctx(token()).block_timestamp(later).build());
+        let msg = serde_json::to_string(&FtTransferAction::BuySubscription { nonce: 1, owner: Some(accounts(1)), plan: 0 }).unwrap();
+        c.ft_on_transfer(accounts(2), U128(10_000_000), msg);
+        assert_eq!(c.get_subscription_purchases(accounts(1), 1).len(), 1);
     }
 
     /// The whole point of the on-chain path: a purchase emits an EVENT and
@@ -1433,7 +1485,6 @@ mod ft_transfer_action_tests {
 mod store_agent_secret_tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use near_sdk::serde_json::json;
     use sha2::{Digest, Sha256};
 
     fn wallet() -> (SigningKey, String, AccountId) {
@@ -2234,7 +2285,29 @@ mod store_wallet_policy_tests {
         version: u64,
         locked: bool,
     ) -> String {
-        let message = crate::wallet::policy_store_message(pubkey, version, locked, VALID_UNTIL, data, caller);
+        sign_policy_unfreezing(signing, pubkey, data, caller, version, locked, false)
+    }
+
+    /// The text a refused call panicked with.
+    fn refusal<T>(outcome: std::thread::Result<T>, what: &str) -> String {
+        let panic = outcome.err().unwrap_or_else(|| panic!("{what}"));
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .expect("a panic message")
+    }
+
+    fn sign_policy_unfreezing(
+        signing: &SigningKey,
+        pubkey: &str,
+        data: &str,
+        caller: &AccountId,
+        version: u64,
+        locked: bool,
+        unfreeze: bool,
+    ) -> String {
+        let message = crate::wallet::policy_store_message(pubkey, version, locked, unfreeze, VALID_UNTIL, data, caller);
         let mut hasher = Sha256::new();
         hasher.update(message.as_bytes());
         let hash: [u8; 32] = hasher.finalize().into();
@@ -2251,7 +2324,7 @@ mod store_wallet_policy_tests {
         locked: bool,
     ) {
         testing_env!(get_context(caller, NearToken::from_near(1)).build());
-        contract.store_wallet_policy(pubkey.to_string(), data.to_string(), signature, version, locked, VALID_UNTIL, None);
+        contract.store_wallet_policy(pubkey.to_string(), data.to_string(), signature, version, locked, VALID_UNTIL, None, None);
     }
 
     /// Sign and store in one go, as the honest path does.
@@ -2275,12 +2348,12 @@ mod store_wallet_policy_tests {
     fn the_policy_store_message_format_is_pinned() {
         let caller: AccountId = "alice.near".parse().unwrap();
         assert_eq!(
-            crate::wallet::policy_store_message("ed25519:ab", 3, true, 1_700_000_000, "Y2lwaGVy", &caller),
-            "store_wallet_policy:v2:ed25519:ab:3:1:1700000000:8:Y2lwaGVy:alice.near"
+            crate::wallet::policy_store_message("ed25519:ab", 3, true, false, 1_700_000_000, "Y2lwaGVy", &caller),
+            "store_wallet_policy:v3:ed25519:ab:3:1:0:1700000000:8:Y2lwaGVy:alice.near"
         );
         assert_eq!(
-            crate::wallet::policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "Y2lwaGVy", &caller),
-            "store_wallet_policy:v2:ed25519:ab:1:0:1700000000:8:Y2lwaGVy:alice.near"
+            crate::wallet::policy_store_message("ed25519:ab", 1, false, true, 1_700_000_000, "Y2lwaGVy", &caller),
+            "store_wallet_policy:v3:ed25519:ab:1:0:1:1700000000:8:Y2lwaGVy:alice.near"
         );
     }
 
@@ -2292,8 +2365,8 @@ mod store_wallet_policy_tests {
     #[test]
     fn the_policy_preimage_cannot_be_a_transaction() {
         let caller: AccountId = "alice.near".parse().unwrap();
-        let message = crate::wallet::policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "data", &caller);
-        assert!(message.starts_with("store_wallet_policy:v2:"));
+        let message = crate::wallet::policy_store_message("ed25519:ab", 1, false, false, 1_700_000_000, "data", &caller);
+        assert!(message.starts_with("store_wallet_policy:v3:"));
         let first = u32::from_le_bytes(message.as_bytes()[..4].try_into().unwrap());
         assert!(first > 64, "no account id is that long, so this is not a tx");
     }
@@ -2417,11 +2490,9 @@ mod store_wallet_policy_tests {
     ///
     /// Freezing takes no wallet signature, because it exists for the case where
     /// the agent's key is compromised and the controller has to act anyway. The
-    /// controller's next move is to tighten the policy — and that edit used to
-    /// reset `frozen` to false, reopening the wallet while the attacker still
-    /// held the key, with nothing said about it. `unfreeze_wallet` is the way
-    /// out, and it is the same authority, so nothing is lost by making it
-    /// explicit.
+    /// controller's next move is to tighten the policy, and that edit must not
+    /// reopen the wallet while the attacker still holds the key.
+    /// `unfreeze_wallet` is the way out.
     #[test]
     fn an_edit_does_not_thaw_a_frozen_wallet() {
         let mut contract = setup_contract();
@@ -2435,9 +2506,10 @@ mod store_wallet_policy_tests {
         contract.freeze_wallet(pubkey.clone());
         assert!(contract.get_wallet_policy(pubkey.clone()).unwrap().frozen);
 
-        // The controller tightens the policy while the wallet is frozen.
-        let second = sign_policy(&signing, &pubkey, "dGlnaHRlcg==", &owner, 2, false);
-        store(&mut contract, owner.clone(), &pubkey, "dGlnaHRlcg==", second, 2, false);
+        // The controller tightens the policy while the wallet is frozen; the
+        // freeze moved the version on, so this write is version 3.
+        let second = sign_policy(&signing, &pubkey, "dGlnaHRlcg==", &owner, 3, false);
+        store(&mut contract, owner.clone(), &pubkey, "dGlnaHRlcg==", second, 3, false);
 
         let after = contract.get_wallet_policy(pubkey.clone()).unwrap();
         assert_eq!(after.encrypted_data, "dGlnaHRlcg==", "the edit must land");
@@ -2500,8 +2572,8 @@ mod store_wallet_policy_tests {
     #[test]
     fn the_length_prefix_keeps_two_blobs_apart() {
         let caller: AccountId = "alice.near".parse().unwrap();
-        let a = crate::wallet::policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "x:y", &caller);
-        let b = crate::wallet::policy_store_message("ed25519:ab", 1, false, 1_700_000_000, "x", &caller);
+        let a = crate::wallet::policy_store_message("ed25519:ab", 1, false, false, 1_700_000_000, "x:y", &caller);
+        let b = crate::wallet::policy_store_message("ed25519:ab", 1, false, false, 1_700_000_000, "x", &caller);
         assert_ne!(a, b);
         assert!(a.contains(":3:x:y:"), "{a}");
         assert!(b.contains(":1:x:"), "{b}");
@@ -2619,28 +2691,74 @@ mod store_wallet_policy_tests {
         contract.delete_wallet_policy(pubkey);
     }
 
-    /// Unlock under the quorum, then delete; the version record goes with the
-    /// policy, so a policy created again under the key starts at version 1.
+    /// Unlock under the quorum, then delete; the version record stays, so a
+    /// policy created again under the key continues the versions and a
+    /// signature made before the delete does not store.
     #[test]
-    fn an_unlocked_policy_deletes_and_takes_its_version_with_it() {
+    fn a_deleted_policy_keeps_its_version() {
         let mut contract = setup_contract();
         let (signing, pubkey) = wallet();
         let owner = accounts(2);
         write(&mut contract, &signing, &pubkey, "bG9ja2Vk", &owner, 1, true);
         write(&mut contract, &signing, &pubkey, "b3Blbg==", &owner, 2, false);
 
+        // Signed before the delete: for an old version, and for the next one.
+        let old = sign_policy(&signing, &pubkey, "Y2lwaGVy", &owner, 1, false);
+        let next = sign_policy(&signing, &pubkey, "Y2lwaGVy", &owner, 3, false);
+
         testing_env!(get_context(owner.clone(), NearToken::from_near(0)).build());
         contract.delete_wallet_policy(pubkey.clone());
         assert!(contract.get_wallet_policy(pubkey.clone()).is_none());
+        assert_eq!(contract.get_wallet_policy_version(pubkey.clone()), 3, "the delete moves the version on");
 
-        write(&mut contract, &signing, &pubkey, "Y2lwaGVy", &owner, 1, false);
-        assert_eq!(contract.get_wallet_policy(pubkey).unwrap().version, 1);
+        for (sig, version) in [(old, 1), (next, 3)] {
+            testing_env!(get_context(owner.clone(), NearToken::from_near(1)).build());
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                contract.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig, version, false, VALID_UNTIL, None, None);
+            }));
+            let why = refusal(refused, "a signature made before the delete must not store");
+            assert!(why.contains(&format!("policy version is 3, this signature was made for {version}")), "{why}");
+        }
+
+        write(&mut contract, &signing, &pubkey, "Y2lwaGVy", &owner, 4, false);
+        let view = contract.get_wallet_policy(pubkey).unwrap();
+        assert_eq!((view.version, view.locked), (4, false));
     }
 
-    /// Freezing is not a policy write: the lock does not reach it, in either
-    /// direction.
+    /// The version record is paid with the first write and kept back on a
+    /// delete; a policy stored again under the key does not pay for it twice.
     #[test]
-    fn a_lock_does_not_touch_freeze_or_thaw() {
+    fn the_version_record_is_paid_once_and_kept() {
+        let mut contract = setup_contract();
+        let (signing, pubkey) = wallet();
+        let owner = accounts(2);
+        let first = contract.estimate_wallet_policy_cost(pubkey.clone(), "Y2lwaGVy".to_string(), None).0;
+        write(&mut contract, &signing, &pubkey, "Y2lwaGVy", &owner, 1, false);
+        let held = contract.get_wallet_policy(pubkey.clone()).unwrap().storage_deposit.0;
+        let record = (40 + 4 + pubkey.len() as u128 + 8 + 1) * crate::STORAGE_PRICE_PER_BYTE;
+        assert_eq!(first - held, record);
+
+        testing_env!(get_context(owner.clone(), NearToken::from_near(0)).build());
+        contract.delete_wallet_policy(pubkey.clone());
+        let refunded: u128 = near_sdk::test_utils::get_created_receipts()
+            .into_iter()
+            .flat_map(|r| r.actions)
+            .filter_map(|a| match a {
+                near_sdk::mock::MockAction::Transfer { deposit, .. } => Some(deposit.as_yoctonear()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(refunded, held, "the delete refunds the policy, not the version record");
+
+        let again = contract.estimate_wallet_policy_cost(pubkey, "Y2lwaGVy".to_string(), None).0;
+        assert_eq!(again, held);
+    }
+
+    /// Under a lock the controller freezes alone and does not unfreeze alone:
+    /// a write keeps the freeze unless the keystore signed it with `unfreeze`,
+    /// which under a lock it does only with the quorum; the lock stays.
+    #[test]
+    fn under_a_lock_the_freeze_is_lifted_by_a_write_signed_with_unfreeze() {
         let mut contract = setup_contract();
         let (signing, pubkey) = wallet();
         let owner = accounts(2);
@@ -2651,19 +2769,96 @@ mod store_wallet_policy_tests {
         let v = contract.get_wallet_policy(pubkey.clone()).unwrap();
         assert!(v.frozen && v.locked);
 
-        // A quorum-signed write lands on the frozen, locked wallet and keeps the freeze.
-        write(&mut contract, &signing, &pubkey, "dGlnaHRlcg==", &owner, 2, true);
+        // A write signed without unfreeze keeps the freeze (the freeze made it version 3).
+        write(&mut contract, &signing, &pubkey, "dGlnaHRlcg==", &owner, 3, true);
         let v = contract.get_wallet_policy(pubkey.clone()).unwrap();
-        assert!(v.frozen && v.locked && v.version == 2);
+        assert!(v.frozen && v.locked && v.version == 3);
 
-        testing_env!(get_context(owner, NearToken::from_near(0)).build());
-        contract.unfreeze_wallet(pubkey.clone());
+        // The controller alone: refused while locked.
+        testing_env!(get_context(owner.clone(), NearToken::from_near(0)).build());
+        let thaw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract.unfreeze_wallet(pubkey.clone())));
+        let why = refusal(thaw, "a locked wallet is not unfrozen by its controller alone");
+        assert!(why.contains("policy is locked: the freeze is lifted by a policy write"), "{why}");
+        assert!(contract.get_wallet_policy(pubkey.clone()).unwrap().frozen);
+
+        // The unfreeze is inside the signature: claimed without it, the write is refused.
+        let plain = sign_policy(&signing, &pubkey, "dGhhdw==", &owner, 4, true);
+        testing_env!(get_context(owner.clone(), NearToken::from_near(1)).build());
+        let forged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            contract.store_wallet_policy(pubkey.clone(), "dGhhdw==".into(), plain.clone(), 4, true, VALID_UNTIL, None, Some(true))
+        }));
+        let why = refusal(forged, "an unfreeze the signature does not carry is refused");
+        assert!(why.contains("Invalid Ed25519 wallet signature"), "{why}");
+        assert!(contract.get_wallet_policy(pubkey.clone()).unwrap().frozen);
+
+        // Signed with unfreeze: the freeze is lifted, the lock stays.
+        let thaw = sign_policy_unfreezing(&signing, &pubkey, "dGhhdw==", &owner, 4, true, true);
+        testing_env!(get_context(owner.clone(), NearToken::from_near(1)).build());
+        contract.store_wallet_policy(pubkey.clone(), "dGhhdw==".into(), thaw, 4, true, VALID_UNTIL, None, Some(true));
         let v = contract.get_wallet_policy(pubkey).unwrap();
-        assert!(!v.frozen && v.locked);
+        assert!(!v.frozen && v.locked && v.version == 4);
+    }
+
+    /// A freeze moves the version on: a write signed before it, `unfreeze`
+    /// included, cannot be filed after it.
+    #[test]
+    fn a_freeze_voids_every_policy_signature_made_before_it() {
+        let mut contract = setup_contract();
+        let (signing, pubkey) = wallet();
+        let owner = accounts(2);
+        write(&mut contract, &signing, &pubkey, "bG9ja2Vk", &owner, 1, true);
+
+        // Signed for version 2, with unfreeze, while nothing was frozen.
+        let early = sign_policy_unfreezing(&signing, &pubkey, "ZWFybHk=", &owner, 2, true, true);
+        testing_env!(get_context(owner.clone(), NearToken::from_near(0)).build());
+        contract.freeze_wallet(pubkey.clone());
+        let v = contract.get_wallet_policy(pubkey.clone()).unwrap();
+        assert!(v.frozen && v.locked && v.version == 2, "the freeze moved the version on");
+
+        testing_env!(get_context(owner.clone(), NearToken::from_near(1)).build());
+        let filed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            contract.store_wallet_policy(pubkey.clone(), "ZWFybHk=".into(), early.clone(), 2, true, VALID_UNTIL, None, Some(true))
+        }));
+        let why = refusal(filed, "a signature from before the freeze is refused");
+        assert!(why.contains("policy version is 2, this signature was made for 2"), "{why}");
+        assert!(contract.get_wallet_policy(pubkey.clone()).unwrap().frozen);
+
+        // A freeze of the frozen wallet voids an unfreeze signed since.
+        let released = sign_policy_unfreezing(&signing, &pubkey, "cmVsZWFzZWQ=", &owner, 3, true, true);
+        testing_env!(get_context(owner.clone(), NearToken::from_near(0)).build());
+        contract.freeze_wallet(pubkey.clone());
+        let v = contract.get_wallet_policy(pubkey.clone()).unwrap();
+        assert!(v.frozen && v.version == 3, "a freeze again moves the version on");
+        testing_env!(get_context(owner.clone(), NearToken::from_near(1)).build());
+        let filed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            contract.store_wallet_policy(pubkey.clone(), "cmVsZWFzZWQ=".into(), released.clone(), 3, true, VALID_UNTIL, None, Some(true))
+        }));
+        let why = refusal(filed, "an unfreeze signed before the second freeze is refused");
+        assert!(why.contains("policy version is 3, this signature was made for 3"), "{why}");
+
+        // One made after the last freeze, for the version after it, lifts it.
+        let after = sign_policy_unfreezing(&signing, &pubkey, "YWZ0ZXI=", &owner, 4, true, true);
+        testing_env!(get_context(owner, NearToken::from_near(1)).build());
+        contract.store_wallet_policy(pubkey.clone(), "YWZ0ZXI=".into(), after, 4, true, VALID_UNTIL, None, Some(true));
+        let v = contract.get_wallet_policy(pubkey).unwrap();
+        assert!(!v.frozen && v.locked && v.version == 4);
+    }
+
+    /// The refusal says what to do.
+    #[test]
+    #[should_panic(expected = "policy is locked: the freeze is lifted by a policy write the approvers' quorum signs with unfreeze")]
+    fn a_locked_wallet_is_not_unfrozen_by_its_controller() {
+        let mut contract = setup_contract();
+        let (signing, pubkey) = wallet();
+        let owner = accounts(2);
+        write(&mut contract, &signing, &pubkey, "bG9ja2Vk", &owner, 1, true);
+        testing_env!(get_context(owner, NearToken::from_near(0)).build());
+        contract.freeze_wallet(pubkey.clone());
+        contract.unfreeze_wallet(pubkey);
     }
 
     /// The estimate is the charge, version record included: attaching exactly
-    /// it stores, one yocto less does not.
+    /// it stores, one yocto less does not. The record is not held as refundable.
     #[test]
     fn the_estimate_covers_the_version_record() {
         let (signing, pubkey) = wallet();
@@ -2675,13 +2870,14 @@ mod store_wallet_policy_tests {
         let mut exact = setup_contract();
         let sig = sign_policy(&signing, &pubkey, "Y2lwaGVy", &owner, 1, false);
         testing_env!(get_context(owner.clone(), NearToken::from_yoctonear(cost)).build());
-        exact.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig.clone(), 1, false, VALID_UNTIL, None);
-        assert_eq!(exact.get_wallet_policy(pubkey.clone()).unwrap().storage_deposit.0, cost);
+        exact.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig.clone(), 1, false, VALID_UNTIL, None, None);
+        let record = (40 + 4 + pubkey.len() as u128 + 8 + 1) * crate::STORAGE_PRICE_PER_BYTE;
+        assert_eq!(exact.get_wallet_policy(pubkey.clone()).unwrap().storage_deposit.0, cost - record);
 
         let mut short = setup_contract();
         testing_env!(get_context(owner, NearToken::from_yoctonear(cost - 1)).build());
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            short.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig, 1, false, VALID_UNTIL, None);
+            short.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig, 1, false, VALID_UNTIL, None, None);
         }));
         assert!(refused.is_err(), "one yocto short of the estimate must be refused");
     }
@@ -2689,7 +2885,7 @@ mod store_wallet_policy_tests {
     // ----- the deadline -----
 
     fn sign_until(signing: &SigningKey, pubkey: &str, data: &str, caller: &AccountId, valid_until: u64) -> String {
-        let message = crate::wallet::policy_store_message(pubkey, 1, false, valid_until, data, caller);
+        let message = crate::wallet::policy_store_message(pubkey, 1, false, false, valid_until, data, caller);
         let hash: [u8; 32] = Sha256::digest(message.as_bytes()).into();
         hex::encode(signing.sign(&hash).to_bytes())
     }
@@ -2710,7 +2906,7 @@ mod store_wallet_policy_tests {
         ctx.block_timestamp((until + 1) * 1_000_000_000);
         testing_env!(ctx.build());
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            contract.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig.clone(), 1, false, until, None);
+            contract.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig.clone(), 1, false, until, None, None);
         }));
         let msg = refused.expect_err("one second late must be refused");
         let msg = msg.downcast_ref::<String>().cloned().unwrap_or_default();
@@ -2721,7 +2917,7 @@ mod store_wallet_policy_tests {
         let mut ctx = get_context(owner.clone(), NearToken::from_near(1));
         ctx.block_timestamp(until * 1_000_000_000);
         testing_env!(ctx.build());
-        contract.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig, 1, false, until, None);
+        contract.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig, 1, false, until, None, None);
         assert_eq!(contract.get_wallet_policy(pubkey).unwrap().version, 1);
     }
 
@@ -2734,7 +2930,7 @@ mod store_wallet_policy_tests {
         let owner = accounts(2);
         let sig = sign_until(&signing, &pubkey, "Y2lwaGVy", &owner, 1_700_000_000);
         testing_env!(get_context(owner, NearToken::from_near(1)).build());
-        contract.store_wallet_policy(pubkey, "Y2lwaGVy".to_string(), sig, 1, false, VALID_UNTIL, None);
+        contract.store_wallet_policy(pubkey, "Y2lwaGVy".to_string(), sig, 1, false, VALID_UNTIL, None, None);
     }
 }
 
@@ -3461,7 +3657,7 @@ mod project_uuid_tests {
 /// Who a wallet policy's storage deposit goes back to.
 ///
 /// A sponsor pays the deposit of a policy its owner signs. Every refund — the
-/// excess at creation, the difference on a shrink, the whole deposit on a
+/// excess at creation, the difference on a shrink, the deposit held on a
 /// delete — went to the caller, the owner, who could grow a policy on the
 /// sponsor's money and shrink or delete it to keep the NEAR. A beneficiary
 /// named at creation now receives them, and only it can hand them on.
@@ -3486,7 +3682,7 @@ mod storage_refund_to_tests {
     const VALID_UNTIL: u64 = 4_102_444_800;
 
     fn sign(signing: &SigningKey, pubkey: &str, data: &str, caller: &AccountId, version: u64) -> String {
-        let message = crate::wallet::policy_store_message(pubkey, version, false, VALID_UNTIL, data, caller);
+        let message = crate::wallet::policy_store_message(pubkey, version, false, false, VALID_UNTIL, data, caller);
         let hash: [u8; 32] = Sha256::digest(message.as_bytes()).into();
         hex::encode(signing.sign(&hash).to_bytes())
     }
@@ -3499,8 +3695,8 @@ mod storage_refund_to_tests {
         refund_to: Option<AccountId>,
     ) -> Vec<(AccountId, u128)> {
         let (signing, pubkey) = wallet();
-        // The version this write stores: whatever is there plus one.
-        let version = c.get_wallet_policy(pubkey.clone()).map(|v| v.version).unwrap_or(0) + 1;
+        // The version this write stores: the last one plus one, a deleted one included.
+        let version = c.get_wallet_policy_version(pubkey.clone()) + 1;
         testing_env!(get_context(owner(), NearToken::from_yoctonear(deposit)).build());
         c.store_wallet_policy(
             pubkey.clone(),
@@ -3510,6 +3706,7 @@ mod storage_refund_to_tests {
             false,
             VALID_UNTIL,
             refund_to,
+            None,
         );
         transfers()
     }
@@ -3539,6 +3736,11 @@ mod storage_refund_to_tests {
         c.get_wallet_policy(wallet().1).unwrap().storage_deposit.0
     }
 
+    /// The version record's deposit: charged with the first write, never refunded.
+    fn meta() -> u128 {
+        (40 + 4 + wallet().1.len() as u128 + 8 + 1) * PRICE
+    }
+
     fn system_events() -> Vec<serde_json::Value> {
         near_sdk::test_utils::get_logs()
             .iter()
@@ -3562,10 +3764,10 @@ mod storage_refund_to_tests {
         assert_eq!(store(&mut c, &big(), ONE_NEAR, None), vec![(owner(), ONE_NEAR - need)]);
         let view = c.get_wallet_policy(wallet().1).unwrap();
         assert_eq!(view.storage_refund_to, None);
-        assert_eq!(view.storage_deposit.0, need);
+        assert_eq!(view.storage_deposit.0, need - meta(), "the version record is not held as refundable");
 
         let shrunk = cost(&c, &small(), None);
-        assert_eq!(store(&mut c, &small(), 0, None), vec![(owner(), need - shrunk)]);
+        assert_eq!(store(&mut c, &small(), 0, None), vec![(owner(), need - meta() - shrunk)]);
 
         testing_env!(get_context(owner(), NearToken::from_yoctonear(0)).build());
         c.delete_wallet_policy(wallet().1);
@@ -3583,7 +3785,7 @@ mod storage_refund_to_tests {
         assert_eq!(store(&mut c, &big(), ONE_NEAR, Some(sponsor())), vec![(sponsor(), ONE_NEAR - need)]);
         let view = c.get_wallet_policy(wallet().1).unwrap();
         assert_eq!(view.storage_refund_to, Some(sponsor()));
-        assert_eq!(view.storage_deposit.0, need);
+        assert_eq!(view.storage_deposit.0, need - meta());
         let listed = c.get_wallet_policies_by_owner(owner());
         assert_eq!(listed[0].storage_refund_to, Some(sponsor()));
     }
@@ -3618,7 +3820,7 @@ mod storage_refund_to_tests {
         store(&mut c, &small(), ONE_NEAR, Some(sponsor()));
     }
 
-    /// The owner deletes: the whole deposit goes to the beneficiary, and a
+    /// The owner deletes: the deposit held goes to the beneficiary, and a
     /// policy created again under the key starts without one.
     #[test]
     fn a_delete_refunds_the_beneficiary_and_forgets_it() {
@@ -3703,7 +3905,7 @@ mod storage_refund_to_tests {
         let expected_record = (40 + 1 + 4 + key.len() as u128 + 4 + 64) * PRICE;
         assert_eq!(with - without, expected_record);
         store(&mut c, &big(), with, Some(sponsor()));
-        assert_eq!(held(&c), with);
+        assert_eq!(held(&c), with - meta());
     }
 
     #[test]

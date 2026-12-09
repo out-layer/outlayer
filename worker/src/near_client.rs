@@ -1501,74 +1501,47 @@ impl NearClient {
             .context("Failed to call get_project")?;
 
         if let near_jsonrpc_primitives::types::query::QueryResponseKind::CallResult(result) = response.kind {
-            if result.result.is_empty() {
+            let Some(project) = view_or_none::<ProjectInfo>(&result.result).context(UnreadableView("get_project"))? else {
                 debug!("Project not found: {}", project_id);
                 return Ok(None);
-            }
-
-            let project: ProjectInfo = serde_json::from_slice(&result.result)
-                .context("Failed to parse project info")?;
+            };
 
             info!("✅ Project found: {} (active_version: {})", project.project_id, project.active_version);
             Ok(Some(project))
         } else {
-            anyhow::bail!("Unexpected response kind from get_project");
+            return Err(anyhow::Error::new(UnreadableView("get_project")));
         }
     }
 
-    /// Which per-customer vault a payment key's secret is bound to, if any.
-    ///
-    /// Read from the CHAIN rather than taken from the task, because it decides
-    /// which master decrypts the blob: a value supplied by whoever is asking
-    /// would let the asker choose the key-space, and choosing wrong is the
-    /// difference between reading a customer's balance and not.
-    ///
-    /// `None` means the default master — every key created by a wallet without
-    /// a vault, which is most of them.
-    pub async fn fetch_payment_key_vault(
-        &self,
-        owner: &str,
-        nonce: u32,
-    ) -> Result<Option<String>> {
+    /// `get_request(request_id)` at the final block: the request the contract
+    /// holds as pending under that id, as JSON, or `None` when it holds none
+    /// (resolved, timed out and refunded, or never made).
+    pub async fn fetch_pending_request(&self, request_id: u64) -> Result<Option<serde_json::Value>> {
         let request = methods::query::RpcQueryRequest {
             block_reference: BlockReference::Finality(Finality::Final),
             request: near_primitives::views::QueryRequest::CallFunction {
                 account_id: self.contract_id.clone(),
-                method_name: "get_secret_vault".to_string(),
-                args: json!({
-                    "accessor": { "System": "PaymentKey" },
-                    "profile": nonce.to_string(),
-                    "owner": owner,
-                })
-                .to_string()
-                .into_bytes()
-                .into(),
+                method_name: "get_request".to_string(),
+                args: json!({ "request_id": request_id }).to_string().into_bytes().into(),
             },
         };
 
         let response = tokio::time::timeout(Self::RPC_TIMEOUT, self.rpc(request))
             .await
-            .context("NEAR RPC get_secret_vault timed out")?
-            .context("Failed to call get_secret_vault")?;
+            .context("NEAR RPC get_request timed out")?
+            .context("Failed to call get_request")?;
 
-        if let near_jsonrpc_primitives::types::query::QueryResponseKind::CallResult(result) =
-            response.kind
-        {
-            if result.result.is_empty() {
-                return Ok(None);
+        match response.kind {
+            near_jsonrpc_primitives::types::query::QueryResponseKind::CallResult(result) => {
+                view_or_none::<serde_json::Value>(&result.result).context(UnreadableView("get_request"))
             }
-            let vault: Option<String> = serde_json::from_slice(&result.result)
-                .context("Failed to parse get_secret_vault response")?;
-            Ok(vault)
-        } else {
-            anyhow::bail!("Unexpected response kind from get_secret_vault");
+            _ => Err(anyhow::Error::new(UnreadableView("get_request"))),
         }
     }
 
     /// `hos_agent_status(extension)` on an Agent Connect asset account.
     ///
-    /// Read from the CHAIN rather than taken from the task, for the same
-    /// reason as [`Self::fetch_payment_key_vault`]: the value decides an
+    /// Read from the CHAIN rather than taken from the task: the value decides an
     /// identity — whether this job may run under the asset account's name —
     /// and a value supplied by whoever queued the job would let the asker
     /// pick it. The verdict on the answer is
@@ -1726,20 +1699,40 @@ impl NearClient {
             .context("Failed to call get_version")?;
 
         if let near_jsonrpc_primitives::types::query::QueryResponseKind::CallResult(result) = response.kind {
-            if result.result.is_empty() {
+            let Some(version_view) = view_or_none::<VersionView>(&result.result).context(UnreadableView("get_version"))? else {
                 debug!("Project version not found: {} @ {}", project_id, version_key);
                 return Ok(None);
-            }
-
-            let version_view: VersionView = serde_json::from_slice(&result.result)
-                .context("Failed to parse version view")?;
+            };
 
             info!("✅ Project version found: source={:?}", version_view.source);
             Ok(Some(version_view))
         } else {
-            anyhow::bail!("Unexpected response kind from get_version");
+            return Err(anyhow::Error::new(UnreadableView("get_version")));
         }
     }
+}
+
+/// The contract answered a view with something that is not its answer's
+/// shape. Unlike an RPC that did not answer, asking again gets the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadableView(pub &'static str);
+
+impl std::fmt::Display for UnreadableView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the contract's answer to {} could not be read", self.0)
+    }
+}
+
+impl std::error::Error for UnreadableView {}
+
+/// A view's answer that is `Option<T>` on the contract: no bytes and `null`
+/// are both "none" — the contract answers a missing project or version with
+/// `null` — and only bytes that are neither `null` nor a `T` are an error.
+fn view_or_none<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<Option<T>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice::<Option<T>>(bytes)
 }
 
 /// Project info from contract
@@ -2724,5 +2717,25 @@ mod bounded_reason_tests {
         // Just inside the budget: untouched.
         let fits = "\"".repeat(MAX_RELAYED_REASON_JSON_BYTES / 2);
         assert_eq!(bounded_reason(&fits), fits);
+    }
+}
+
+#[cfg(test)]
+mod a_missing_project_is_none {
+    use super::view_or_none;
+
+    /// The contract answers a missing project or version with `null`; that is
+    /// an answer, not a failure — a failure is retried as one the RPC had.
+    #[test]
+    fn null_and_nothing_are_none_and_only_garbage_is_an_error() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct V {
+            uuid: String,
+        }
+        assert_eq!(view_or_none::<V>(b"").unwrap(), None);
+        assert_eq!(view_or_none::<V>(b"null").unwrap(), None);
+        assert_eq!(view_or_none::<V>(br#"{"uuid":"u"}"#).unwrap(), Some(V { uuid: "u".into() }));
+        assert!(view_or_none::<V>(b"not json").is_err());
+        assert!(view_or_none::<V>(br#"{"other":1}"#).is_err());
     }
 }

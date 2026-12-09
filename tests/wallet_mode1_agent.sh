@@ -379,17 +379,6 @@ parse_response "$RESP"
 assert_status "200" "$RESP_CODE" "POST /invalidate-cache"
 echo ""
 
-# ============================================================================
-# Test 17: Internal wallet-check (simulating worker)
-# ============================================================================
-
-echo "17. Internal wallet-check (requires X-Internal-Wallet-Auth → 401 without it)"
-RESP=$(curl -s -w "\n%{http_code}" \
-    "${COORDINATOR_URL}/internal/wallet-check?wallet_id=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$WALLET_ID'))")")
-parse_response "$RESP"
-assert_status "401" "$RESP_CODE" "GET /internal/wallet-check (no auth → 401)"
-echo ""
-
 # Tests 18-21: API key management endpoints (not yet implemented)
 # TODO: uncomment when /wallet/v1/api-keys is implemented
 

@@ -286,7 +286,7 @@ near call outlayer.testnet set_pricing '{"base_fee": "1000000000000000000000"}' 
 |---|---|
 | `get_request(request_id)` | The pending `ExecutionRequest`, or `null` once settled |
 | `get_pending_request_ids(from_id?, limit?)` → `{ids, next_from_id}` | Pending ids, newest first from `from_id` (default the newest), at most `limit` (default 100, at least 1) out of at most 1000 ids looked at; `next_from_id` continues the scan, `null` once id 0 was looked at. `scripts/cancel_stale_requests.sh` pages through it |
-| `get_request_status(request_id)` | A pending request without its input and output: sender, payer, timestamp, payment, `output_submitted`, `input_bytes`, `output_bytes`, and `stale` (past `EXECUTION_TIMEOUT` at this block). `get_request` also returns the input and output, which past ~1.3 MB a view cannot return |
+| `get_request_status(request_id)` | A pending request without its input and output: sender (the predecessor), `signer_id` (the transaction's signer; under a meta-transaction the relayer; `null` for a request admitted before signers were kept), `project_id` when it runs a project, the code it resolved to (`code_repo` for a GitHub source, `code_wasm_hash` for a wasm URL), payer, timestamp, payment, `output_submitted`, `input_bytes`, `output_bytes`, and `stale` (past `EXECUTION_TIMEOUT` at this block). The coordinator holds a request relayed by a worker to `sender_id`, `signer_id` and `project_id` before it dispatches it. `get_request` also returns the input and output, which past ~1.3 MB a view cannot return |
 | `get_pending_output(request_id)` / `has_pending_output(request_id)` | Output delivered through the 2-call flow, not yet settled |
 | `get_stats()` | `[total_executions, total_fees_collected]` |
 | `get_pricing()` | `[base_fee, per_million_instructions_fee, per_ms_fee, per_compile_ms_fee]` |
@@ -298,6 +298,7 @@ near call outlayer.testnet set_pricing '{"base_fee": "1000000000000000000000"}' 
 | `is_paused()` | `bool` |
 | `get_payment_token_contract()` | The configured stablecoin, or `null` |
 | `get_subscription_plans()` | The whole plan list, withdrawn plans included |
+| `get_subscription_purchases(owner, nonce)` | `[{seq, plan, paid_usd, payer, sold_at}]` — the subscriptions sold on the payment key in the last 30 days (older ones go at the key's next sale). The coordinator grants a sale only as recorded here, once per `seq` |
 | `get_project_pricing(project_id)` | The project's price list, or `null` |
 | `get_project_max_price(project_id)` | The most one call can cost; `"0"` when unpriced |
 | `get_priced_projects(from_index?, limit?)` / `get_priced_project_count()` | Priced project ids (default 100, at most 500 per page) |
@@ -305,6 +306,7 @@ near call outlayer.testnet set_pricing '{"base_fee": "1000000000000000000000"}' 
 | `get_user_stablecoin_balance(account_id)` | Stablecoin available for `attached_usd` |
 | `is_withdrawing(account)` | Whether a `withdraw_balance` transfer of the account is in flight |
 | `get_payment_key_refund_ledger(owner, nonce)` | `{user_funded, refunded, refundable_cap, closing_since?, claimable_at?}` — what the chain saw deposited on the key since the ledger exists, what it paid back, and the close clock; `null` for a pre-ledger key never topped up or closed since |
+| `get_top_up(data_id)` | `{owner, nonce, amount, state}` of the top-up whose yield is `data_id` (hex), `state` one of `Pending` (its callback has not run), `Accepted` (the key took the tokens), `Refused` (they went back to the payer); `null` for a yield that is no recorded top-up, or whose record is gone: a record is kept 30 days from admission, and each top-up admission removes up to two of the oldest past that (no NEAR comes with a top-up to pay for its bytes). The coordinator credits a top-up only as this record states it |
 | `get_closing_payment_key_count(owner)` | How many of the owner's keys are closing (at most 20) |
 | `get_payment_key_flight(owner, nonce)` | `{top_ups_in_flight, last_top_up_height, close_pending, claim_open, last_claim_at, next_claim_at?}` — top-up yields not yet answered (the key is closed or deleted only at zero), a close or delete not yet answered (the key takes no top-up until it is), and the claim in flight / cooldown; `null` when nothing is |
 | `get_storage_version()` | The state layout the code expects (`"14"`) |
@@ -445,32 +447,42 @@ the on-chain entry before it signs. The account that sends
 
 #### `store_wallet_policy` (payable)
 
-`store_wallet_policy(wallet_pubkey, encrypted_data, wallet_signature, version, locked, valid_until, storage_refund_to?)`.
+`store_wallet_policy(wallet_pubkey, encrypted_data, wallet_signature, version, locked, valid_until, storage_refund_to?, unfreeze?)`.
 Create or update a policy. `wallet_pubkey` is `ed25519:<hex32>` or
 `secp256k1:<hex33>`; `encrypted_data` is at most 100 KB. Needs a signature by
 the wallet's own key over
-`sha256("store_wallet_policy:v2:{wallet_pubkey}:{version}:{locked 0|1}:{valid_until}:{len}:{encrypted_data}:{caller}")`
+`sha256("store_wallet_policy:v3:{wallet_pubkey}:{version}:{locked 0|1}:{unfreeze 0|1}:{valid_until}:{len}:{encrypted_data}:{caller}")`
 (the keystore makes it) and a storage deposit (`estimate_wallet_policy_cost`).
-An update must come from the same controller and keeps the frozen flag. Emits
+An update must come from the same controller and keeps the frozen flag, unless
+it is sent with `unfreeze: true` (optional, absent is `false`), which is inside
+the signature and lifts the freeze. Under a lock the keystore signs `unfreeze`
+only with the approvers' quorum: it is how a locked wallet is unfrozen, and the
+lock stays. Emits
 `WalletPolicyUpdated { wallet_pubkey, owner, encrypted_data, frozen, version, locked }`.
 
 `version` is the stored version plus one (a first policy: 1), checked before
 the signature — a stale one fails with `policy version is N, this signature
 was made for M` — so a signature is good for exactly one write. `valid_until`
-(unix seconds, seven days from signing) is checked the same way — `this policy
+(unix seconds, seven days from signing; for a write the approvers released, at
+most one day past the end of their approval) is checked the same way — `this policy
 signature expired at T` — so a signature is good for a while, not for ever.
 `locked` is the new policy's `approval.locked` as the keystore read it from
-the plaintext. All three come from the keystore's `sign-policy` answer and are
+the plaintext. These four (`version`, `locked`, `unfreeze`, `valid_until`) come from the keystore's `sign-policy` answer and are
 inside the signature. The contract keeps them beside the entry (`policy_meta`, absent =
-version 0, unlocked). **While the stored policy is locked**, the keystore
+version 0, unlocked). That version record outlives the policy: a delete leaves it
+and moves the version on, as a freeze does, so a policy stored again under the key
+continues the versions and no signature made before the delete stores. The record is
+charged with the first write and is not part of the refundable deposit. **While the stored policy is locked**, the keystore
 signs the next write only with the policy's approvers' quorum, and the
-contract refuses `delete_wallet_policy`; freezing and thawing are untouched.
+contract refuses `delete_wallet_policy` and `unfreeze_wallet`; `freeze_wallet`
+stays the controller's alone.
 
 `storage_refund_to` (optional) names who the storage deposit goes back to —
 for a sponsor that pays it while the owner signs. It is set only when the
 policy is CREATED: an update that names it fails. From then on every refund
 goes to it — the excess of the creating call, the difference when an update
-shrinks the policy, and the whole deposit on `delete_wallet_policy`. The owner
+shrinks the policy, and the deposit held on `delete_wallet_policy` (the version
+record charged with the first write is not refunded). The owner
 keeps every power over the policy itself (update, freeze, delete); it cannot
 change where the deposit goes. That includes the excess of the owner's own
 attachment on an update: attach exactly `estimate_wallet_policy_cost`, or the
@@ -506,23 +518,39 @@ contract cannot check this in advance.
 Controller only, and refused while the policy is locked (`policy is locked:
 store an unlocked policy with the approvers' quorum first`). Returns the whole
 deposit to the beneficiary when one is set, otherwise to the caller, and drops
-the beneficiary and the version record: a policy created again under the key
-starts without one, at version 1. The `WalletPolicyDeleted` event carries
-`refunded_to`.
+the beneficiary: a policy created again under the key starts without one. The
+version record stays (its deposit is not refunded) and moves on by one, so that
+policy takes the version after it (`get_wallet_policy_version` plus one). The `WalletPolicyDeleted` event
+carries `refunded_to`.
 
 #### `freeze_wallet` / `unfreeze_wallet`
 
 Controller only, no wallet signature: the emergency stop for a compromised
-agent key. `freeze_wallet` works while the contract is paused — a pause never
+agent key. Both emit `WalletFrozenChanged { wallet_pubkey, owner, frozen }`.
+Each acts on the one entry `wallet_pubkey` names, and no entry is linked to
+another: an agent with a wallet contract has two (the working account's key
+and the wallet contract's `contract_policy_pubkey`), and freezing one leaves
+the other running. To stop both, send one `freeze_wallet` action per key in
+one transaction.
+`freeze_wallet` moves the policy's version on by one, so a policy
+signature made before the freeze — one with `unfreeze` included — cannot be
+filed after it; a frozen wallet can be frozen again for
+that alone. A write that lifts the freeze (`unfreeze: true`) emits
+`WalletPolicyUpdated { frozen: false, … }`, not `WalletFrozenChanged`. `freeze_wallet` works while the contract is paused — a pause never
 takes an owner's emergency stop away; `unfreeze_wallet` waits for the unpause.
-Emit `WalletFrozenChanged { wallet_pubkey, owner, frozen }`.
+While the policy is locked `unfreeze_wallet` is refused (`policy is locked: the
+freeze is lifted by a policy write the approvers' quorum signs with unfreeze`):
+a lock guards against the controller's own key, so the freeze is lifted by
+`store_wallet_policy` with `unfreeze: true`, which the keystore signs only with
+the approvers' quorum. Any other policy write keeps the freeze.
 
 #### Views
 
 - `get_wallet_policy(wallet_pubkey)` → `{owner, encrypted_data, frozen, updated_at, storage_refund_to, storage_deposit, version, locked}` or `null`. A sponsor checks `storage_refund_to` before it pays; `version` is what the next write must exceed by one.
 - `get_wallet_policies_by_owner(owner)` → `[{wallet_pubkey, owner, frozen, updated_at, storage_refund_to, version, locked}]`.
 - `has_wallet_policy(wallet_pubkey)` → `bool`.
-- `estimate_wallet_policy_cost(wallet_pubkey, encrypted_data, storage_refund_to?)` → yoctoNEAR as a string; with `storage_refund_to` it includes the beneficiary's record, as the store will charge it.
+- `get_wallet_policy_version(wallet_pubkey)` → `u64`: the version of the stored policy, or the one its delete moved to; 0 when none was ever stored. The next write signs this plus one.
+- `estimate_wallet_policy_cost(wallet_pubkey, encrypted_data, storage_refund_to?)` → yoctoNEAR as a string; with `storage_refund_to` it includes the beneficiary's record, and on a key with no version record yet the record's bytes, as the store will charge them.
 
 ### Secrets Management Functions
 

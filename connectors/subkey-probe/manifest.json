@@ -7,7 +7,8 @@
   "operations": [
     "address",
     "sign",
-    "foreign_label"
+    "foreign_label",
+    "sign_typed"
   ],
   "capabilities": {
     "network": []

@@ -24,21 +24,42 @@
 #      $CALLER2 (raw, encrypted) write into a fresh project; storage_data holds
 #      rows of both accounts and both modes; delete_project → the coordinator's
 #      cleanup task → no storage_data row for the uuid
+#   X  the `@worker` cell, on `wasi-examples/test-storage-ark` published by this
+#      run as a version of A and of B (its sha256 is the version key every X
+#      run names). Keys and values are random per run.
+#      39  A: set_worker(k_A, s_A), then get_worker(k_A) → s_A; storage_data
+#          holds A's row encrypted, under that version, without s_A in it.
+#          From B, get_worker(k_A) → nothing (judged only once B's own
+#          get_worker answered its record)
+#      42  B: set_public(k_P, v_P), B reads v_P back. From A,
+#          get_public_cross(k_P) naming B by name → v_P, by uuid → v_P;
+#          naming A (where k_P was never written) → exists false
+#      43  B: set_worker(k_S, s_S), B reads s_S back. From A,
+#          get_public_cross(k_S) naming B by name and by uuid → no value, the
+#          refusal saying the record is not public (or exists false; any
+#          other error fails). Judged only once 42's read by name returned v_P,
+#          so a dead door cannot pass it. With PSQL_CMD: B's two rows (mode,
+#          bytes, updated_at) are the same before and after A's reads
 #
 # Needs: OWNER (owns the projects, first caller) and CALLER2, each with its key
 # in the legacy keychain ~/.near-credentials/testnet/<acct>.json; PSQL_CMD (a
-# command taking one SELECT on the coordinator DB) — V and D read storage_data;
-# the `outlayer` CLI logged in on testnet (pays the FastFS uploads); near,
-# outlayer, jq, curl, shasum, cargo + wasm-tools (the build). The RPC is keyed
-# through tests/lib/rpc.sh. COORD_SSH (from .env.nodes) and
-# COORD_CONTAINER (default outlayer-testnet-api-coordinator-1): the coordinator log
-# V reads; unreadable → that half SKIPS, loudly.
+# command taking one SELECT on the coordinator DB) — V and D read storage_data
+# and cannot run without it; X's row checks SKIP without it; the `outlayer`
+# CLI logged in on testnet (pays the FastFS uploads); near, outlayer, jq, curl,
+# shasum, cargo (target wasm32-wasip2) + wasm-tools (the builds). The RPC is
+# keyed through tests/lib/rpc.sh. COORD_SSH (from .env.nodes) and
+# COORD_CONTAINER (default outlayer-testnet-api-coordinator-1): the coordinator
+# log V reads; unreadable → that half SKIPS, loudly.
 #
-# Money: four FastFS uploads (~300 KB each), three projects (A and B stay for
-# the next run; D's is deleted, its storage deposit refunded), five versions,
-# ~30 on-chain runs at $DEPOSIT (the unused part refunded).
+# Money: five FastFS uploads (~300 KB each; test-storage-ark only when X
+# runs), three projects (A and B stay for the next run; D's is deleted, its
+# storage deposit refunded), seven versions (test-storage-ark is added to A
+# and B once per build), ~42 on-chain runs at $DEPOSIT (the unused part
+# refunded; X's share is 12).
 #
-# Env: ONLY=V,M,D (a subset), DEPOSIT (default 0.1 NEAR).
+# Env: ONLY=V,M,D,X (a subset), DEPOSIT (default 0.1 NEAR), NAME_A, NAME_B
+# (the two projects, defaults storage-scope-a / storage-scope-b),
+# CARGO_TARGET_DIR (where cargo puts test-storage-ark's build, if set).
 #
 # Run:
 #   OWNER=you.testnet CALLER2=friend.testnet PSQL_CMD=… ./tests/storage_scope_e2e.sh            # dry run
@@ -62,6 +83,9 @@ COORD_CONTAINER="${COORD_CONTAINER:-outlayer-testnet-api-coordinator-1}"
 PROBE_DIR="$REPO_ROOT/wasi-examples/signing-key-probe"
 VARIANTS="$PROBE_DIR/target/variants"
 BUILDS="encryption-storage encryption-storage-pred project-misspelled"
+ARK_DIR="$REPO_ROOT/wasi-examples/test-storage-ark"
+ARK_TARGET="${CARGO_TARGET_DIR:-target}"; [[ "$ARK_TARGET" == /* ]] || ARK_TARGET="$ARK_DIR/$ARK_TARGET"
+ARK_WASM="$ARK_TARGET/wasm32-wasip2/release/test-storage-ark.wasm"
 RUN_START=$(date +%s)
 TAG="scope-$RUN_START"
 export OUTLAYER_NETWORK="$NETWORK"
@@ -88,6 +112,7 @@ version_on_chain() { # version_on_chain <project_id> <version_key> — the sourc
 sha_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
 hex_of() { printf '%s' "$1" | xxd -p | tr -d '\n'; }
 key_hash() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
+rnd() { head -c 12 /dev/urandom | xxd -p | tr -d '\n'; }
 
 # Per-build values in plain variables (bash 3.2): `var_name hash project-misspelled` → H_project_misspelled.
 var_name() { printf '%s_%s' "$( [[ $1 == hash ]] && echo H || echo U )" "${2//-/_}"; }
@@ -131,6 +156,12 @@ out_field() { jq -r "$1 | if . == null then \"\" else tostring end" <<<"$RUN_OUT
 ran_ok() { # ran_ok <row> — 0 when the run happened and the probe answered ok
   if [[ "$RUN_OK" != "true" ]]; then fail "$1 — the run did not happen ($RUN_OK): $(head -c 300 <<<"$RUN_ERR")"; return 1; fi
   if [[ "$(out_field .status)" != "ok" ]]; then fail "$1 — the probe answered $(out_field .status): $(out_field .message | head -c 300)"; return 1; fi
+  return 0
+}
+# test-storage-ark answers {success, value, exists, error}, not signing-key-probe's status.
+ark_ok() { # ark_ok <row> — 0 when the run happened and test-storage-ark answered success
+  if [[ "$RUN_OK" != "true" ]]; then fail "$1 — the run did not happen ($RUN_OK): $(head -c 300 <<<"$RUN_ERR")"; return 1; fi
+  if [[ "$(out_field .success)" != true ]]; then fail "$1 — the probe answered: $(out_field .error | head -c 300)"; return 1; fi
   return 0
 }
 
@@ -177,8 +208,13 @@ done
 for acct in "$OWNER" "$CALLER2"; do
   [[ -f "$HOME/.near-credentials/$NETWORK/$acct.json" ]] || { echo "✗ no key in ~/.near-credentials/$NETWORK for $acct" >&2; exit 1; }
 done
-if ! sql_alive; then
+SQL_OK=false
+if sql_alive; then
+  SQL_OK=true
+elif want V || want D; then
   echo "✗ PSQL_CMD unset or not answering: V and D judge storage_data rows and cannot run without it" >&2; exit 1
+else
+  warn "PSQL_CMD unset or not answering: X's storage_data checks will SKIP"
 fi
 if ssh -o ConnectTimeout=15 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none "$COORD_SSH" \
      "docker inspect -f '{{.State.Running}}' $COORD_CONTAINER" 2>/dev/null | grep -q true; then
@@ -191,6 +227,10 @@ if [[ "$APPLY" != true ]]; then
   log "dry run — nothing is built, uploaded, published or run"
   sed -n '3,/^$/p' "$0" >&2
   for n in "$NAME_A" "$NAME_B"; do note "$OWNER/$n: $( [[ -n "$(uuid_of "$OWNER/$n")" ]] && echo on chain || echo 'not on chain yet')"; done
+  if want X; then
+    [[ -f "$ARK_WASM" ]] && note "X test-storage-ark: built, sha256 $(sha_of "$ARK_WASM") (--apply builds it again)" \
+      || note "X test-storage-ark: not built at $ARK_WASM (--apply builds it)"
+  fi
   echo "  Pass --apply to run." >&2
   exit 0
 fi
@@ -206,6 +246,17 @@ for b in $BUILDS; do
   note "$b sha256 $(get_for hash "$b") at $url"
 done
 W_B=$(get_for hash encryption-storage); W_P=$(get_for hash encryption-storage-pred); W_M=$(get_for hash project-misspelled)
+W_S=""
+if want X; then
+  # build.sh's own cargo command; build.sh itself lists target/ and fails under a CARGO_TARGET_DIR.
+  (cd "$ARK_DIR" && cargo build --target wasm32-wasip2 --release --quiet) || { echo "✗ the test-storage-ark build failed" >&2; exit 1; }
+  [[ -f "$ARK_WASM" ]] || { echo "✗ the test-storage-ark build left no $ARK_WASM" >&2; exit 1; }
+  set_for hash storage-ark "$(sha_of "$ARK_WASM")"
+  url=$(fastfs_upload "$ARK_WASM" "$(get_for hash storage-ark)") || { echo "✗ upload of test-storage-ark never served its bytes" >&2; exit 1; }
+  set_for url storage-ark "$url"
+  W_S=$(get_for hash storage-ark)
+  note "test-storage-ark sha256 $W_S at $url"
+fi
 
 # ── V version-addressed storage, scoped to the calling project ─────────────
 
@@ -327,6 +378,117 @@ if want D; then
     fi
   else
     fail "D delete_project failed: $(why_of "$out")"
+  fi
+fi
+
+# ── X the @worker cell: own encrypted record, cross-project public read ─────
+
+if want X; then
+  log "X @worker storage on test-storage-ark (${W_S:0:12}): A's encrypted cell, B's public and encrypted records read from A"
+  ensure_project "$NAME_B" encryption-storage storage-ark
+  ensure_project "$NAME_A" encryption-storage storage-ark
+  PB="$OWNER/$NAME_B"; PA="$OWNER/$NAME_A"
+  UB=$(uuid_of "$PB"); UA=$(uuid_of "$PA")
+  for p in "$PA" "$PB"; do
+    [[ "$(version_on_chain "$p" "$W_S")" == WasmUrl ]] && pass "X test-storage-ark (${W_S:0:12}) is a version of $p" \
+      || fail "X test-storage-ark (${W_S:0:12}) is not a version of $p"
+  done
+  note "X A = $PA ($UA), B = $PB ($UB)"
+  ark() { run "$1" "$2" "$W_S" "$3"; } # ark <signer> <project_id> <input-json>
+  XA_K="$TAG/x-own"; XA_V="own-$(rnd)"
+  XP_K="$TAG/x-public"; XP_V="public-$(rnd)"
+  XS_K="$TAG/x-secret"; XS_V="secret-$(rnd)"
+  XA_H=$(key_hash "$XA_K"); XP_H=$(key_hash "$XP_K"); XS_H=$(key_hash "$XS_K")
+
+  # B's records, and B's own reads of them: the records exist and B's door answers.
+  B_DOOR=false
+  ark "$OWNER" "$PB" "$(jq -nc --arg k "$XP_K" --arg v "$XP_V" '{command:"set_public",key:$k,value:$v}')"
+  ark_ok "X B set_public" && pass "X B wrote the public record $XP_K"
+  ark "$OWNER" "$PB" "$(jq -nc --arg k "$XS_K" --arg v "$XS_V" '{command:"set_worker",key:$k,value:$v}')"
+  ark_ok "X B set_worker" && pass "X B wrote the encrypted record $XS_K"
+  ark "$OWNER" "$PB" "$(jq -nc --arg k "$XP_K" '{command:"get_worker",key:$k}')"
+  ark_ok "X B reads its public record" && { [[ "$(out_field .value)" == "$XP_V" ]] \
+    && pass "X B reads its public record back" || fail "X B's public record reads '$(out_field .value)', not the value written"; }
+  ark "$OWNER" "$PB" "$(jq -nc --arg k "$XS_K" '{command:"get_worker",key:$k}')"
+  ark_ok "X B reads its encrypted record" && { [[ "$(out_field .exists)/$(out_field .value)" == "true/$XS_V" ]] \
+    && { pass "X B reads its encrypted record back"; B_DOOR=true; } \
+    || fail "X B's encrypted record reads exists=$(out_field .exists) '$(out_field .value | head -c 80)', not the value written"; }
+
+  # B's two rows as they stand before any read from A.
+  b_rows() { sql "SELECT string_agg(key_hash||':'||is_encrypted::text||':'||md5(encrypted_value)||':'||updated_at::text, ',' ORDER BY key_hash) FROM storage_data WHERE project_uuid='$UB' AND account_id='@worker' AND key_hash IN ('$XP_H','$XS_H')"; }
+  rows_before=""; [[ "$SQL_OK" == true ]] && rows_before=$(b_rows)
+
+  # 39: A's own encrypted cell on the build this run published.
+  ark "$OWNER" "$PA" "$(jq -nc --arg k "$XA_K" --arg v "$XA_V" '{command:"set_worker",key:$k,value:$v}')"
+  ark_ok "X 39 A set_worker" && pass "X 39 A wrote the encrypted record $XA_K"
+  ark "$OWNER" "$PA" "$(jq -nc --arg k "$XA_K" '{command:"get_worker",key:$k}')"
+  ark_ok "X 39 A get_worker" && { [[ "$(out_field .exists)/$(out_field .value)" == "true/$XA_V" ]] \
+    && pass "X 39 A's get_worker returns the bytes A wrote" \
+    || fail "X 39 A's get_worker reads exists=$(out_field .exists) '$(out_field .value | head -c 80)', not the value written"; }
+  if [[ "$B_DOOR" == true ]]; then
+    ark "$OWNER" "$PB" "$(jq -nc --arg k "$XA_K" '{command:"get_worker",key:$k}')"
+    ark_ok "X 39 B get_worker of A's key" && { [[ "$(out_field .exists)" == false && -z "$(out_field .value)" ]] \
+      && pass "X 39 from B, get_worker of A's key → nothing" \
+      || fail "X 39 from B, get_worker of A's key → exists=$(out_field .exists) '$(out_field .value | head -c 80)'"; }
+  else
+    fail "X 39 B's reach into A not judged: B's own get_worker did not answer its record"
+  fi
+
+  # 42: B's public record from A, by name and by uuid; naming A finds nothing.
+  CROSS_DOOR=false
+  ark "$OWNER" "$PA" "$(jq -nc --arg k "$XP_K" --arg p "$PB" '{command:"get_public_cross",key:$k,project:$p}')"
+  ark_ok "X 42 A reads B's public record by name" && { [[ "$(out_field .exists)/$(out_field .value)" == "true/$XP_V" ]] \
+    && { pass "X 42 from A, get_public_cross naming $PB → B's public value"; CROSS_DOOR=true; } \
+    || fail "X 42 from A naming $PB → exists=$(out_field .exists) '$(out_field .value | head -c 80)', not B's value"; }
+  if [[ -n "$UB" ]]; then
+    ark "$OWNER" "$PA" "$(jq -nc --arg k "$XP_K" --arg p "$UB" '{command:"get_public_cross",key:$k,project:$p}')"
+    ark_ok "X 42 A reads B's public record by uuid" && { [[ "$(out_field .exists)/$(out_field .value)" == "true/$XP_V" ]] \
+      && pass "X 42 from A, get_public_cross naming $UB → B's public value" \
+      || fail "X 42 from A naming $UB → exists=$(out_field .exists) '$(out_field .value | head -c 80)', not B's value"; }
+  else
+    fail "X 42 B's uuid could not be read from the contract (get_project $PB)"
+  fi
+  ark "$OWNER" "$PA" "$(jq -nc --arg k "$XP_K" --arg p "$PA" '{command:"get_public_cross",key:$k,project:$p}')"
+  ark_ok "X 42 A reads the key naming A" && { [[ "$(out_field .exists)" == false && -z "$(out_field .value)" ]] \
+    && pass "X 42 naming $PA (the key was never written there) → exists false" \
+    || fail "X 42 naming $PA → exists=$(out_field .exists) '$(out_field .value | head -c 80)'"; }
+
+  # 43: B's encrypted record from A returns nothing, by name and by uuid.
+  if [[ "$CROSS_DOOR" != true ]]; then
+    fail "X 43 not judged: the cross-project read did not return B's public record, so a refusal would prove nothing"
+  elif [[ "$B_DOOR" != true ]]; then
+    fail "X 43 not judged: B's encrypted record was not read back by B, so its absence from A would prove nothing"
+  else
+    for p in "$PB" "$UB"; do
+      [[ -n "$p" ]] || continue
+      ark "$OWNER" "$PA" "$(jq -nc --arg k "$XS_K" --arg p "$p" '{command:"get_public_cross",key:$k,project:$p}')"
+      if [[ "$RUN_OK" != true ]]; then
+        fail "X 43 naming $p — the run did not happen ($RUN_OK): $(head -c 300 <<<"$RUN_ERR")"
+      elif [[ -n "$(out_field .value)" || "$(out_field .exists)" == true ]]; then
+        fail "X 43 from A, get_public_cross of B's encrypted record naming $p RETURNED: exists=$(out_field .exists) '$(out_field .value | head -c 80)'"
+      elif [[ "$(out_field .success)" == false && "$(out_field .error)" == *"is not public (encrypted)"* ]]; then
+        pass "X 43 from A, B's encrypted record naming $p → nothing, refused: $(out_field .error | head -c 160)"
+      elif [[ "$(out_field .success)" == true && "$(out_field .exists)" == false ]]; then
+        pass "X 43 from A, B's encrypted record naming $p → nothing (exists false)"
+      else
+        fail "X 43 naming $p — an error that is not the encrypted-record refusal: $(out_field .error | head -c 300)"
+      fi
+    done
+  fi
+
+  if [[ "$SQL_OK" == true ]]; then
+    row=$(sql_row "SELECT is_encrypted::text||'|'||wasm_hash||'|'||(position(convert_to('$XA_V','UTF8') in encrypted_value) > 0)::text FROM storage_data WHERE project_uuid='$UA' AND account_id='@worker' AND key_hash='$XA_H'" 5)
+    [[ "$row" == "true|$W_S|false" ]] && pass "X 39 storage_data: A's row is encrypted, under ${W_S:0:12}, without the plaintext" \
+      || fail "X 39 A's @worker row: '$row' (want true|$W_S|false)"
+    row=$(sql "SELECT is_encrypted::text||'|'||(encrypted_value = convert_to('$XP_V','UTF8'))::text FROM storage_data WHERE project_uuid='$UB' AND account_id='@worker' AND key_hash='$XP_H'")
+    [[ "$row" == "false|true" ]] && pass "X 42 storage_data: B's public row holds the value in the clear" || fail "X 42 B's public row: '$row' (want false|true)"
+    row=$(sql "SELECT is_encrypted::text||'|'||(position(convert_to('$XS_V','UTF8') in encrypted_value) > 0)::text FROM storage_data WHERE project_uuid='$UB' AND account_id='@worker' AND key_hash='$XS_H'")
+    [[ "$row" == "true|false" ]] && pass "X 43 storage_data: B's encrypted row is encrypted, without the plaintext" || fail "X 43 B's encrypted row: '$row' (want true|false)"
+    rows_after=$(b_rows)
+    [[ -n "$rows_before" && "$rows_after" == "$rows_before" ]] && pass "X 43 B's two @worker rows unchanged by A's reads" \
+      || fail "X 43 B's @worker rows: '$rows_before' before A's reads, '$rows_after' after"
+  else
+    skip "X storage_data rows of A and B — PSQL_CMD unset or not answering"
   fi
 fi
 

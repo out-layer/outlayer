@@ -189,6 +189,39 @@ registration go in one order, and nothing in the code bridges a wrong one:
 Between 1 and 3 no keystore of the previous release can register again: a restart of one stays
 down until it is replaced by the new release. Do not restart keystores in that window.
 
+## Order: the wallet contract builds keystores sign for
+
+A keystore with on-chain custody reads `get_approved_wallet_contracts` from the DAO on every
+request that prepares or relays an operation of a wallet contract or runs a program as one, and
+nothing in it bridges a DAO that has no such method:
+
+1. **The DAO first**: the release that carries `ApproveWalletContract`. No migration: the list
+   is a collection under its own prefix and starts empty.
+2. **The build of the wallet contract, by vote**: `ApproveWalletContract { code_hash }` with the
+   code hash of the published global contract; on mainnet it waits out the delay.
+3. **Then the keystores** of the release that reads the list.
+
+Until 2 has executed, every request about a wallet contract is refused with "the account does not run an approved
+build of the wallet contract"; wallets in TEE custody are not touched by any of it.
+
+## Order: what an owner is told before a wallet contract serves without a policy
+
+A wallet contract of a wallet with no policy is judged by the default policy, as the wallet's own
+key is: everything a wallet contract does is allowed until the owner stores a policy. The owner
+has to read that before funding the contract, so what says it goes out first:
+
+1. **The dashboard and the skills**: the setup page's ready screen ("set what it may do before
+   you send funds"), the on-chain custody page of the docs, the agent's skill.
+2. **Then the keystores and the coordinator**, in either order. A keystore of this release
+   behind a coordinator of the previous one, or the reverse, refuses a wallet with no policy as
+   before: one of the two still does.
+
+`customer-recovery` of this release takes no secret on a command line and prints none: the master
+is written to `--master-file`, a generated key to `--key-file`, derived keys to `--keys-file`,
+and a private key is read from the environment. Its binary and `docs/OWNER_EXIT.md`,
+`docs/LEAVING_OUTLAYER.md` are published together; a command copied from the earlier pages is
+refused by the new binary with the name of the flag that is gone.
+
 ## If it fails
 
 The deploy, the new code's `migrate()` and `gov_health()` are one atomic batch: when any of them

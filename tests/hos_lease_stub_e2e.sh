@@ -318,7 +318,7 @@ send_capturing_headers() {
   throttle
   hdr=$(mktemp -t hos_hdr.XXXXXX); out=$(mktemp -t hos_body.XXXXXX)
   HTTP=$(curl -sS -o "$out" -D "$hdr" -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/call" \
-    -H "$(AUTH_FOR "$SEED_S")" -H 'Content-Type: application/json' --max-time 90 \
+    -H @<(AUTH_FOR "$SEED_S") -H 'Content-Type: application/json' --max-time 90 \
     -d "$(jq -nc --arg r "$STUB" --arg a "$(b64 "$env")" \
         '{receiver_id:$r, method_name:"w_execute_extension", args_base64:$a, deposit:"1", gas:"90000000000000"}')" 2>/dev/null)
   BODY=$(tr -d '\n' < "$out"); CHAIN_HDRS=$(cat "$hdr")

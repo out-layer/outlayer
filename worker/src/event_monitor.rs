@@ -130,8 +130,7 @@ pub struct SubscriptionPurchasedEvent {
     pub paid_usd: String,
     pub payer: String,
     /// The receipt that carried the payment, filled in from the block rather
-    /// than the log. It is what stops a redelivery granting a second
-    /// allowance, so an event without one is not relayed at all.
+    /// than the log: for the log line of the relay.
     #[serde(default)]
     pub receipt_id: Option<String>,
 }
@@ -713,7 +712,7 @@ fn relay_decision(event: &ContractEvent, delivery: Delivery, age: Age) -> Relay 
             Delivery::InOrder => Relay::WalletStateAtBlock,
             Delivery::OutOfOrder => Relay::WalletStateAtFinal,
         },
-        // Keyed by receipt; the allowance adds and the expiry extends.
+        // Granted as the contract recorded the sale, once per sale.
         ContractEvent::SubscriptionPurchased(_) => Relay::AsIs,
         // The coordinator confirms the deletion on the contract; a uuid is
         // never reused.
@@ -2646,33 +2645,21 @@ impl EventMonitor {
     /// worth is the coordinator's, read from its own table. Relayed rather than
     /// applied here because the allowance lives in its database, not on chain.
     ///
-    /// An event with no receipt id is NOT relayed. The receipt is what makes
-    /// the grant idempotent, and a relay without one would grant again on every
-    /// redelivery.
+    /// The relay names the key and the sale; the coordinator grants it as
+    /// the contract recorded it (`get_subscription_purchases`), once per sale,
+    /// whoever relays it how often.
     async fn handle_subscription_purchased(&self, event: SubscriptionPurchasedEvent) -> Result<()> {
-        let Some(receipt_id) = event.receipt_id.clone() else {
-            anyhow::bail!(
-                "SubscriptionPurchased without a receipt id (owner={} nonce={}): not relaying, \
-                 because the receipt is what stops the allowance being granted twice",
-                event.owner,
-                event.nonce
-            );
-        };
-
         info!(
             "💳 Processing SubscriptionPurchased: owner={} nonce={} plan={} paid={} receipt={}",
-            event.owner, event.nonce, event.plan, event.paid_usd, receipt_id
+            event.owner,
+            event.nonce,
+            event.plan,
+            event.paid_usd,
+            event.receipt_id.as_deref().unwrap_or("-")
         );
 
         self.api_client
-            .notify_subscription_purchased(
-                &receipt_id,
-                &event.owner,
-                event.nonce,
-                event.plan,
-                &event.paid_usd,
-                &event.payer,
-            )
+            .notify_subscription_purchased(&event.owner, event.nonce, event.plan, &event.paid_usd, &event.payer)
             .await
     }
 
@@ -2950,7 +2937,7 @@ fn receipt_mismatch(request: &RequestData, event: &ExecutionRequestedEvent) -> O
 }
 
 /// The project a pending request runs, from its `execution_source`.
-fn pending_project_id(pending: &Value) -> Option<&str> {
+pub(crate) fn pending_project_id(pending: &Value) -> Option<&str> {
     pending
         .get("execution_source")?
         .get("Project")?
@@ -3019,6 +3006,73 @@ fn pending_request_mismatch(
             "it names project_uuid {:?} but the request runs in {:?}",
             event_uuid, project_uuid_on_chain
         ));
+    }
+    None
+}
+
+/// Why a task from the queue that stands for a request from the chain is not
+/// the request the contract holds pending under its id, or `None`. `pending` is
+/// `get_request(request_id)`. What the run is decided by and what the contract
+/// is answered with is held to the contract's copy: the code, the input, the
+/// secrets row, the limits, the output format, the developer's payment and the
+/// project. Who the run is for is not compared here: the keystore takes it from
+/// the job's ticket, which the coordinator issues from the chain.
+pub fn chain_task_mismatch(task: &crate::api_client::ExecutionRequest, pending: &Value) -> Option<String> {
+    use crate::api_client::{ResourceLimits as ApiLimits, ResponseFormat, SecretsReference};
+    let field = |k: &str| -> Value { pending.get(k).cloned().unwrap_or(Value::Null) };
+
+    if field("request_id").as_u64() != Some(task.request_id) {
+        return Some("its request_id is not the pending request's".to_string());
+    }
+    let pending_data_id: Option<Vec<u8>> = serde_json::from_value(field("data_id")).ok();
+    if pending_data_id.is_none() || hex::decode(&task.data_id).ok() != pending_data_id {
+        return Some("its data_id is not the pending request's".to_string());
+    }
+    let chain_code = match serde_json::from_value::<CodeSource>(field("resolved_source")) {
+        Ok(code) => code.to_api_code_source().normalize(),
+        Err(_) => return Some("the pending request's code does not parse".to_string()),
+    };
+    if task.code_source.clone().map(|c| c.normalize()) != Some(chain_code) {
+        return Some("its code_source is not the pending request's".to_string());
+    }
+    if task.input_data != field("input_data").as_str().unwrap_or("") {
+        return Some("its input_data is not the pending request's".to_string());
+    }
+    let refs = |r: Option<&SecretsReference>| r.map(|r| (r.account_id.clone(), r.profile.clone()));
+    let pending_ref: Option<SecretsReference> = match serde_json::from_value(field("secrets_ref")) {
+        Ok(r) => r,
+        Err(_) => return Some("the pending request's secrets_ref does not parse".to_string()),
+    };
+    if refs(task.secrets_ref.as_ref()) != refs(pending_ref.as_ref())
+        || task.secrets_refs.as_ref().is_some_and(|rows| rows.iter().any(|row| refs(Some(row)) != refs(pending_ref.as_ref())))
+    {
+        return Some("its secrets_ref is not the pending request's".to_string());
+    }
+    let format_of = |f: &ResponseFormat| serde_json::to_value(f).ok();
+    match serde_json::from_value::<ResponseFormat>(field("response_format")) {
+        Ok(f) if format_of(&f) == format_of(&task.response_format) => {}
+        _ => return Some("its response_format is not the pending request's".to_string()),
+    }
+    match serde_json::from_value::<ApiLimits>(field("resource_limits")) {
+        Ok(l) if (l.max_instructions, l.max_memory_mb, l.max_execution_seconds)
+            == (task.resource_limits.max_instructions, task.resource_limits.max_memory_mb, task.resource_limits.max_execution_seconds) => {}
+        _ => return Some("its resource_limits are not the pending request's".to_string()),
+    }
+    // `attached_usd` is a number on the request and a decimal string on the task.
+    let pending_usd = match field("attached_usd") {
+        Value::Number(n) => n.to_string().parse::<u128>().ok(),
+        Value::String(s) => s.parse::<u128>().ok(),
+        _ => None,
+    };
+    let task_usd = match task.attached_usd.as_deref() {
+        None | Some("") => Some(0),
+        Some(s) => s.parse::<u128>().ok(),
+    };
+    if pending_usd.is_none() || pending_usd != task_usd {
+        return Some("its attached_usd is not the pending request's".to_string());
+    }
+    if task.project_id.as_deref() != pending_project_id(pending) {
+        return Some("its project_id is not the pending request's".to_string());
     }
     None
 }
@@ -3443,6 +3497,114 @@ mod tests {
                 pending_request_mismatch(&forged, &DATA_ID, &pending, uuid).is_some(),
                 "accepted {key}={value}"
             );
+        }
+    }
+
+    /// The task the relay queues for a genuine event, as the executor pops it.
+    fn queued_task(raw: &Value) -> crate::api_client::ExecutionRequest {
+        let request: RequestData = serde_json::from_value(raw.clone()).unwrap();
+        serde_json::from_value(serde_json::json!({
+            "request_id": request.request_id,
+            "data_id": hex::encode(DATA_ID),
+            "code_source": request.code_source.to_api_code_source(),
+            "resource_limits": request.resource_limits,
+            "input_data": request.input_data,
+            "secrets_ref": request.secrets_ref,
+            "response_format": request.response_format,
+            "user_account_id": request.sender_id,
+            "attached_usd": request.attached_usd,
+            "project_uuid": request.project_uuid,
+            "project_id": request.project_id,
+        }))
+        .unwrap()
+    }
+
+    /// A task from the chain is run only as the contract holds the request:
+    /// the relay's own task matches, and a task that differs in anything the
+    /// run or its answer is decided by does not.
+    #[test]
+    fn a_queued_task_is_held_to_the_pending_request() {
+        let (raw, pending) = genuine();
+        let task = queued_task(&raw);
+        assert_eq!(chain_task_mismatch(&task, &pending), None);
+
+        // As `complete_job` re-queues it after a preparation: the same row twice, a zero payment as no value.
+        let mut requeued = task.clone();
+        requeued.secrets_refs = requeued.secrets_ref.clone().map(|r| vec![r]);
+        let mut free = pending.clone();
+        free["attached_usd"] = serde_json::json!(0);
+        requeued.attached_usd = None;
+        assert_eq!(chain_task_mismatch(&requeued, &free), None);
+
+        // A repository the caller wrote `owner/repo`: the coordinator queues it in full.
+        let mut short = pending.clone();
+        short["resolved_source"] = serde_json::json!({"GitHub": {"repo": "alice/app", "commit": "main", "build_target": null}});
+        assert_eq!(chain_task_mismatch(&task, &short), None);
+
+        let other_code = || crate::api_client::CodeSource::GitHub {
+            repo: "https://github.com/eve/app".into(),
+            commit: "main".into(),
+            build_target: "wasm32-wasi".into(),
+        };
+        let other_row = || crate::api_client::SecretsReference { profile: "default".into(), account_id: "bob.near".into() };
+        let forgeries: Vec<(&str, Box<dyn Fn(&mut crate::api_client::ExecutionRequest)>)> = vec![
+            ("request_id", Box::new(|t| t.request_id = 6)),
+            ("data_id", Box::new(|t| t.data_id = hex::encode([8u8; 32]))),
+            ("data_id not hex", Box::new(|t| t.data_id = "zz".into())),
+            ("code", Box::new(move |t| t.code_source = Some(other_code()))),
+            ("no code", Box::new(|t| t.code_source = None)),
+            ("commit", Box::new(|t| {
+                if let Some(crate::api_client::CodeSource::GitHub { commit, .. }) = t.code_source.as_mut() {
+                    *commit = "0123abc".into();
+                }
+            })),
+            ("input", Box::new(|t| t.input_data = "{\"x\":2}".into())),
+            ("no input", Box::new(|t| t.input_data = String::new())),
+            ("secrets row", Box::new(move |t| t.secrets_ref = Some(other_row()))),
+            ("no secrets row", Box::new(|t| t.secrets_ref = None)),
+            ("another row in the list", Box::new(move |t| t.secrets_refs = Some(vec![other_row()]))),
+            ("format", Box::new(|t| t.response_format = crate::api_client::ResponseFormat::Json)),
+            ("instructions", Box::new(|t| t.resource_limits.max_instructions += 1)),
+            ("memory", Box::new(|t| t.resource_limits.max_memory_mb += 1)),
+            ("seconds", Box::new(|t| t.resource_limits.max_execution_seconds += 1)),
+            ("payment", Box::new(|t| t.attached_usd = Some("1".into()))),
+            ("no payment", Box::new(|t| t.attached_usd = None)),
+            ("project", Box::new(|t| t.project_id = Some("bob.near/app".into()))),
+            ("no project", Box::new(|t| t.project_id = None)),
+        ];
+        for (what, forge) in forgeries {
+            let mut forged = task.clone();
+            forge(&mut forged);
+            assert!(chain_task_mismatch(&forged, &pending).is_some(), "accepted a task with another {what}");
+        }
+
+        // Two requests as testnet's contract wrote them: the event the relay
+        // reads and `get_request` at the receipt's block, one with code given
+        // inline and one through a project.
+        for fixture in [
+            include_str!("testdata/testnet_request_wasm_url.json"),
+            include_str!("testdata/testnet_request_project.json"),
+        ] {
+            let fixture: Value = serde_json::from_str(fixture).unwrap();
+            let raw: Value = serde_json::from_str(fixture["event"]["request_data"].as_str().unwrap()).unwrap();
+            let data_id: Vec<u8> = serde_json::from_value(fixture["pending"]["data_id"].clone()).unwrap();
+            let mut task = queued_task(&raw);
+            task.data_id = hex::encode(&data_id);
+            assert_eq!(pending_request_mismatch(&raw, &data_id, &fixture["pending"], raw["project_uuid"].as_str()), None);
+            assert_eq!(chain_task_mismatch(&task, &fixture["pending"]), None, "{}", fixture["source"]);
+            task.input_data.push(' ');
+            assert!(chain_task_mismatch(&task, &fixture["pending"]).is_some());
+        }
+
+        // A request the contract stores another code for, input or none.
+        for (key, value) in [
+            ("resolved_source", serde_json::json!({"WasmUrl": {"url": "https://x/a.wasm", "hash": "ab", "build_target": null}})),
+            ("input_data", Value::Null),
+            ("data_id", Value::Null),
+        ] {
+            let mut stored = pending.clone();
+            stored[key] = value.clone();
+            assert!(chain_task_mismatch(&task, &stored).is_some(), "accepted against a request with {key}={value}");
         }
     }
 

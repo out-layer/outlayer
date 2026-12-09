@@ -740,6 +740,9 @@ fi
 # do: a gift never moves the end of a key earlier, and a trial ends later than
 # the expiry warning's window. No money moves: the gift is an admin grant. Run
 # last of the rows that use wallet B: the gift converts its trial.
+# A gift tops up and never takes away: a trial that can still spend more than
+# one unit refuses it with 409, and then there is no low allowance to warn of.
+# That is the row's precondition unmet, not the warning failing — a skip.
 log "G7 a converted trial whose allowance runs low is warned at its webhook"
 hook_log() { printf 'url = "%s"\n' "$HOOK_LOG_URL" | curl -sS --max-time 20 -K - 2>/dev/null; }
 if [[ -z "${HOOK_URL:-}" || -z "${HOOK_LOG_URL:-}" ]]; then
@@ -751,7 +754,9 @@ elif [[ -z "$B_PK" ]]; then
 else
   G7_WALLET="$B_ACC:0"
   gift "$(jq -nc --arg o "$B_ACC" '{owner: $o, nonce: 0, amount_usd: "1"}')"
-  if [[ "$HTTP" != 200 || "$(j .trial_converted)" != true ]]; then
+  if [[ "$HTTP" == 409 ]]; then
+    skip "G7 wallet B's trial can still spend more than one unit, so the gift is refused (409: $(short "$BODY" 120)) and no low allowance exists to warn of — needs a trial spent down to the low-allowance threshold"
+  elif [[ "$HTTP" != 200 || "$(j .trial_converted)" != true ]]; then
     fail "G7 a gift of one minimal unit onto wallet B's trial → HTTP $HTTP: $(short)"
   else
     pass "G7 wallet B's trial is a subscription with an allowance of $(j .allowance_available_usd) minimal unit(s)"
@@ -833,7 +838,7 @@ for i in $(seq 1 70); do
 done
 note "D3 codes: $(tr ' ' '\n' <<<"$codes" | sort | uniq -c | awk '{printf "%s×%s ", $1, $2}')"
 if (( n429 == 0 )); then
-  fail "D3 70 GETs of one describe URL drew no 429"
+  fail "D3 70 GETs of one describe URL drew no 429 — an address in the coordinator's IP_RATE_LIMIT_WHITELIST is never limited; run D3 from one that is not"
 else
   [[ -z "$bad_body" ]] && pass "D3 $n429 answers were 429 with exactly \`Too many requests. Try again later.\` (no digit, no window)" \
     || fail "D3 a 429 body was not the opaque sentence: $bad_body"

@@ -21,9 +21,10 @@ Binary: `target/release/customer-recovery`.
 
 ## Run
 
-> **Never paste your full-access private key on the command line.**
-> CLI args end up in shell history and `ps` output. Pass it via the
-> `VAULT_PRIVATE_KEY` env var instead.
+> **No secret is taken on the command line or printed.** Command lines end
+> up in shell history and in `ps` output, and a terminal is logged. A private
+> key and the master are read from the environment; a key or a master the tool
+> makes is written to a new file that only you can read (mode 0600).
 
 ```bash
 export VAULT_PRIVATE_KEY="$(jq -r .private_key ~/.outlayer-recovery/vault.alice.testnet.json)"
@@ -32,6 +33,7 @@ export MPC_PUBLIC_KEY='bls12381g2:...'
 ./target/release/customer-recovery \
     --vault-id vault.alice.testnet \
     --from-chain \
+    --master-file ~/.outlayer-recovery/vault.alice.testnet.master \
     --rpc-url https://rpc.testnet.fastnear.com
 unset VAULT_PRIVATE_KEY
 ```
@@ -41,7 +43,8 @@ Inputs:
 | Flag | Source |
 |---|---|
 | `--vault-id` | Your vault sub-account |
-| `--signer-private-key` / `VAULT_PRIVATE_KEY` | The private half of the key installed by `outlayer vault finalize-recovery <vault> <new_parent_pubkey>` — typically generated with `customer-recovery generate-key` before finalize |
+| `--master-file` | Where the recovered master is written, in hex: a new file, mode 0600. A file that exists is refused before anything is sent |
+| `VAULT_PRIVATE_KEY` (environment) | The private half of the key installed by `outlayer vault finalize-recovery <vault> <new_parent_pubkey>` — typically generated with `customer-recovery generate-key` before finalize |
 | `--mpc-public-key` / `MPC_PUBLIC_KEY` | The MPC network's `bls12381g2:...` key for domain 2. Public, read it from the MPC contract: `near contract call-function as-read-only v1.signer public_key json-args '{"domain_id": 2}' network-config mainnet now` (testnet: `v1.signer-prod.testnet`) |
 | `--derivation-path` OR `--from-chain` | Either pass the path, or let the tool find it on NEARblocks (below) |
 | `--mpc-contract`, `--mpc-domain-id`, `--rpc-url` / `RPC_URL`, `--nearblocks-url` | An RPC URL that carries an API key goes in `RPC_URL`, not on the command line. Defaults are testnet: `v1.signer-prod.testnet`, `2`, `https://rpc.testnet.fastnear.com`, `https://api-testnet.nearblocks.io`. Mainnet: `v1.signer`, `2`, a mainnet RPC, `https://api.nearblocks.io` |
@@ -56,11 +59,14 @@ The vault must hold enough NEAR to prepay the call's gas: 150 TGas plus 1 yoctoN
 # === Per-vault master recovered ===
 # vault_id       = vault.alice.testnet
 # derivation_path= a3f17c…
-
-master_hex=4f8c…32 bytes hex…
+# The master is in /home/alice/.outlayer-recovery/vault.alice.testnet.master (readable by you alone). Whoever reads that file controls the wallets.
+# The other commands take it from the environment:
+export CUSTOMER_RECOVERY_MASTER="$(cat '/home/alice/.outlayer-recovery/vault.alice.testnet.master')"
 ```
 
-This is the 32-byte master the keystore-worker used: the MPC response is decrypted with a fresh ephemeral BLS12-381 key, checked with a pairing against `MPC_PUBLIC_KEY`, and HKDF-SHA256-stretched exactly as the keystore does (`keystore-worker/src/mpc_ckd.rs`).
+The master itself is never printed and is never taken on a command line: it is
+written to `--master-file`, and every command that needs it reads
+`CUSTOMER_RECOVERY_MASTER`. This is the 32-byte master the keystore-worker used: the MPC response is decrypted with a fresh ephemeral BLS12-381 key, checked with a pairing against `MPC_PUBLIC_KEY`, and HKDF-SHA256-stretched exactly as the keystore does (`keystore-worker/src/mpc_ckd.rs`).
 
 ## End-to-end runbook
 
@@ -84,21 +90,21 @@ All subcommands are local: none touches the network.
 ### `generate-key`
 
 ```bash
-customer-recovery generate-key > new-parent.json
+customer-recovery generate-key --key-file new-parent.json
 ```
 
-Emits a fresh ed25519 keypair as `{public_key, private_key}` JSON (the format `near-cli-rs` key files use) — the key to pass to `finalize_recovery`.
+Writes a fresh ed25519 keypair to `--key-file` as `{public_key, private_key}` JSON (the format `near-cli-rs` key files use): a new file, mode 0600, never one that exists. Stdout gets `{public_key, key_file}` — the public key is what `finalize_recovery` takes.
 
 ### `derive-wallet-key`
 
 ```bash
-customer-recovery derive-wallet-key \
-    --master <hex_64> \
+CUSTOMER_RECOVERY_MASTER="$(cat <master file>)" customer-recovery derive-wallet-key \
     --wallet-id <uuid> \
-    [--chain near|evm|solana|all]... [--sub-path <p>]... [--checks <n>]
+    [--chain near|evm|solana|all]... [--sub-path <p>]... [--checks <n>] \
+    [--keys-file <new file>]
 ```
 
-`--master` may come from `CUSTOMER_RECOVERY_MASTER` instead. Re-derives the keys of a custody wallet from the master it was minted under — a vault's (`POST /register {"vault_id": "..."}`) or an exited owner's generation (`owner-exit claim`).
+The master is read from `CUSTOMER_RECOVERY_MASTER`. The private keys are written to `--keys-file` alone (a new file, mode 0600); stdout gets the same document with every `private_key` left out, so without `--keys-file` the command names the addresses and writes no secret. Re-derives the keys of a custody wallet from the master it was minted under — a vault's (`POST /register {"vault_id": "..."}`) or an exited owner's generation (`owner-exit claim`).
 
 - `--chain` (repeatable): `near`; `evm`, or any EVM network name the keystore takes (`ethereum`, `base`, `hyperevm`, …) — one key for all of them; `solana` or `sol`; `all` for the three.
 - `--sub-path <p>` (repeatable): an EVM sub-key. Refused unless it matches `[a-z0-9][a-z0-9._-]{0,63}`, the keystore's rule. A connector's path is `connector.<connector_id>.<label>`: Hyperliquid's `connector.hyperliquid.trading`, Polymarket's `connector.polymarket.trading`.
@@ -146,8 +152,7 @@ Prints the deterministic `wallet_id` the coordinator assigns to a wallet created
 ### `decrypt-secret`
 
 ```bash
-customer-recovery decrypt-secret \
-    --master <hex_64> \
+CUSTOMER_RECOVERY_MASTER="$(cat <master file>)" customer-recovery decrypt-secret \
     --seed 'project:owner.near/project-name:owner.near' \
     --ciphertext-base64 'AQB...'
 ```
@@ -172,7 +177,7 @@ Plaintext is UTF-8 JSON (`{"KEY":"value", ...}`).
 
 ### Test helpers
 
-`verify-sign-message`, `sign-nep413`, `sign-api-key-claim` and `sign-bearer-near` build or check the signatures the coordinator's NEP-413 and signed-claim auth expect. The e2e suites use them; their flags are documented on each subcommand in `src/main.rs`.
+`verify-sign-message`, `sign-nep413`, `sign-api-key-claim` and `sign-bearer-near` build or check the signatures the coordinator's NEP-413 and signed-claim auth expect. The signing ones read the private key from `CUSTOMER_RECOVERY_PRIVATE_KEY`. The e2e suites use them; their flags are documented on each subcommand in `src/main.rs`.
 
 ## Reproducing your wallet addresses
 
@@ -196,7 +201,7 @@ Every wallet key the keystore serves is `HMAC-SHA256(master, seed)[..32]` used a
 import hmac, hashlib
 from nacl.signing import SigningKey
 
-master = bytes.fromhex("d24457ae...your master_hex...")
+master = bytes.fromhex(open("/path/to/master-file").read().strip())
 wallet_id = "27487fc6-b67d-4a19-a1d7-db352c0475c5"
 seed = f"wallet:{wallet_id}:near".encode()
 
@@ -237,8 +242,8 @@ An owner registered in the keystore DAO, with no vault, leaves with
 | `owner-exit status --owner <account>` | the owner's record in the DAO: generation, exit window, approvers, a pending exit |
 | `owner-exit initiate --owner <account>` | starts an exit; attaches the DAO's exit fee |
 | `owner-exit cancel --owner <account>` | drops the pending action: an exit, or a change of the approvers |
-| `owner-exit claim --owner <account> --claim-file <path>` | after the exit window: asks the DAO for the escrow key, opens the escrow, prints `master_hex=…` |
-| `owner-exit open --claim-file <path>` | reads the claim's result from the chain by the transaction hash in the claim file, opens the escrow, prints `master_hex=…` |
+| `owner-exit claim --owner <account> --claim-file <path> --master-file <path>` | after the exit window: asks the DAO for the escrow key, opens the escrow, writes the master to `--master-file` (a new file, mode 0600) |
+| `owner-exit open --claim-file <path> --master-file <path>` | reads the claim's result from the chain by the transaction hash in the claim file, opens the escrow, writes the master to `--master-file` |
 | `owner-exit wallets --owner <account> --generation <n>` | the wallets at numbered seeds, with their NEAR accounts |
 
 `--dao` (default `dao.outlayer.testnet`; mainnet `dao.outlayer.near`) and `--rpc-url`
@@ -254,7 +259,7 @@ result on chain is that answer. A claim that returned the key is not made again;
 is what opens it, through `open` — from any RPC for the first days, and from an archival
 RPC after that, since an ordinary node drops a transaction's result. A claim refuses a path where a file
 exists — it may hold the key of an earlier claim — so each claim takes a new path. When
-`claim` ends without printing a master, run `open` on its file first: a transaction whose
+`claim` ends without writing a master, run `open` on its file first: a transaction whose
 answer to the sender was lost may have gone through.
 
 The master is opened exactly as the keystore sealed it
@@ -264,7 +269,53 @@ keystore's vector.
 `sign-bearer-near --owner` builds a `Bearer near:` token for an owner's scope, and
 `sign-api-key-claim` signs `api-key:<seed>:<timestamp>:<key_hash>[:<vault_id>]`.
 
+## A wallet contract after an exit
+
+An agent with on-chain custody keeps its main balance in a wallet contract: a
+NEAR account that executes a request only under two ML-DSA-65 signatures, the
+agent's key and the wallet's TEE key. An owner who has left holds both, and
+`customer-recovery wallet-contract` acts on the wallet contract with them. It
+talks to no service and to no chain; any NEAR account sends the call it
+prints.
+
+| Command | Does |
+|---|---|
+| `wallet-contract agent-key-request --owner <account> --wallet-id <id>` | prints the NEP-413 message, recipient and nonce the owner account's own key signs; that signature is the agent's key |
+| `wallet-contract keys --owner <account> --wallet-id <id> [--build <code hash>]` | the hashes of the two public keys (`agent_key_hash`, `tee_key_hash`); `public_key`, the two hashes one after the other, equals what the wallet contract's `w_public_key` answers. `deterministic_accounts` names the `0s` address of a wallet contract of that pair on each published build of the standard (or on `--build`, base58): where it is when the setup made a new account with no key |
+| `wallet-contract request --owner <account> --wallet-id <id> --contract <account> --network mainnet\|testnet --args-file <path> --expect-public-key <128 hex> [--sign-as <account>] [--nonce <number>] <move>` | a request with both halves: writes the arguments of `w_execute_signed` to `--args-file` and prints the near-cli command that sends them from that file, signed as `--sign-as` |
+
+`<move>` is one of `--transfer-to <account> --amount <yoctoNEAR>`;
+`--call-to <account> --method <name> --args-base64 <b64> --gas <gas> --deposit <yoctoNEAR>`;
+`--intents-transfer-to <account> --token <token id> --amount <units>`;
+`--intents-withdraw-to <account> --token <NEP-141 account> --amount <units>`.
+
+The owner's master (`owner-exit claim`) is `CUSTOMER_RECOVERY_MASTER` and the
+signature over the agent-key request is `AGENT_KEY_SIGNATURE` (hex or base64),
+both in the environment. A request is valid for 540 seconds (nine minutes) from
+the moment it is made; `--nonce` defaults to the current second, which the
+wallet contract has not seen.
+
+The tool cannot tell a wrong signature from the right one: any 64 bytes make
+some agent key, and a request under it verifies against its own keys and is
+refused only on chain. So `request` takes `--expect-public-key`, the text the
+contract's `w_public_key` answers (the same as `keys` prints as `public_key`): a master or
+a signature that makes another pair stops the tool before it writes anything.
+
+NEAR Intents is not on testnet, so the two Intents moves are refused with
+`--network testnet`.
+
+The two signatures make the arguments about 14 KB, so they are never part of a
+command line: `--args-file` names a file that does not exist yet (an existing
+one is refused, not replaced), and the printed command reads it by its full
+path with `file-args`. The file holds nothing secret: it is what the chain will
+show. The command signs as `--sign-as`, any account of the owner's that can pay
+the gas; without the flag it prints `YOUR_ACCOUNT` in that place.
+
+The bytes are those of `custody-core`
+([shared-tee-helpers](https://github.com/out-layer/shared-tee-helpers)), the
+crate the enclave builds and signs with.
+
 ## Caveats
 
-- Run the tool on a host you trust — the master and derived private keys are printed to stdout. Redirect them to a 0600 file; don't pipe them into a logger or a shared terminal.
+- Run the tool on a host you trust. The master is written to `--master-file` (mode 0600) and read from `CUSTOMER_RECOVERY_MASTER`; it is never printed or taken on a command line. A generated key goes to `--key-file` and derived private keys to `--keys-file`, each mode 0600; private keys the tool signs with come from the environment. `decrypt-secret` prints the secret it opened: that is its result, so keep its output out of logs.
 - `RUST_LOG=debug` prints verbose progress. Default is INFO.

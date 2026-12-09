@@ -259,7 +259,7 @@ pub struct SecretWithVault {
 pub struct NearClient {
     /// JSON-RPC client for queries
     rpc_client: RpcClient,
-    /// Patient client for `broadcast_tx_commit`. `mark_vault_verified` / `ban_vault` are plain
+    /// Patient client for `broadcast_tx_commit`. `mark_vault_verified` / `store_escrow` are plain
     /// calls that normally land in seconds, but giving up early on a transaction that is
     /// already included reports a failure for work that succeeded — and consumes the signer
     /// nonce either way. Waiting for the real answer is strictly more informative.
@@ -745,6 +745,19 @@ impl NearClient {
         profile: &str,
         owner: &str,
     ) -> Result<SecretWithVault> {
+        self.get_secret_with_vault_at(accessor_json, profile, owner, BlockReference::latest()).await
+    }
+
+    /// [`Self::get_secret_with_vault`] as the block `at` names holds the row.
+    /// A read whose answer is signed for — a payment key's name — is made at
+    /// the final block.
+    pub async fn get_secret_with_vault_at(
+        &self,
+        accessor_json: serde_json::Value,
+        profile: &str,
+        owner: &str,
+        at: BlockReference,
+    ) -> Result<SecretWithVault> {
         let args = json!({
             "accessor": accessor_json,
             "profile": profile,
@@ -752,8 +765,9 @@ impl NearClient {
         });
 
         let response = self
-            .view_call_json(&self.contract_id.clone(), "get_secret_with_vault", args)
-            .await?;
+            .view_call_json_at(&self.contract_id.clone(), "get_secret_with_vault", args, at)
+            .await?
+            .value;
 
         // SecretWithVault { profile: Option<SecretProfile>, vault_id: Option<AccountId> }
         let profile = response
@@ -784,14 +798,23 @@ impl NearClient {
     /// Returns `None` when the account has neither — typically a
     /// not-deployed account.
     ///
-    /// The read is made at a FINAL block, and that block's hash comes back
-    /// with the answer: a caller that reads more of the same account pins
-    /// those reads to it, so that all of them see one state.
-    ///
-    /// Implementation note: the answer is read from the raw JSON-RPC
-    /// response, which carries `code_hash`, `global_contract_hash` and
-    /// `block_hash` side by side.
+    /// Implementation note: `near-primitives 0.26` predates NEP-591, so
+    /// its `AccountView` doesn't carry the `global_contract_hash` field.
+    /// We hit JSON-RPC directly with `reqwest` and parse both fields
+    /// from the raw response instead of bumping the toolchain just for
+    /// this one read.
     pub async fn view_account_code_hash(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Option<String>> {
+        self.view_account_code_hash_at_final(account_id).await.map(|(code_hash, _)| code_hash)
+    }
+
+    /// [`Self::view_account_code_hash`] with the hash of the final block the
+    /// RPC answered from: views of the account's contract made at that block
+    /// (`BlockReference::BlockId(BlockId::Hash(..))`) are answered by the
+    /// code this hash names.
+    pub async fn view_account_code_hash_at_final(
         &self,
         account_id: &AccountId,
     ) -> Result<(Option<String>, near_primitives::hash::CryptoHash)> {
@@ -824,33 +847,17 @@ impl NearClient {
         let result = resp
             .get("result")
             .with_context(|| format!("view_account({account_id}): no result field"))?;
-
-        let inline = result
-            .get("code_hash")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let global = result
-            .get("global_contract_hash")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-
-        // Inline DeployContract → code_hash holds the real WASM hash.
-        // UseGlobalContract → code_hash is the all-zeros sentinel, the
-        //                     real hash is in global_contract_hash.
-        let chosen = match (inline.as_deref(), global) {
-            (Some(s), Some(g)) if s == "11111111111111111111111111111111" => Some(g),
-            (Some(s), _) if s == "11111111111111111111111111111111" => None,
-            (Some(s), _) => Some(s.to_string()),
-            (None, g) => g,
-        };
-
         let block_hash = result
             .get("block_hash")
             .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .with_context(|| format!("view_account({account_id}): no block_hash in the answer"))?;
+            .and_then(|b58| b58.parse().ok())
+            .with_context(|| format!("view_account({account_id}): no block hash"))?;
+        let field = |name: &str| result.get(name).and_then(|v| v.as_str());
 
-        Ok((chosen, block_hash))
+        Ok((
+            shared_tee_helpers::code_hash::effective_code_hash_b58(field("code_hash"), field("global_contract_hash")),
+            block_hash,
+        ))
     }
 
     /// Fetch the typed access-key list for an account.
@@ -888,7 +895,7 @@ impl NearClient {
     /// before it reads back or answers, so a view made after it, by this
     /// client or by the coordinator, sees what it wrote.
     ///
-    /// Used by `/sign-vault-verification` (and future `/admin/ban-vault`)
+    /// Used by `/sign-vault-verification` and the owner escrow write
     /// to land a tx via the worker's approved access key on the
     /// keystore-dao contract. NOT for CKD requests — those go through
     /// `mpc_ckd::MpcCkdClient::request_*_secret`, which hand-decodes
@@ -1338,7 +1345,6 @@ mod tests {
         let api_support = include_str!("api_support.rs");
         let mpc_ckd = include_str!("mpc_ckd.rs");
         for (text, from) in [
-            (api_support, "pub(super) async fn admin_ban_vault_handler("),
             (api_support, "pub(super) async fn sign_vault_verification_handler("),
             (mpc_ckd, "async fn write_owner_escrow("),
         ] {
@@ -1362,7 +1368,7 @@ mod tests {
             assert!(lock < send && send < released, "{from}: the send runs under the lock");
             assert!(released < wait, "{from}: the lock is released before the wait for a final block");
         }
-        assert_eq!(api_support.matches(".submit_function_call(").count(), 2, "a new sender is a new row above");
+        assert_eq!(api_support.matches(".submit_function_call(").count(), 1, "a new sender is a new row above");
         assert_eq!(mpc_ckd.matches(".submit_function_call(").count(), 1, "a new sender is a new row above");
         assert!(!include_str!("api.rs").contains(".submit_function_call("));
     }

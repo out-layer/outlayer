@@ -127,6 +127,10 @@ pub enum GovAction {
     /// owner (fast path).
     ApproveCompose { compose_hash: String },
     RevokeCompose { compose_hash: String },
+    /// Approve a build of the wallet contract by its code hash: keystores sign for accounts
+    /// that run it (`wallet_contracts.rs`). Revoking one is also open to the owner (fast path).
+    ApproveWalletContract { code_hash: Base58CryptoHash },
+    RevokeWalletContract { code_hash: Base58CryptoHash },
 }
 
 impl GovAction {
@@ -144,6 +148,8 @@ impl GovAction {
             GovAction::RevokeOsImage { .. } => "revoke_os_image",
             GovAction::ApproveCompose { .. } => "approve_compose",
             GovAction::RevokeCompose { .. } => "revoke_compose",
+            GovAction::ApproveWalletContract { .. } => "approve_wallet_contract",
+            GovAction::RevokeWalletContract { .. } => "revoke_wallet_contract",
         }
     }
 }
@@ -341,6 +347,8 @@ impl KeystoreDao {
             GovAction::ApproveCompose { compose_hash } | GovAction::RevokeCompose { compose_hash } => {
                 Self::validate_compose_hash(compose_hash);
             }
+            // A code hash is 32 bytes by its type; nothing else is asked of it.
+            GovAction::ApproveWalletContract { .. } | GovAction::RevokeWalletContract { .. } => {}
             GovAction::AddMember { member } => {
                 require!(!self.dao_members.contains(member), "Already a DAO member");
             }
@@ -640,6 +648,14 @@ impl KeystoreDao {
                 env::log_str(&format!("compose_revoked {} total={}", compose_hash, v.len()));
                 PromiseOrValue::Value(true)
             }
+            GovAction::ApproveWalletContract { code_hash } => {
+                Self::approve_wallet_contract(code_hash);
+                PromiseOrValue::Value(true)
+            }
+            GovAction::RevokeWalletContract { code_hash } => {
+                Self::drop_wallet_contract(code_hash, "wallet_contract_revoked");
+                PromiseOrValue::Value(true)
+            }
             GovAction::AddMember { member } => {
                 self.dao_members.insert(&member);
                 self.apply_member_change();
@@ -679,9 +695,9 @@ impl KeystoreDao {
     /// replaces a role — `SetOwner` here, a `Call` to `set_owner`, `set_governance` or
     /// `set_operator` on a governed contract — cannot be cancelled by the owner: otherwise a lost
     /// or stolen owner key could keep itself, or a compromised operator, in place. Nor can it
-    /// cancel a revocation of a keystore build (`RevokeOsImage`, `RevokeCompose`): the owner
-    /// brakes, it never keeps a build the members are taking away. Members vote such a proposal
-    /// down, or let it expire.
+    /// cancel a revocation of a keystore build (`RevokeOsImage`, `RevokeCompose`) or of a
+    /// wallet contract build (`RevokeWalletContract`): the owner brakes, it never keeps a build
+    /// the members are taking away. Members vote such a proposal down, or let it expire.
     pub fn cancel(&mut self, proposal_id: u64) {
         self.assert_owner();
         let mut p = self.gov_get(proposal_id)
@@ -700,6 +716,10 @@ impl KeystoreDao {
         require!(
             !matches!(p.action, GovAction::RevokeOsImage { .. } | GovAction::RevokeCompose { .. }),
             "A revocation of a keystore build cannot be cancelled by the owner; members can vote it down"
+        );
+        require!(
+            !matches!(p.action, GovAction::RevokeWalletContract { .. }),
+            "A revocation of a wallet contract build cannot be cancelled by the owner; members can vote it down"
         );
         // The same for a worker build and a worker's key: the members' way to take one off when
         // the owner does not.

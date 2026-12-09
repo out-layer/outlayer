@@ -57,6 +57,14 @@ and the rules every live run follows.
 | `run_hos_suite.sh` | Every HoS Agent Connect suite, sequentially, with a coverage report |
 | `run_tests.py` | Runs suites under a pty (for keychain prompts); env from `tests/.env.tests` (gitignored): `MPC_PUBLIC_KEY`, `PARENT`, `APPROVER`, `NETWORK`; `--list`, `--group`, `--all` |
 
+`on_chain_custody_e2e.sh` drives a test agent written in JavaScript
+(`lib/custody_agent.mjs`), whose ML-DSA-65 and X-Wing come from
+`@noble/post-quantum` at the version `tests/package.json` pins. Install it from
+the lockfile, with no install script run: `npm ci --ignore-scripts` in `tests/`.
+The suite refuses to start on another version, and
+`node lib/custody_agent.mjs selftest <path to custody-core/vectors>` holds the agent to custody-core's vectors
+with no network.
+
 ## Suites by area
 
 Network is the suite's default; most take `NETWORK` / `COORDINATOR_URL`.
@@ -96,6 +104,11 @@ Stub contracts: `deputy-stub/`, `hos-status-stub/`.
 `secret_access_conditions_e2e.sh`, `secret_build_lock_e2e.sh`,
 `secret_build_lock_fresh_project_e2e.sh`, `secret_predecessor_e2e.sh`,
 `secret_predecessor_cli_e2e.sh`, `secret_prepublish_hash_e2e.sh`,
+`secret_relay_hash_e2e.sh` (a bare WasmUrl run relayed by a contract, for a
+signer who is not the row's owner), `secret_conditions_https_e2e.sh` (every
+condition kind over HTTPS, and the rows that choose which row a call reads),
+`chain_request_check_e2e.sh` (an input kept in the contract's state, a wasm
+that cannot be prepared),
 `secrets_security_e2e.sh`, `signing_keys_e2e.sh`, `encryption_keys_e2e.sh`,
 `storage_scope_e2e.sh`, `gmail_delegation_e2e.sh` — testnet.
 
@@ -128,24 +141,25 @@ and the self-cleaning sweep on stuck requests made through `proxy.wat`; ~10 min)
 `submit_keystore_registration`: what a hostile submitter sends instead, the gas of each,
 the build approved by vote and taken off by the owner, votes that name the key) — testnet.
 The same registration on the same real data, offline: `keystore-dao-contract/src/registration_tests.rs`.
+A DAO release before its `Upgrade` proposal: `keystore-dao-contract/tests/upgrade_sandbox.sh`
+upgrades the code deployed on `dao.outlayer.<net>` (read through the keyed RPC) to
+`target/near/keystore_dao_contract.wasm` on a local `nearprotocol/sandbox`, through governance,
+and checks that the state reads the same; nothing is sent to testnet or mainnet.
 
 ### Basic execution
 
 | Script | What it does |
 |---|---|
 | `e2e.sh` | One `request_execution` on `outlayer.testnet` for `out-layer/random-example`; result checked by hand |
-| `transactions.sh` | Sends the requests in `worker/test_transactions.txt` to the testnet contract |
-| `parallel_execution.sh`, `parallel_ai_execution.sh` | Concurrent requests across several workers |
+| `parallel_execution_e2e.sh` | Requests from the chain by several signers at once, each judged on its completion event and its echo |
 | `verify_jobs.sh` | Job statistics, timings, cache use and duplicate detection from the coordinator DB; `PSQL_CMD=<wrapper> ./verify_jobs.sh` |
 
-## Vault contract and monitor tests (no live stack)
+## Vault contract tests (no live stack)
 
 ```bash
 cargo test --manifest-path keystore-dao-contract/Cargo.toml --lib
 cargo test --manifest-path vault-contract/Cargo.toml --lib
 cargo test --manifest-path vault-contract/Cargo.toml --features test-timing --test integration   # near-sandbox
-cargo test --manifest-path outlayer-monitor/Cargo.toml --bins
-cargo test --manifest-path outlayer-monitor/Cargo.toml --bins --features lake-source
 cargo test --manifest-path wasi-examples/vault-checker/Cargo.toml --bins
 ```
 

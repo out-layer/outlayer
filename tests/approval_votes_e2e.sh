@@ -54,7 +54,7 @@ done
 # <signing-account>'s key.
 signed_vote() {
   local verb=$1 named=$2 signer=$3 msg nonce sig body
-  msg="$verb:$AID:$WPK:$RHASH"
+  msg="$verb:$AID:$WPK:$RHASH:$VU"
   nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   sig=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$(creds "$signer" private_key)" "$RECOVERY_BIN" sign-nep413 \
     --message "$msg" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce" | jq -r '.signature')
@@ -71,7 +71,7 @@ vote() { api - POST "/wallet/v1/$1/$AID" "$(signed_vote "$@")" >/dev/null; }
 # same, signed with an explicit key.
 vote_with() {
   local verb=$1 named=$2 sk=$3 pk=$4 msg nonce sig
-  msg="$verb:$AID:$WPK:$RHASH"
+  msg="$verb:$AID:$WPK:$RHASH:$VU"
   nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   sig=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$sk" "$RECOVERY_BIN" sign-nep413 \
     --message "$msg" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce" | jq -r '.signature')
@@ -100,7 +100,7 @@ AID=$(jq -r '.approval_id // empty' <<<"$BODY")
 RID=$(jq -r '.request_id // empty' <<<"$BODY")
 [[ -n "$AID" ]] || { echo "✗ transfer was not held for approval: HTTP $HTTP $(msg_of)" >&2; exit 1; }
 api - GET "/wallet/v1/approval/$AID" >/dev/null
-RHASH=$(jq -r '.request_hash' <<<"$BODY"); WPK=$(jq -r '.wallet_pubkey' <<<"$BODY")
+RHASH=$(jq -r '.request_hash' <<<"$BODY"); WPK=$(jq -r '.wallet_pubkey' <<<"$BODY"); VU=$(jq -r '.valid_until' <<<"$BODY")
 note "approval $AID held; request $RID"
 
 # ── V1/V2: a key that is not the named account's ────────────────────────────
@@ -197,7 +197,7 @@ if [[ -z "$AID" ]]; then
   fail "V8 transfer was not held for approval: HTTP $HTTP $(msg_of)"
 else
   api - GET "/wallet/v1/approval/$AID" >/dev/null
-  RHASH=$(jq -r '.request_hash' <<<"$BODY"); WPK=$(jq -r '.wallet_pubkey' <<<"$BODY")
+  RHASH=$(jq -r '.request_hash' <<<"$BODY"); WPK=$(jq -r '.wallet_pubkey' <<<"$BODY"); VU=$(jq -r '.valid_until' <<<"$BODY")
   vote reject "$APPROVER" "$APPROVER"
   assert_status "V8 reject accepted" 200
   [[ "$(jq -r .status <<<"$BODY")" == rejected ]] && pass "V8 the approval is rejected at once" \
@@ -219,7 +219,7 @@ if store_policy "$SEED" "$WALLET_ID" "$POLICY2"; then
     fail "V10 transfer was not held for approval: HTTP $HTTP $(msg_of)"
   else
     api - GET "/wallet/v1/approval/$AID" >/dev/null
-    RHASH=$(jq -r '.request_hash' <<<"$BODY"); WPK=$(jq -r '.wallet_pubkey' <<<"$BODY")
+    RHASH=$(jq -r '.request_hash' <<<"$BODY"); WPK=$(jq -r '.wallet_pubkey' <<<"$BODY"); VU=$(jq -r '.valid_until' <<<"$BODY")
     vote approve "$STRANGER" "$STRANGER"
     assert_status "V10 the newly added approver is accepted" 200
   fi
@@ -227,14 +227,14 @@ else
   fail "V10 the policy adding $STRANGER was not stored"
 fi
 
-# hold_transfer <label> — a new transfer held for approval; sets AID, RID, RHASH, WPK.
+# hold_transfer <label> — a new transfer held for approval; sets AID, RID, RHASH, WPK, VU.
 hold_transfer() {
   api "$SEED" POST /wallet/v1/transfer \
     "$(jq -nc --arg to "$PARENT" '{chain:"near", to:$to, amount:"1000000000000000000000"}')" >/dev/null
   AID=$(jq -r '.approval_id // empty' <<<"$BODY"); RID=$(jq -r '.request_id // empty' <<<"$BODY")
   [[ -n "$AID" ]] || { fail "$1 transfer was not held for approval: HTTP $HTTP $(msg_of)"; return 1; }
   api - GET "/wallet/v1/approval/$AID" >/dev/null
-  RHASH=$(jq -r '.request_hash' <<<"$BODY"); WPK=$(jq -r '.wallet_pubkey' <<<"$BODY")
+  RHASH=$(jq -r '.request_hash' <<<"$BODY"); WPK=$(jq -r '.wallet_pubkey' <<<"$BODY"); VU=$(jq -r '.valid_until' <<<"$BODY")
 }
 request_status() { api "$SEED" GET "/wallet/v1/requests/$RID" >/dev/null; jq -r .status <<<"$BODY"; }
 

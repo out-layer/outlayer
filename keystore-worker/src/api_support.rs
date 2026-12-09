@@ -500,6 +500,9 @@ pub struct LoadedVaultsResponse {
     /// worker accounts for two or three. Reported here rather than on the public `/health` so that reading it requires a
     /// token checked by real auth middleware, which also logs failures.
     pub tee_sessions: usize,
+    /// What the ticket door served and refused since this instance started
+    /// (`job_ticket::Counts`). A refusal other than `expired` is an attempt.
+    pub job_tickets: crate::job_ticket::CountsView,
 }
 
 /// `GET /admin/loaded-vaults` — which vaults this instance has derived a master for.
@@ -526,59 +529,8 @@ pub(super) async fn admin_loaded_vaults_handler(
         count: vaults.len(),
         vaults,
         tee_sessions,
+        job_tickets: state.ticket_counts.view(),
     }))
-}
-
-/// `POST /admin/evict-customer` request body.
-#[derive(Debug, Deserialize)]
-pub struct AdminEvictCustomerRequest {
-    /// Vault account id whose per-customer master should be dropped
-    /// from cache. Must parse as `AccountId`.
-    pub vault_id: String,
-    /// Free-form reason logged for audit visibility (e.g.
-    /// `"duplicate_mpc_call_after_init"`, `"manual_dao_ban"`). Not
-    /// validated against any whitelist — operators set the
-    /// convention.
-    pub reason: String,
-}
-
-/// `POST /admin/evict-customer` response. `ok = true` always; the
-/// endpoint is idempotent and signals no error states.
-#[derive(Debug, Serialize)]
-pub struct AdminEvictCustomerResponse {
-    pub ok: bool,
-}
-
-/// `POST /admin/ban-vault` request body.
-///
-/// Called by the race-attack monitoring service when it
-/// detects more than one MPC `request_app_private_key` call from the
-/// same vault account within the dedup window. The keystore-worker
-/// submits `keystore_dao.ban_vault(vault_id, reason)` on chain (its
-/// access key on the keystore-DAO contract is approved for this
-/// method) and ALSO evicts the per-customer master from cache so the
-/// ban takes effect within milliseconds rather than waiting for the
-/// next worker restart.
-#[derive(Debug, Deserialize)]
-pub struct AdminBanVaultRequest {
-    pub vault_id: String,
-    /// Free-form reason recorded in the on-chain `vault_banned` log
-    /// event (max 256 bytes per the contract). Operators choose the
-    /// convention; typical values:
-    /// `"duplicate_mpc_call_after_init"`,
-    /// `"manual_admin_action"`,
-    /// `"phase8_monitor_alert_<id>"`.
-    pub reason: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AdminBanVaultResponse {
-    /// Tx hash of the on-chain `ban_vault` submission. `None` if the
-    /// vault is already banned (idempotent short-circuit).
-    pub tx_hash: Option<String>,
-    /// `true` when the keystore short-circuited because
-    /// `is_vault_banned == true` already.
-    pub already_banned: bool,
 }
 
 /// `POST /sign-vault-verification` request body.
@@ -648,22 +600,42 @@ pub struct DeriveVaultTeeKeyResponse {
     pub public_key: String,
 }
 
-/// Request to encrypt plaintext data
-/// Used by workers to re-encrypt secrets after TopUp
+/// `POST /payment-key/top-up`: a payment key and what is added to it. The key's
+/// blob is read from the contract, never sent.
 #[derive(Debug, Deserialize)]
-pub struct EncryptRequest {
-    /// Seed for deriving keypair (format depends on secret type)
-    /// For Payment Key: "system:payment_key:{owner}:{nonce}"
-    pub seed: String,
-    /// Plaintext data to encrypt (base64 encoded)
-    pub plaintext_base64: String,
+pub struct PaymentKeyTopUpRequest {
+    /// The key's owner and nonce: the row `system:payment_key:{owner}:{nonce}`.
+    pub owner: String,
+    pub nonce: u32,
+    /// What is added to the balance, in minimal units. Zero for a key's creation.
+    pub amount: String,
 }
 
-/// Response with encrypted data
+/// What a top-up answers: the re-sealed blob and the key's public facts.
 #[derive(Debug, Serialize)]
-pub struct EncryptResponse {
-    /// Encrypted data (base64)
-    pub encrypted_base64: String,
+pub struct PaymentKeyTopUpResponse {
+    /// The blob with the new balance, base64. Absent when `amount` was zero:
+    /// nothing changed.
+    pub new_encrypted_data: Option<String>,
+    pub new_balance: String,
+    /// SHA-256 of the key, hex: the name the coordinator keeps the key under.
+    pub key_hash: String,
+    pub project_ids: Vec<String>,
+    pub max_per_call: Option<String>,
+    /// The keystore's statement of `key_hash` and the limits for this owner
+    /// and nonce (`payment_key::statement`). Absent from a keystore with no
+    /// registration key in the DAO.
+    pub statement: Option<PaymentKeyStatement>,
+}
+
+/// A statement's signer and signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PaymentKeyStatement {
+    /// The keystore's registration key, `ed25519:<base58>`: the key the
+    /// keystore DAO approved, which `is_keystore_approved` takes.
+    pub keystore_public_key: String,
+    /// The registration key's Ed25519 signature over the statement, in hex.
+    pub signature: String,
 }
 
 // ==================== Wallet API ====================
@@ -782,6 +754,11 @@ pub struct WalletSolanaSignResponse {
 #[derive(Debug, Deserialize)]
 pub struct WalletSignPolicyRequest {
     pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
     /// The encrypted policy blob (base64 ciphertext), NOT a pre-computed hash. The keystore
     /// DECRYPT-VALIDATES it (AEAD) before signing — a caller-supplied
     /// raw hash, or any non-ciphertext, is rejected (it would be a tx-signing oracle).
@@ -791,6 +768,11 @@ pub struct WalletSignPolicyRequest {
     /// which is what stops a signature lifted off the chain being filed by a
     /// stranger.
     pub caller: String,
+    /// The write also lifts the contract's freeze. Signed into the message and,
+    /// under a lock, into the `Op::PolicyUpdate` the approvers vote on: it is how
+    /// a locked wallet is unfrozen without unlocking it. Absent is `false`.
+    #[serde(default)]
+    pub unfreeze: bool,
     /// The current policy's approvers' votes over `Op::PolicyUpdate` — required
     /// when the policy on chain is LOCKED (`approval.locked`), ignored otherwise.
     /// Verified here against the on-chain policy; the coordinator only carries them.
@@ -882,6 +864,9 @@ pub struct WalletSignPolicyResponse {
     /// The new policy's `approval.locked`, read from the plaintext and signed;
     /// `store_wallet_policy` must be called with exactly this.
     pub locked: bool,
+    /// Whether the write lifts the contract's freeze, as signed;
+    /// `store_wallet_policy` must be called with exactly this.
+    pub unfreeze: bool,
     /// Unix seconds after which the contract refuses this signature. Signed;
     /// `store_wallet_policy` must be called with exactly this.
     pub valid_until: u64,
@@ -894,7 +879,7 @@ pub struct WalletSignPolicyResponse {
     pub request_hash: Option<String>,
 }
 
-/// A single approver's NEP-413 signature over `approve:{approval_id}:{wallet_pubkey}:{request_hash}`.
+/// A single approver's NEP-413 signature over `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`.
 #[derive(Debug, Deserialize)]
 pub struct ApproverSig {
     pub approver_id: String, // NEAR account id; must be in the wallet policy's approvers
@@ -913,21 +898,25 @@ pub struct ApprovalInfo {
     pub approval_id: String,
     /// NEP-413 `recipient` the approvers signed against; asserted == this keystore's contract.
     pub recipient: String,
-    /// YES votes — NEP-413 sigs over `approve:{approval_id}:{wallet_pubkey}:{request_hash}`.
+    /// When the approval ends (unix seconds), named in every vote's text. No
+    /// vote counts from then on, nor when it stands further ahead than an
+    /// approval lives (`contract_vote::votes_in_time`).
+    pub valid_until: u64,
+    /// YES votes — NEP-413 sigs over `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`.
     pub approvals: Vec<ApproverSig>,
-    /// NO votes (vetoes) — NEP-413 sigs over `reject:{approval_id}:{wallet_pubkey}:{request_hash}`. Any
+    /// NO votes (vetoes) — NEP-413 sigs over `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`. Any
     /// vote from a REAL policy approver (valid sig + on-chain key + in approver set)
     /// vetoes the operation; non-approver rejections are ignored. Symmetric with approvals.
     #[serde(default)]
     pub rejections: Vec<ApproverSig>,
     /// YES votes from contract-wallet approvers (accounts without keys): an
     /// `authorization` blob the approver's own contract resolves to
-    /// `approve:{approval_id}:{wallet_pubkey}:{request_hash}`. The keystore
+    /// `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`. The keystore
     /// re-resolves each on chain; the coordinator only carries them.
     #[serde(default)]
     pub contract_approvals: Vec<ContractVote>,
     /// NO votes (vetoes) from contract-wallet approvers, resolving to
-    /// `reject:{approval_id}:{wallet_pubkey}:{request_hash}`.
+    /// `reject:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`.
     #[serde(default)]
     pub contract_rejections: Vec<ContractVote>,
 }
@@ -940,6 +929,16 @@ pub struct ContractVote {
     pub approver_id: String,
     pub shape: shared_tee_helpers::contract_vote::Shape,
     pub authorization: String,
+}
+
+/// A request's `usage` as sent: absent is `None` (the stateless subset only),
+/// and anything present — `null` included — is `Some`, for
+/// `Usage::from_current_usage` to read. Plain `Option` reads `null` as absent,
+/// and `null` is exactly what a coordinator whose usage read failed sends:
+/// every velocity cap would go unchecked while its database is down, instead
+/// of refusing what it cannot measure.
+fn present_usage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// Unified wallet signing request (the single `/wallet/sign` endpoint).
@@ -967,10 +966,12 @@ pub struct WalletSignRequest {
     /// Stateful usage state (per-token daily/hourly/monthly spend + hourly_tx_count),
     /// in the coordinator's `current_usage` JSON shape. The keystore is the sole policy
     /// evaluator; the coordinator merely SUPPLIES this state (it cannot decrypt the
-    /// policy). Absent → only the stateless subset is enforced. Trusted: a compromised
+    /// policy). Absent → only the stateless subset is enforced; present, it is read as a
+    /// usage document, so `null` — what a failed read on the coordinator sends — is
+    /// counters that could not be read ([`present_usage`]). Trusted: a compromised
     /// coordinator can under-report usage, but the keystore still enforces the stateless
     /// rules + multisig independently.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_usage")]
     pub usage: Option<serde_json::Value>,
     /// Agent Connect: which binding mode the coordinator believes this wallet
     /// operates in, and — for the leased mode — the DECODER the coordinator
@@ -1067,14 +1068,16 @@ impl WalletSignResponse {
 #[derive(Debug, Deserialize)]
 pub struct WalletCheckPolicyRequest {
     pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
     pub op: shared_tee_helpers::wallet_policy::Op,
-    /// Stateful usage state (coordinator `current_usage` shape). Absent → stateless only.
-    #[serde(default)]
+    /// Stateful usage state (coordinator `current_usage` shape). Absent → stateless only;
+    /// `null` is counters that could not be read ([`present_usage`]).
+    #[serde(default, deserialize_with = "present_usage")]
     pub usage: Option<serde_json::Value>,
-    /// Optional: encrypted policy data (base64) for local/test policy override.
-    /// When provided, skips fetching from NEAR contract.
-    #[serde(default)]
-    pub encrypted_policy_data: Option<String>,
     /// See `WalletSignRequest::binding_kind`. The pre-flight check must answer
     /// what the signature would, or a caller could be told "allowed" and then
     /// refused at signing.
@@ -1096,7 +1099,7 @@ pub struct WalletCheckPolicyResponse {
     pub required_approvals: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Canonical request hash the dashboard signs (`approve:{id}:{wallet_pubkey}:{request_hash}`).
+    /// Canonical request hash the dashboard signs (`approve:{id}:{wallet_pubkey}:{request_hash}:{valid_until}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_hash: Option<String>,
     /// Narrow carve-out: the owner's event-delivery URL (NOT a secret). The rest of the
@@ -1109,6 +1112,11 @@ pub struct WalletCheckPolicyResponse {
 #[derive(Debug, Deserialize)]
 pub struct WalletEncryptPolicyRequest {
     pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
     pub policy_json: String,
 }
 
@@ -1116,6 +1124,52 @@ pub struct WalletEncryptPolicyRequest {
 #[derive(Debug, Serialize)]
 pub struct WalletEncryptPolicyResponse {
     pub encrypted_base64: String,
+    /// The registration key's statement that `encrypted_base64` encrypts
+    /// exactly the bytes of `policy_json`, for this wallet.
+    #[serde(flatten)]
+    pub statement: crate::custody::PolicyStatement,
+}
+
+/// Request to open a wallet policy: its plaintext as it was encrypted, with
+/// the keystore's statement over the pair.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletOpenPolicyRequest {
+    pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
+    /// The encrypted policy (base64), as the contract holds it.
+    pub encrypted_data: String,
+}
+
+/// The plaintext of a policy ciphertext, byte for byte, and the registration
+/// key's statement that the ciphertext encrypts those bytes for this wallet.
+#[derive(Debug, Serialize)]
+pub struct WalletOpenPolicyResponse {
+    pub policy_json: String,
+    #[serde(flatten)]
+    pub statement: crate::custody::PolicyStatement,
+}
+
+/// Request for the key one of a wallet's policies is filed under on chain.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletPolicyPubkeyRequest {
+    pub wallet_id: String,
+    /// Which of the wallet's policies: `agent` or `wallet_contract`. Named
+    /// always: the answer is a key the contract files an entry under, and a
+    /// request that left it out would be answered with the other entry's.
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
+}
+
+/// The key the contract files the policy's entry under.
+#[derive(Debug, Serialize)]
+pub struct WalletPolicyPubkeyResponse {
+    /// `ed25519:<hex>`, as `get_wallet_policy` and `store_wallet_policy` take it.
+    pub wallet_pubkey: String,
 }
 
 /// Request to DECRYPT a wallet policy for owner-view / config sync (NOT the signing
@@ -1124,6 +1178,11 @@ pub struct WalletEncryptPolicyResponse {
 #[derive(Debug, Deserialize)]
 pub struct WalletDecryptPolicyRequest {
     pub wallet_id: String,
+    /// Which of the wallet's policies: its own (`agent`, absent) or its
+    /// wallet contract's (`wallet_contract`). Every key of the request is that
+    /// policy's (`api::policy_seeds`).
+    #[serde(default)]
+    pub policy_of: shared_tee_helpers::wallet_policy::PolicyOf,
     /// Encrypted policy blob (base64) read from chain by the caller.
     pub encrypted_policy_data: String,
 }
@@ -1137,6 +1196,7 @@ pub struct WalletDecryptPolicyResponse {
 /// POST /vrf/generate — Generate VRF output for alpha (worker-only)
 pub(super) async fn vrf_generate_handler(
     State(state): State<AppState>,
+    axum::Extension(scope): axum::Extension<crate::job_ticket::Scope>,
     Json(req): Json<VrfGenerateRequest>,
 ) -> Result<Json<VrfGenerateResponse>, ApiError> {
     if !state.is_ready() {
@@ -1148,6 +1208,8 @@ pub(super) async fn vrf_generate_handler(
     if req.alpha.is_empty() {
         return Err(ApiError::BadRequest("alpha must not be empty".to_string()));
     }
+    // One key signs every alpha, so whose alpha this is is the job's ticket's to say.
+    scope.hold(&state, |ticket| ticket.admits_vrf(&req.alpha))?;
 
     let keystore = state.keystore.read().await;
     let (output_hex, signature_hex) = keystore
@@ -1175,182 +1237,6 @@ pub(super) async fn vrf_pubkey_handler(
         .map_err(|e| ApiError::InternalError(format!("VRF public key derivation failed: {}", e)))?;
 
     Ok(Json(VrfPublicKeyResponse { vrf_public_key_hex }))
-}
-
-/// `POST /admin/evict-customer` — drop the cached per-customer master.
-///
-/// Called by the monitoring service when it detects a vault should
-/// no longer operate (race-attack ban, manual DAO ban). The next
-/// `derive_*` call for this vault will fail because the lazy-load
-/// gate re-checks `keystore-dao.is_vault_verified` which now
-/// returns false-when-banned.
-///
-/// Without this endpoint a banned vault would continue operating
-/// until the next keystore-worker restart drops the in-memory cache.
-///
-/// **Auth:** worker token. Same boundary as `/decrypt` — anything
-/// inside the operator's TEE network can evict. The endpoint is NOT
-/// exposed to coordinator or external clients.
-///
-/// **Idempotent:** evicting a customer that was never loaded is a
-/// no-op. Returns `{ ok: true }` either way.
-pub(super) async fn admin_evict_customer_handler(
-    State(state): State<AppState>,
-    Json(req): Json<AdminEvictCustomerRequest>,
-) -> Result<Json<AdminEvictCustomerResponse>, ApiError> {
-    let customer: near_primitives::types::AccountId = req.vault_id.parse().map_err(|e| {
-        ApiError::BadRequest(format!("invalid vault_id account: {e}"))
-    })?;
-    let keystore = state.keystore.read().await;
-    keystore.evict_customer(&customer);
-    tracing::info!(
-        vault_id = %customer,
-        reason = %req.reason,
-        "admin: evicted per-customer master from cache"
-    );
-    Ok(Json(AdminEvictCustomerResponse { ok: true }))
-}
-
-/// `POST /admin/ban-vault` — submit `keystore_dao.ban_vault(vault_id,
-/// reason)` and evict the cached per-customer master in one shot.
-///
-/// Called by the race-attack monitoring service when it
-/// detects more than one MPC `request_app_private_key` call for the
-/// same vault within the dedup window. Side effects (in order):
-///   1. Short-circuit if `keystore_dao.is_vault_banned(vault_id)` is
-///      already true — no need to spend another nonce + log line.
-///   2. Submit `ban_vault` via the worker's keystore-DAO function-call
-///      access key (same key that `mark_vault_verified` uses; the DAO
-///      whitelists the method-list). 300 TGas, no deposit. Serialized
-///      through `signer_nonce_lock` so this can run concurrently with
-///      `/sign-vault-verification`.
-///   3. Evict the in-memory per-customer master so the ban takes
-///      effect within ms — the `is_vault_verified` check on the
-///      next-derive-call already returns false-when-banned (the DAO
-///      view reads `verified - banned`).
-///
-/// **Auth:** worker token. Same boundary as `/admin/evict-customer`.
-pub(super) async fn admin_ban_vault_handler(
-    State(state): State<AppState>,
-    Json(req): Json<AdminBanVaultRequest>,
-) -> Result<Json<AdminBanVaultResponse>, ApiError> {
-    if !state.is_ready() {
-        return Err(ApiError::Unauthorized(
-            "Keystore not ready. Waiting for DAO approval and master key from MPC.".to_string(),
-        ));
-    }
-
-    let vault_id: near_primitives::types::AccountId = req.vault_id.parse().map_err(|e| {
-        ApiError::BadRequest(format!("invalid vault_id account: {e}"))
-    })?;
-
-    if req.reason.is_empty() {
-        return Err(ApiError::BadRequest(
-            "reason is required (operators set the convention; see the handler docs)".to_string(),
-        ));
-    }
-    if req.reason.len() > 256 {
-        return Err(ApiError::BadRequest(format!(
-            "reason must be at most 256 bytes (got {})",
-            req.reason.len()
-        )));
-    }
-
-    let ctx = state.mpc_context.get().ok_or_else(|| {
-        ApiError::InternalError(
-            "MPC CKD context not configured — worker booted in non-TEE mode".to_string(),
-        )
-    })?;
-    let near_client = state.near_client.as_ref().ok_or_else(|| {
-        ApiError::InternalError("NEAR client not configured".to_string())
-    })?;
-
-    // 1. Short-circuit if already banned.
-    let is_banned = near_client
-        .view_call_json(
-            &ctx.mpc_ckd_config.keystore_dao_id,
-            "is_vault_banned",
-            serde_json::json!({ "vault_id": vault_id }),
-        )
-        .await
-        .map_err(|e| {
-            ApiError::InternalError(format!("is_vault_banned view-call failed: {e}"))
-        })?;
-    if is_banned.as_bool() == Some(true) {
-        // Still evict — the cache may have stale state if a different
-        // operator banned via DAO vote and this monitor is catching up.
-        let keystore = state.keystore.read().await;
-        keystore.evict_customer(&vault_id);
-        tracing::info!(
-            vault_id = %vault_id,
-            "Skipping ban_vault tx — already banned on chain. Cache evicted."
-        );
-        return Ok(Json(AdminBanVaultResponse {
-            tx_hash: None,
-            already_banned: true,
-        }));
-    }
-
-    // 2. Submit ban_vault tx, serialized through signer_nonce_lock to
-    //    avoid racing /sign-vault-verification on the keystore-DAO
-    //    access key's nonce. The lock covers the send alone; the wait
-    //    for a final block runs after it is released.
-    let sent = {
-        let _guard = ctx.signer_nonce_lock.lock().await;
-        near_client
-            .submit_function_call(
-                &ctx.keystore_dao_signer,
-                &ctx.mpc_ckd_config.keystore_dao_id,
-                "ban_vault",
-                serde_json::json!({ "vault_id": vault_id, "reason": req.reason }),
-                300_000_000_000_000,
-                0,
-            )
-            .await
-    };
-    let outcome = match sent {
-        Ok(executed) => near_client.wait_until_final(executed).await,
-        Err(e) => Err(e),
-    }
-    .map_err(|e| {
-        tracing::error!(
-            vault_id = %vault_id,
-            reason = %req.reason,
-            error = %e,
-            "ban_vault tx submission failed"
-        );
-        let msg = format!("{e:#}");
-        // Concurrent ban via DAO vote = treat as "already banned"
-        // (idempotent end state). The contract panics with a generic
-        // require! message so we match permissively.
-        if msg.contains("already") {
-            ApiError::Forbidden(format!("vault {} already banned (race): {}", vault_id, msg))
-        } else {
-            ApiError::InternalError(format!("tx submission failed: {msg}"))
-        }
-    })?;
-
-    // 3. Evict the cached master so existing in-flight derive_* calls
-    //    on this vault stop succeeding immediately. Does not need the
-    //    on-chain tx to land first — the lazy-load gate re-checks
-    //    `is_vault_verified` (which factors in `banned_vaults`) on the
-    //    NEXT call after eviction, by which point the tx is final.
-    {
-        let keystore = state.keystore.read().await;
-        keystore.evict_customer(&vault_id);
-    }
-
-    tracing::warn!(
-        vault_id = %vault_id,
-        reason = %req.reason,
-        tx_hash = %outcome.tx_hash,
-        "ban_vault tx landed; per-customer master evicted from cache"
-    );
-
-    Ok(Json(AdminBanVaultResponse {
-        tx_hash: Some(outcome.tx_hash),
-        already_banned: false,
-    }))
 }
 
 /// `POST /sign-vault-verification` — re-verify a vault and submit
@@ -1382,10 +1268,9 @@ pub(super) async fn admin_ban_vault_handler(
 /// The auth boundary is intentionally permissive because the security
 /// guarantee is the in-process re-verification, not the auth.
 ///
-/// **Idempotent:** if `vault_id` is already verified on chain, the
-/// `mark_vault_verified` tx is still submitted — the contract is
-/// expected to no-op on re-mark. We don't short-circuit here because
-/// we want the canonical tx hash to return either way.
+/// **Idempotent:** a `vault_id` already verified on chain is answered
+/// with `already_verified: true` and no transaction: nothing is read
+/// from the vault and no nonce of the worker's key is spent.
 pub(super) async fn sign_vault_verification_handler(
     State(state): State<AppState>,
     Json(req): Json<SignVaultVerificationRequest>,
@@ -1456,7 +1341,6 @@ pub(super) async fn sign_vault_verification_handler(
         &ctx.mpc_ckd_config.mpc_contract_id,
         &vault_id,
         &expected_tee_key,
-        state.config.near_network == "mainnet",
     )
     .await
     .map_err(|e| {
@@ -1470,7 +1354,7 @@ pub(super) async fn sign_vault_verification_handler(
 
     // 2. Submit mark_vault_verified tx, serializing through the
     //    per-signer nonce lock so concurrent /sign-vault-verification
-    //    calls (and /admin/ban-vault) don't race for the same nonce.
+    //    calls (and the owner escrow write) don't race for the same nonce.
     //    The lock covers the send alone; the answer waits, without it,
     //    until the transaction is final: two or three blocks after it
     //    executed. 300 TGas, no deposit.
@@ -1539,11 +1423,9 @@ pub(super) async fn sign_vault_verification_handler(
 /// so the worker can answer this query without any state — it's
 /// read-only and doesn't trigger MPC CKD.
 ///
-/// **Auth:** worker token (admin lane). The CLI is operator-bundled
-/// or run by the customer through coordinator's auth proxy; either
-/// way the caller has the worker token (or a coordinator token,
-/// per the same `worker_auth_middleware` allowlist as
-/// `/admin/evict-customer` and `/sign-vault-verification`).
+/// **Auth:** a worker or a coordinator token
+/// (`tee_registration_auth_middleware`). The CLI reaches it through
+/// the coordinator's auth proxy.
 ///
 /// **Idempotent / pure:** does NOT touch the keystore_dao_signer,
 /// does NOT acquire any locks. Two concurrent calls for the same
@@ -1618,22 +1500,6 @@ pub(super) fn map_verify_error(
     }
 }
 
-/// Request to decrypt raw encrypted data directly
-#[derive(Debug, Deserialize)]
-pub struct DecryptRawRequest {
-    /// Seed for key derivation
-    pub seed: String,
-    /// Base64-encoded encrypted data
-    pub encrypted_base64: String,
-}
-
-/// Response with decrypted data
-#[derive(Debug, Serialize)]
-pub struct DecryptRawResponse {
-    /// Base64-encoded plaintext data
-    pub plaintext_base64: String,
-}
-
 // ==================== Storage Encryption Handlers ====================
 
 /// Encrypt data for persistent storage
@@ -1642,6 +1508,7 @@ pub struct DecryptRawResponse {
 /// This keeps encryption keys isolated per project/wasm and per account.
 pub(super) async fn storage_encrypt_handler(
     State(state): State<AppState>,
+    axum::Extension(scope): axum::Extension<crate::job_ticket::Scope>,
     Json(req): Json<StorageEncryptRequest>,
 ) -> Result<Json<StorageEncryptResponse>, ApiError> {
     // Check if keystore is ready
@@ -1650,6 +1517,9 @@ pub(super) async fn storage_encrypt_handler(
             "Keystore not ready. Waiting for DAO approval and master key from MPC.".to_string()
         ));
     }
+
+    // Whose cell this is: the job's ticket's project, and one of its run's accounts.
+    scope.hold(&state, |ticket| ticket.admits_storage(req.project_uuid.as_deref(), &req.account_id))?;
 
     // Build seed for key derivation
     // For projects: storage:{project_uuid}:{account_id}
@@ -1711,6 +1581,7 @@ pub(super) async fn storage_encrypt_handler(
 /// Decrypt data from persistent storage
 pub(super) async fn storage_decrypt_handler(
     State(state): State<AppState>,
+    axum::Extension(scope): axum::Extension<crate::job_ticket::Scope>,
     Json(req): Json<StorageDecryptRequest>,
 ) -> Result<Json<StorageDecryptResponse>, ApiError> {
     // Check if keystore is ready
@@ -1719,6 +1590,9 @@ pub(super) async fn storage_decrypt_handler(
             "Keystore not ready. Waiting for DAO approval and master key from MPC.".to_string()
         ));
     }
+
+    // Whose cell this is: the job's ticket's project, and one of its run's accounts.
+    scope.hold(&state, |ticket| ticket.admits_storage(req.project_uuid.as_deref(), &req.account_id))?;
 
     // Build seed for key derivation (same as encrypt)
     let seed = if let Some(ref project_uuid) = req.project_uuid {

@@ -1,0 +1,11 @@
+{
+  "dao": "dao.outlayer.near",
+  "scope": "owner:alice.near:1",
+  "wallet_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "standard": "wallet-two-key-ml-dsa-65",
+  "root": "ckd-bls12-381:0",
+  "tee_hash": "da5c8e0e57b15ab57e0f91ab396a0754b27786676dd582ebe32197cd4f6ac992",
+  "text": "OUTLAYER_WALLET_CONTRACT_TEE_KEY/V2\ndao:dao.outlayer.near\nscope:owner:alice.near:1\nwallet:7c9e6679-7425-40de-944b-e07fc1f90ae7\nstandard:wallet-two-key-ml-dsa-65\nroot:ckd-bls12-381:0\ntee_hash:da5c8e0e57b15ab57e0f91ab396a0754b27786676dd582ebe32197cd4f6ac992",
+  "keystore_public_key": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+  "signature": "a2093aeadb418c4cfe0bfb05deff3c5cfddd19499c7a183d95e0872a25d56c83bf0ea2ff85b3de96d2f0fec0dac88632879877f36bc45629b50897bc81218c03"
+}

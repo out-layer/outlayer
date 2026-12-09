@@ -131,6 +131,12 @@ pub struct ExecutionRequest {
     /// not truth: each verifier is fail-closed against the wrong contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_kind: Option<String>,
+    /// On-chain custody: which wallet a context sender that is a wallet
+    /// contract's account belongs to. The coordinator's word, checked by the
+    /// keystore before the sender is adopted: a wrong one is refused there.
+    /// A job carries this or `binding_kind`, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_wallet: Option<BoundWallet>,
     /// USD payment amount for HTTPS calls (X-Attached-Deposit, in minimal token units)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usd_payment: Option<String>,
@@ -142,6 +148,14 @@ pub struct ExecutionRequest {
     /// Wallet ID for wallet-enabled executions (e.g. "ed25519:abc..." from X-Wallet-Id header)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_id: Option<String>,
+}
+
+/// The wallet of a wallet contract, as the keystore is asked about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundWallet {
+    pub wallet_id: String,
+    /// The owner scope the wallet's keys are derived in (`owner:<account>:<generation>`).
+    pub scope: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +400,14 @@ pub struct JobInfo {
     /// Job creation timestamp (unix seconds) - used for attestation V1 format
     #[serde(default)]
     pub created_at: i64,
+    /// The job's ticket for the keystore: sent as `X-Job-Ticket` with every
+    /// keystore request made for this job.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// Why the coordinator issued no ticket. Such a job asks the keystore
+    /// nothing.
+    #[serde(default)]
+    pub ticket_refused: Option<String>,
 }
 
 /// Pricing configuration from coordinator (fetched from NEAR contract)
@@ -1587,6 +1609,7 @@ impl ApiClient {
         key_hash: &str,
         project_ids: &[String],
         max_per_call: Option<&str>,
+        statement: Option<&crate::keystore_client::PaymentKeyStatement>,
     ) -> Result<()> {
         let url = format!("{}/payment-keys/init", self.base_url);
 
@@ -1606,6 +1629,9 @@ impl ApiClient {
             key_hash: String,
             project_ids: Vec<String>,
             max_per_call: Option<String>,
+            /// The keystore's statement of the three fields above: the
+            /// coordinator registers the key by it, not by this worker's word.
+            statement: Option<crate::keystore_client::PaymentKeyStatement>,
         }
 
         let request = InitPaymentKeyRequest {
@@ -1614,6 +1640,7 @@ impl ApiClient {
             key_hash: key_hash.to_string(),
             project_ids: project_ids.to_vec(),
             max_per_call: max_per_call.map(String::from),
+            statement: statement.cloned(),
         };
 
         let response = self.add_auth_headers(self.client.post(&url))
@@ -1843,6 +1870,7 @@ impl ApiClient {
         key_hash: &str,
         project_ids: &[String],
         max_per_call: Option<&str>,
+        statement: Option<&crate::keystore_client::PaymentKeyStatement>,
         data_id: Option<&str>,
     ) -> Result<()> {
         let url = format!("{}/topup/complete", self.base_url);
@@ -1860,6 +1888,8 @@ impl ApiClient {
             key_hash: String,
             project_ids: Vec<String>,
             max_per_call: Option<String>,
+            /// The keystore's statement of the key's name and limits.
+            statement: Option<crate::keystore_client::PaymentKeyStatement>,
             data_id: Option<String>,
         }
 
@@ -1871,6 +1901,7 @@ impl ApiClient {
             key_hash: key_hash.to_string(),
             project_ids: project_ids.to_vec(),
             max_per_call: max_per_call.map(String::from),
+            statement: statement.cloned(),
             data_id: data_id.map(String::from),
         };
 
@@ -1935,19 +1966,30 @@ impl ApiClient {
             owner, nonce
         );
 
-        let response = self.add_auth_headers(self.client.post(&url))
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to delete payment key from coordinator")?;
-
-        if !response.status().is_success() {
+        // Repeated until the coordinator answers or refuses: it deletes only
+        // what the chain's final block shows waiting, and its node may be a
+        // block behind the one this event came from.
+        retry_relay("payment key delete", &RELAY_RETRY_DELAYS, || async {
+            let response = self.add_auth_headers(self.client.post(&url))
+                .json(&request)
+                .send()
+                .await
+                .context("Failed to delete payment key from coordinator")?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(());
+            }
             let error_text = response
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
-            anyhow::bail!("Delete payment key failed: {}", error_text)
-        }
+            let message = format!("Delete payment key failed: HTTP {} {}", status, error_text);
+            if relay_refused(status) {
+                return Err(anyhow::Error::new(TerminalRelay).context(message));
+            }
+            Err(anyhow::anyhow!(message))
+        })
+        .await?;
 
         tracing::info!(
             "✅ Payment key deleted from coordinator: owner={} nonce={}",
@@ -2193,7 +2235,6 @@ impl ApiClient {
     /// subscription.
     pub async fn notify_subscription_purchased(
         &self,
-        receipt_id: &str,
         owner: &str,
         nonce: u32,
         plan: u8,
@@ -2205,7 +2246,6 @@ impl ApiClient {
         let response = self
             .add_auth_headers(self.client.post(&url))
             .json(&serde_json::json!({
-                "receipt_id": receipt_id,
                 "owner": owner,
                 "nonce": nonce,
                 "plan": plan,
@@ -3184,7 +3224,7 @@ mod tests {
     async fn relay_to(base_url: String) -> anyhow::Error {
         ApiClient::new(base_url, "t".to_string())
             .unwrap()
-            .notify_subscription_purchased("rcpt-1", "a.near", 1, 0, "10000000", "p.near")
+            .notify_subscription_purchased("a.near", 1, 0, "10000000", "p.near")
             .await
             .expect_err("a failed relay must be an error")
     }
@@ -3360,7 +3400,7 @@ mod tests {
         let credit = |base_url: String| async move {
             ApiClient::new(base_url, "t".to_string())
                 .unwrap()
-                .complete_topup("a.near", 1, "50000", "50000", "abcdef01", &[], None, Some("d1"))
+                .complete_topup("a.near", 1, "50000", "50000", "abcdef01", &[], None, None, Some("d1"))
                 .await
         };
         credit(coordinator_answering(200, r#"{"success":true,"repeated":false}"#)).await.unwrap();
@@ -3394,5 +3434,23 @@ mod tests {
         assert!(pauses >= Duration::from_secs(90) && pauses <= Duration::from_secs(100), "{pauses:?}");
         let worst = RELAY_ATTEMPT_TIMEOUT * (RELAY_RETRY_DELAYS.len() as u32 + 1) + pauses;
         assert!(worst <= Duration::from_secs(180), "{worst:?}");
+    }
+
+    /// The claim answer's ticket, as the coordinator writes it: present on an
+    /// execute job it could vouch for, absent with a reason on one it could
+    /// not, and absent on a job from a coordinator that names neither.
+    #[test]
+    fn a_claimed_job_carries_its_ticket_or_the_reason_it_has_none() {
+        let job = |extra: serde_json::Value| -> JobInfo {
+            let mut body = serde_json::json!({ "job_id": 7, "job_type": "execute", "allowed": true, "created_at": 1 });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(body).expect("a claimed job")
+        };
+        let ticketed = job(serde_json::json!({ "ticket": "payload.signature" }));
+        assert_eq!((ticketed.ticket.as_deref(), ticketed.ticket_refused.as_deref()), (Some("payload.signature"), None));
+        let refused = job(serde_json::json!({ "ticket_refused": "request_not_pending" }));
+        assert_eq!((refused.ticket.as_deref(), refused.ticket_refused.as_deref()), (None, Some("request_not_pending")));
+        let neither = job(serde_json::json!({}));
+        assert_eq!((neither.ticket, neither.ticket_refused), (None, None));
     }
 }

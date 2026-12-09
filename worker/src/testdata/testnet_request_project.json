@@ -1,0 +1,109 @@
+{
+ "source": "outlayer.testnet, tx Fpyekr2KpuFKsiXpjbDaMbKcAjpMWJS4ANqLKJFfVEH7: the execution_requested event and get_request at the receipt's block",
+ "event": {
+  "request_data": "{\"request_id\":159550,\"sender_id\":\"outlayer-elena.testnet\",\"predecessor_id\":\"outlayer-elena.testnet\",\"code_source\":{\"WasmUrl\":{\"url\":\"https://test.fastfs.io/outlayer-alice.testnet/outlayer.testnet/81a9faf707d83ad7c966b55e8360ea9f93b09656a89596eb3d2e3745b55d2fb2.wasm\",\"hash\":\"81a9faf707d83ad7c966b55e8360ea9f93b09656a89596eb3d2e3745b55d2fb2\",\"build_target\":\"wasm32-wasip2\"}},\"resource_limits\":{\"max_instructions\":10000000000,\"max_memory_mb\":128,\"max_execution_seconds\":60},\"input_data\":\"{\\\"command\\\":\\\"fetch_custom_data\\\",\\\"requests\\\":[{\\\"id\\\":\\\"alchemy\\\",\\\"source\\\":{\\\"custom\\\":{\\\"url\\\":\\\"https://eth-mainnet.g.alchemy.com/v2\\\",\\\"method\\\":\\\"POST\\\",\\\"body\\\":{\\\"method\\\":\\\"eth_getBalance\\\",\\\"params\\\":[\\\"0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045\\\",\\\"latest\\\"],\\\"id\\\":1,\\\"jsonrpc\\\":\\\"2.0\\\"},\\\"json_path\\\":\\\"result\\\",\\\"value_type\\\":\\\"string\\\"}}}]}\",\"input_data_in_state\":false,\"secrets_ref\":{\"profile\":\"alchemy\",\"account_id\":\"zavodil2.testnet\"},\"response_format\":\"Json\",\"payment\":\"100000000000000000000000\",\"attached_usd\":\"0\",\"timestamp\":1796542525747766314,\"compile_only\":false,\"force_rebuild\":false,\"store_on_fastfs\":false,\"use_bound_identity\":false,\"project_uuid\":\"p00000000000001b0\",\"project_id\":\"zavodil2.testnet/ethereum-api\"}",
+  "data_id": [
+   211,
+   210,
+   168,
+   48,
+   103,
+   98,
+   223,
+   73,
+   144,
+   83,
+   224,
+   64,
+   120,
+   86,
+   30,
+   102,
+   143,
+   212,
+   38,
+   215,
+   253,
+   106,
+   138,
+   176,
+   119,
+   236,
+   99,
+   177,
+   190,
+   137,
+   88,
+   204
+  ],
+  "timestamp": 1796542525747766314
+ },
+ "pending": {
+  "request_id": 159550,
+  "data_id": [
+   211,
+   210,
+   168,
+   48,
+   103,
+   98,
+   223,
+   73,
+   144,
+   83,
+   224,
+   64,
+   120,
+   86,
+   30,
+   102,
+   143,
+   212,
+   38,
+   215,
+   253,
+   106,
+   138,
+   176,
+   119,
+   236,
+   99,
+   177,
+   190,
+   137,
+   88,
+   204
+  ],
+  "sender_id": "outlayer-elena.testnet",
+  "execution_source": {
+   "Project": {
+    "project_id": "zavodil2.testnet/ethereum-api",
+    "version_key": null
+   }
+  },
+  "resolved_source": {
+   "WasmUrl": {
+    "url": "https://test.fastfs.io/outlayer-alice.testnet/outlayer.testnet/81a9faf707d83ad7c966b55e8360ea9f93b09656a89596eb3d2e3745b55d2fb2.wasm",
+    "hash": "81a9faf707d83ad7c966b55e8360ea9f93b09656a89596eb3d2e3745b55d2fb2",
+    "build_target": "wasm32-wasip2"
+   }
+  },
+  "resource_limits": {
+   "max_instructions": 10000000000,
+   "max_memory_mb": 128,
+   "max_execution_seconds": 60
+  },
+  "payment": 100000000000000000000000,
+  "timestamp": 1796542525747766314,
+  "secrets_ref": {
+   "profile": "alchemy",
+   "account_id": "zavodil2.testnet"
+  },
+  "response_format": "Json",
+  "input_data": "{\"command\":\"fetch_custom_data\",\"requests\":[{\"id\":\"alchemy\",\"source\":{\"custom\":{\"url\":\"https://eth-mainnet.g.alchemy.com/v2\",\"method\":\"POST\",\"body\":{\"method\":\"eth_getBalance\",\"params\":[\"0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045\",\"latest\"],\"id\":1,\"jsonrpc\":\"2.0\"},\"json_path\":\"result\",\"value_type\":\"string\"}}}]}",
+  "payer_account_id": "outlayer-elena.testnet",
+  "attached_usd": 0,
+  "pending_output": null,
+  "output_submitted": false
+ }
+}

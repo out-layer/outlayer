@@ -47,8 +47,8 @@
 #      After this the vault is on-chain controlled by your private
 #      key. OutLayer's keystore physically cannot sign
 #      `vault.request_master` anymore (no on-chain access key for it),
-#      and the off-chain master cache is dropped within seconds by
-#      `outlayer-monitor` reacting to the finalize log event.
+#      and the keystore drops its cached master on the vault's next
+#      request, when its serving gate reads `unlocked == true`.
 #
 #   5. Recover the per-vault master via MPC CKD using your new
 #      private key. The master is the secret OutLayer was holding in
@@ -155,13 +155,9 @@ umask 077
 install -d -m 700 "$KEY_DIR"
 
 KEY_FILE="$KEY_DIR/$VAULT_ID.json"
-if [[ -f "$KEY_FILE" ]]; then
-  echo "Refusing to overwrite existing key file: $KEY_FILE" >&2
-  echo "(rename or delete it if you intend to start fresh; or unset KEY_DIR" >&2
-  echo " and point it to a clean directory)" >&2
-  umask "$OLD_UMASK"
-  exit 1
-fi
+MASTER_FILE="$KEY_DIR/$VAULT_ID.master"
+# A key file of an earlier run is the key this run goes on with (step 1): it
+# may already be the vault's only key. Nothing here writes over it.
 
 # ─── Step 0: build the customer-recovery binary ─────────────────────
 
@@ -178,8 +174,13 @@ fi
 
 echo
 echo "▶ Step 1: generating ed25519 keypair on this machine"
-"$RECOVERY_BIN" generate-key > "$KEY_FILE"
-chmod 600 "$KEY_FILE"
+# A key file of an earlier run is kept and used: it may already be the
+# vault's only key, and the tool never writes over a file.
+if [[ -f "$KEY_FILE" ]]; then
+  echo "          using the key already in $KEY_FILE"
+else
+  "$RECOVERY_BIN" generate-key --key-file "$KEY_FILE" >/dev/null
+fi
 NEW_PUBKEY=$(jq -r '.public_key' "$KEY_FILE")
 echo "          new_pubkey: $NEW_PUBKEY"
 echo "          private key: $KEY_FILE  (mode 0600)"
@@ -316,23 +317,28 @@ echo
 echo "▶ Step 5: recovering per-vault master via MPC CKD"
 echo "          (uses the customer-recovery binary built in step 0)"
 
-# Pass the private key through `env` so VAULT_PRIVATE_KEY is scoped
-# to this one child process — no leakage into the parent shell env
-# or `ps eww` output of unrelated tools. The child binary reads it
-# from its own environment block.
-env VAULT_PRIVATE_KEY="$(jq -r '.private_key' "$KEY_FILE")" \
+# The private key is set for this one child process by the shell itself
+# (a `VAR=value command` prefix), so it is in no command line and not in
+# this shell's own environment. A master file of an earlier run is the
+# master already: the tool writes one to a new file only.
+if [[ -f "$MASTER_FILE" ]]; then
+  echo "          the master is already in $MASTER_FILE"
+else
+  VAULT_PRIVATE_KEY="$(jq -r '.private_key' "$KEY_FILE")" \
   MPC_PUBLIC_KEY="$MPC_PUBLIC_KEY" \
   RPC_URL="$RPC_URL" \
   "$RECOVERY_BIN" \
     --vault-id "$VAULT_ID" \
     --from-chain \
+    --master-file "$MASTER_FILE" \
     --mpc-contract "$MPC_CONTRACT_ID" \
     --nearblocks-url "$NEARBLOCKS_URL"
+fi
 
 echo
 echo "✓ Done. You now hold:"
 echo "    $KEY_FILE  (private key — sole authority over $VAULT_ID)"
-echo "    the per-vault master printed above (decrypts secrets bound to $VAULT_ID)"
+echo "    $MASTER_FILE  (the per-vault master — decrypts secrets bound to $VAULT_ID)"
 echo
 echo "Back BOTH up offline immediately. From this point OutLayer's"
 echo "keystore has no path back into your vault — sovereignty is yours."

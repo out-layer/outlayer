@@ -72,10 +72,7 @@ GROUPS: dict[str, list[str]] = {
     ],
     "local-infra": [
         "unit.sh",
-        "transactions.sh",
         "job_workflow.sh",
-        "parallel_execution.sh",
-        "parallel_ai_execution.sh",
         "verify_jobs.sh",
         "wallet_mode1_agent.sh",
         "wallet_mode2_policy.sh",

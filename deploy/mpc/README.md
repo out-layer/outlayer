@@ -782,7 +782,7 @@ Run top-to-bottom on a fresh box; each line is a gate for the next.
 ## Mainnet differences
 
 Same procedure with mainnet values: MPC contract `v1.signer` (the account the mainnet keystore
-DAO and `outlayer-monitor` use), mainnet node account, mainnet RPC
+DAO uses), mainnet node account, mainnet RPC
 `rpc.mainnet.fastnear.com`, the mainnet manifest digests from NEAR's release, and mainnet
 boot nodes. Mainnet TCB/collateral hygiene matters more — keep the Intel PCS collateral for
 your FMSPC refreshed (Intel updates TCB roughly monthly), or attestation expires.

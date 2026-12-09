@@ -164,11 +164,12 @@ exit_tool() {
   RPC_URL="$RPC_URL" OWNER_PRIVATE_KEY="$(jq -r .private_key "$OWNER_CREDS")" MPC_PUBLIC_KEY="$MPC_PK" \
     "$RECOVERY_BIN" owner-exit "$cmd" --owner "$OWNER" --dao "$DAO" "$@" 2>&1
 }
-# claim <claim-file> → RC, MASTER (kept in a variable, never shown), OUT without the master.
+# claim <claim-file> → RC, MASTER (read from the tool's 0600 file, kept in a variable, never
+# shown), OUT, which holds no master.
 claim() {
-  OUT=$(exit_tool claim --claim-file "$1"); RC=$?
-  MASTER=$(grep -oE '^master_hex=[0-9a-f]{64}$' <<<"$OUT" | cut -d= -f2)
-  OUT=$(grep -v '^master_hex=' <<<"$OUT")
+  local kept="$1.master"
+  OUT=$(exit_tool claim --claim-file "$1" --master-file "$kept"); RC=$?
+  MASTER=""; [[ -f "$kept" ]] && { MASTER=$(<"$kept"); rm -f -- "$kept"; }
 }
 
 # ── coordinator ──────────────────────────────────────────────────────────────
@@ -724,8 +725,9 @@ else fail "X2 the record after the claim: $(record | head -c 300)"; fi
 claim "$WORK/second.json"
 if [[ $RC -ne 0 && -z "$MASTER" ]] && grep -qF "no exit is pending" <<<"$OUT"; then pass "X2 a second claim is refused"
 else fail "X2 the second claim: rc=$RC $(near_why "$OUT")"; fi
-AGAIN=$(RPC_URL="$RPC_URL" MPC_PUBLIC_KEY="$MPC_PK" "$RECOVERY_BIN" owner-exit open --claim-file "$CLAIM" 2>/dev/null \
-  | grep -oE '^master_hex=[0-9a-f]{64}$' | cut -d= -f2)
+RPC_URL="$RPC_URL" MPC_PUBLIC_KEY="$MPC_PK" "$RECOVERY_BIN" owner-exit open --claim-file "$CLAIM" \
+  --master-file "$CLAIM.again" >/dev/null 2>&1
+AGAIN=""; [[ -f "$CLAIM.again" ]] && { AGAIN=$(<"$CLAIM.again"); rm -f -- "$CLAIM.again"; }
 if [[ -n "$AGAIN" && "$AGAIN" == "$MASTER1" ]]; then pass "X2 the claim file opens the same master again"
 else fail "X2 open --claim-file did not give the master back"; fi
 
@@ -750,7 +752,10 @@ if grep -qF "seed=0 wallet_id=$WALLET0 near_account=$ACCOUNT0 on_chain=true" <<<
   && grep -qF "seed=1 wallet_id=$WALLET1 near_account=$ACCOUNT1 on_chain=true" <<<"$FOUND"; then
   pass "X3 the tool finds both wallets by their numbered seeds"
 else fail "X3 wallets listed $(grep -c '^seed=' <<<"$FOUND") seeds, not these two"; fi
-DERIVED=$(CUSTOMER_RECOVERY_MASTER="$MASTER1" "$RECOVERY_BIN" derive-wallet-key --wallet-id "$WALLET0" 2>/dev/null)
+# The private key is in the tool's 0600 file alone; it is read into a variable and the file removed.
+CUSTOMER_RECOVERY_MASTER="$MASTER1" "$RECOVERY_BIN" derive-wallet-key --wallet-id "$WALLET0" \
+  --keys-file "$WORK/wallet0.keys" >/dev/null 2>&1
+DERIVED='{}'; [[ -f "$WORK/wallet0.keys" ]] && { DERIVED=$(<"$WORK/wallet0.keys"); rm -f -- "$WORK/wallet0.keys"; }
 if [[ "$(jq -r .near_address <<<"$DERIVED")" == "$ACCOUNT0" ]]; then
   pass "X3 the key derived from the master is the wallet's"
   IMPLICIT=$ACCOUNT0
@@ -783,8 +788,8 @@ fi
 unset DERIVED
 
 log "X5 every key of wallet 0 derived from the master is the one OutLayer served"
-# The private keys are dropped as the tool's output is read: X5 holds addresses and public
-# keys only.
+# No `--keys-file`: the tool writes no private key, and X5 holds addresses and public keys
+# only.
 X5=$(CUSTOMER_RECOVERY_MASTER="$MASTER1" "$RECOVERY_BIN" derive-wallet-key --wallet-id "$WALLET0" \
   --chain all --sub-path "$A1_SUB_PATH" 2>/dev/null | jq -c '[.keys[] | {chain, sub_path, address, public_key}]' 2>/dev/null)
 # derived <chain> <sub_path or ""> <field>

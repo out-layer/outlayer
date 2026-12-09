@@ -79,7 +79,7 @@ import json,sys
 sys.stdout.write(json.dumps({'rules':{'addresses':{'mode':'whitelist','list':['a%d.testnet'%i for i in range(20000)]}}}))")
 throttle
 H=$(curl -sS -o /tmp/hos_bigpol.json -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/encrypt-policy" \
-  -H "$(AUTH_FOR "$SEED")" -H 'Content-Type: application/json' --max-time 90 \
+  -H @<(AUTH_FOR "$SEED") -H 'Content-Type: application/json' --max-time 90 \
   -d "$(jq -nc --arg wid "$WALLET_ID" --argjson p "$BIGPOL" '$p + {wallet_id:$wid}')" 2>/dev/null)
 HTTP=$H; BODY=$(head -c 400 /tmp/hos_bigpol.json); rm -f /tmp/hos_bigpol.json
 judge "S4 [20 000-address policy]"
@@ -170,7 +170,7 @@ fi
 log "S6 eight concurrent calls on one wallet"
 for i in 1 2 3 4 5 6 7 8; do
   ( curl -sS -o "/tmp/hos_burst_$i.json" -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/call" \
-      -H "$(AUTH_FOR "$SEED")" -H 'Content-Type: application/json' --max-time 90 \
+      -H @<(AUTH_FOR "$SEED") -H 'Content-Type: application/json' --max-time 90 \
       -d "$(jq -nc --arg r "$ASSET" --arg a "$(b64 "$(ext_transfer "$WL" "1000")")" \
             '{receiver_id:$r, method_name:"w_execute_extension", args_base64:$a, deposit:"1", gas:"90000000000000"}')" \
       > "/tmp/hos_burst_$i.code" 2>/dev/null ) &

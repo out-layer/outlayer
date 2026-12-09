@@ -626,8 +626,8 @@ async fn main() -> Result<()> {
     // Main worker loop
     info!("Starting worker loop...");
     let iteration_timeout = tokio::time::Duration::from_secs(iteration_timeout_seconds(&config));
-    info!("⏱️ Iteration timeout: {}s (poll={}s + cap={}s + contract call={}s + overhead={}s)",
-        iteration_timeout.as_secs(), config.poll_timeout_seconds, config.max_execution_seconds_cap,
+    info!("⏱️ Iteration timeout: {}s (poll={}s + pre-claim reads={}s + cap={}s + contract call={}s + overhead={}s)",
+        iteration_timeout.as_secs(), config.poll_timeout_seconds, PRE_CLAIM_READS.as_secs(), config.max_execution_seconds_cap,
         NearClient::CALL_BUDGET.as_secs(), config.iteration_overhead_seconds);
     loop {
         // Checked before the poll, never during it: an iteration that started
@@ -690,13 +690,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The hard timeout of one worker iteration: the long poll, the execution
-/// cap, one contract call followed to its execution, and the overhead for the
+/// The hard timeout of one worker iteration: the long poll, the chain reads
+/// before the claim, the execution cap, one contract call followed to its execution, and the overhead for the
 /// other RPC, download and upload work. The contract call is counted in full,
 /// so a send that is still being followed is never cut off with its job left
 /// in progress.
 fn iteration_timeout_seconds(config: &Config) -> u64 {
     config.poll_timeout_seconds
+        + PRE_CLAIM_READS.as_secs()
         + config.max_execution_seconds_cap
         + NearClient::CALL_BUDGET.as_secs()
         + config.iteration_overhead_seconds
@@ -767,6 +768,7 @@ async fn worker_iteration(
     let call_id = execution_request.call_id.clone();
     let payment_key_owner = execution_request.payment_key_owner.clone();
     let binding_kind = execution_request.binding_kind.clone();
+    let bound_wallet = execution_request.bound_wallet.clone();
     let payment_key_nonce = execution_request.payment_key_nonce;
     let usd_payment = execution_request.usd_payment.clone();
     let compute_limit_usd = execution_request.compute_limit_usd.clone();
@@ -795,7 +797,7 @@ async fn worker_iteration(
         let version_key = version_key.filter(|v| !v.is_empty());
 
         // Fetch project from contract
-        let project = near_client.fetch_project(project_id).await?
+        let project = read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project(project_id)).await?
             .ok_or_else(|| anyhow::anyhow!("Project not found: {}", project_id))?;
 
         let project_uuid = project.uuid.clone();
@@ -814,13 +816,15 @@ async fn worker_iteration(
         // Fetch version info. A version pinned by its build hash is the hash
         // as the platform spells it, lowercase; an author who declared the
         // version in upper case is found under that spelling.
-        let mut version_view = near_client.fetch_project_version(project_id, version_to_fetch).await?;
+        let mut version_view =
+            read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project_version(project_id, version_to_fetch)).await?;
         if version_view.is_none() && version_to_fetch.len() == 64 && version_to_fetch.bytes().all(|b| b.is_ascii_hexdigit()) {
             let other_case = match version_to_fetch.bytes().any(|b| b.is_ascii_uppercase()) {
                 true => version_to_fetch.to_ascii_lowercase(),
                 false => version_to_fetch.to_ascii_uppercase(),
             };
-            version_view = near_client.fetch_project_version(project_id, &other_case).await?;
+            version_view =
+                read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project_version(project_id, &other_case)).await?;
         }
         let version_view = version_view
             .ok_or_else(|| anyhow::anyhow!("Project version not found: {} @ {}", project_id, version_to_fetch))?;
@@ -842,6 +846,41 @@ async fn worker_iteration(
         Ok(ResolvedProject { code_source, project_uuid })
     }
 
+    // A request from the chain runs only as the contract holds it. The queue is
+    // fed by more than the relay: a preparation job's completion queues the
+    // request it names with the code, input and limits that job was claimed
+    // with, and a worker token without a TEE session can claim and complete
+    // one. The contract resolves the request by its id alone, so a task that is
+    // not the pending request is not run and not claimed; it is dropped, and
+    // the request is answered by the task that is. A request the contract no
+    // longer holds is read again over the pauses: the RPC's final block may be
+    // a block behind the one the relay read.
+    if !is_https_call {
+        let pending = tokio::time::timeout(
+            PRE_CLAIM_READS,
+            read_until_answered(&PROJECT_READ_PAUSES, || async {
+                near_client
+                    .fetch_pending_request(request_id)
+                    .await?
+                    .ok_or_else(|| anyhow::Error::new(NotPending(request_id)))
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the chain did not answer within {:?}", PRE_CLAIM_READS)));
+        let refusal = match &pending {
+            Ok(pending) => event_monitor::chain_task_mismatch(&execution_request, pending),
+            Err(e) if e.downcast_ref::<near_client::UnreadableView>().is_some() || e.downcast_ref::<NotPending>().is_some() => {
+                Some(format!("{:#}", e))
+            }
+            Err(_) => None,
+        };
+        if let Some(why) = refusal {
+            error!("❌ Task for request_id={} data_id={} dropped before its claim: {}", request_id, data_id, why);
+            return Ok(true);
+        }
+        pending?;
+    }
+
     // Resolve code_source: either from request directly, or from project_id via contract
     // Also resolve project_uuid if resolving from project
     // Code is resolved from the CHAIN (§C3). An HTTPS job's own `code_source` is
@@ -850,6 +889,8 @@ async fn worker_iteration(
     // an HTTPS call carries the chain's answer as a copy, and that is the one
     // legitimate case. Anything else is somebody naming code for a project.
     let provided_source = execution_request.code_source.clone().map(|cs| cs.normalize());
+    // A refusal found before the claim and answered after it, on the claimed jobs.
+    let mut refused_before_running: Option<String> = None;
     let (code_source, resolved_project_uuid): (api_client::CodeSource, Option<String>) = match provided_source {
         // Blockchain requests arrive from the contract with their source and run as given.
         Some(cs) if !is_https_call => (cs, None),
@@ -858,20 +899,26 @@ async fn worker_iteration(
                 Some(p) => p,
                 None => {
                     let msg = "No code_source and no project_id in request";
-                    if refuse_https_call(api_client, is_https_call, call_id.as_deref(), msg).await {
+                    if drop_unclaimed_https_call(is_https_call, call_id.as_deref(), msg) {
                         return Ok(true);
                     }
                     anyhow::bail!(msg);
                 }
             };
 
-            let resolved = match resolve_code_source_from_project(near_client, project_id, execution_request.version_key.as_deref()).await {
+            let resolved = match tokio::time::timeout(
+                PRE_CLAIM_READS,
+                resolve_code_source_from_project(near_client, project_id, execution_request.version_key.as_deref()),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the chain did not answer within {:?}", PRE_CLAIM_READS)))
+            {
                 Ok(resolved) => {
                     info!("✅ Resolved project_uuid={} from project_id={}", resolved.project_uuid, project_id);
                     resolved
                 }
                 Err(e) => {
-                    if refuse_https_call(api_client, is_https_call, call_id.as_deref(), &format!("Failed to resolve project: {}", e)).await {
+                    if drop_unclaimed_https_call(is_https_call, call_id.as_deref(), &format!("Failed to resolve project: {}", e)) {
                         return Ok(true);
                     }
                     return Err(e);
@@ -906,22 +953,16 @@ this project. Code is resolved from the chain on this path, so a job naming othe
 come from the coordinator's own flow. contract={:?} task={:?}",
                     chain_source, provided
                 );
-                if refuse_https_call(api_client, is_https_call, call_id.as_deref(), &msg).await {
-                    return Ok(true);
-                }
-                anyhow::bail!(msg);
+                // Refused after the claim, which is made with the chain's
+                // source: only the job running a call may settle it.
+                error!("❌ {}", msg);
+                refused_before_running = Some(msg);
             }
 
             (chain_source, Some(resolved.project_uuid))
         }
     };
 
-    // TODO(second line of defence, not urgent): before claiming an on-chain
-    // task, ask the contract for it (`get_request(request_id)`: it exists, its
-    // data_id and sender match the task) so a task the contract never created
-    // is refused even if a worker token leaks. Today the queue is fed only by
-    // workers with a TEE session (`/executions/create`), which closes that
-    // path; the check would add an RPC call to every on-chain task.
     // Claim jobs for this task with worker capabilities
     let has_compile_result = compile_result.is_some();
 
@@ -968,6 +1009,11 @@ come from the coordinator's own flow. contract={:?} task={:?}",
     }
 
     info!("✅ Claimed {} job(s) for request_id={}", claim_response.jobs.len(), request_id);
+
+    if let Some(error_msg) = refused_before_running {
+        refuse_claimed_jobs(api_client, near_client, claim_response.jobs, request_id, is_https_call, call_id.as_deref(), error_msg).await?;
+        return Ok(true);
+    }
 
     // Agent Connect: a job whose context sender differs from the party that
     // actually called is claiming to run under a bound account's name. The
@@ -1020,6 +1066,35 @@ come from the coordinator's own flow. contract={:?} task={:?}",
             error!("❌ {}", error_msg);
             refuse_claimed_jobs(api_client, near_client, claim_response.jobs, request_id, is_https_call, call_id.as_deref(), error_msg).await?;
             return Ok(true);
+        }
+        // On-chain custody: the job names the wallet whose wallet contract the
+        // claimed account is. The keystore, in its enclave, derives that
+        // wallet's own account and its TEE key and reads from the chain that
+        // the account is the wallet contract holding that key. Any fault, not
+        // being able to ask included, refuses the job.
+        Some((claimed, payer, _)) if bound_wallet.is_some() => {
+            let verdict = match (bound_wallet.as_ref(), keystore_client) {
+                (Some(wallet), Some(keystore)) => keystore
+                    .wallet_contract_identity(&wallet.wallet_id, claimed, payer, &wallet.scope)
+                    .await
+                    .map_err(|e| format!("Refusing to run as '{}': {:#}", claimed, e)),
+                _ => Err(format!(
+                    "Refusing to run as '{}': this worker has no keystore to ask whether it is the \
+                     caller's wallet contract",
+                    claimed
+                )),
+            };
+            match verdict {
+                Ok(()) => {
+                    info!("🔗 Verified wallet contract: {} (caller {})", claimed, payer);
+                    Some(claimed.to_string())
+                }
+                Err(error_msg) => {
+                    error!("❌ {}", error_msg);
+                    refuse_claimed_jobs(api_client, near_client, claim_response.jobs, request_id, is_https_call, call_id.as_deref(), error_msg).await?;
+                    return Ok(true);
+                }
+            }
         }
         Some((claimed, payer, require_implicit)) => {
             use shared_tee_helpers::binding::{
@@ -2031,6 +2106,31 @@ async fn handle_compile_job(
     }
 }
 
+/// What a job may ask of the keystore.
+#[derive(Debug, PartialEq, Eq)]
+enum KeystoreUse<'a> {
+    /// The job has a ticket: its keystore client carries it on every request.
+    Ticketed(&'a str),
+    /// The run has no keystore: this worker has none, or the job has no
+    /// ticket and names nothing that needs one.
+    None,
+    /// The job has no ticket and its call names a secret row: the run is
+    /// refused with the coordinator's reason.
+    Refused,
+}
+
+/// The keystore serves a job by its ticket, so a job without one asks it
+/// nothing: a call that names a secret row cannot be served and is refused,
+/// and any other runs with no keystore, storage, VRF or wallet.
+fn keystore_use(keystore_configured: bool, ticket: Option<&str>, names_secret_rows: bool) -> KeystoreUse<'_> {
+    match (keystore_configured, ticket) {
+        (false, _) => KeystoreUse::None,
+        (true, Some(ticket)) => KeystoreUse::Ticketed(ticket),
+        (true, None) if names_secret_rows => KeystoreUse::Refused,
+        (true, None) => KeystoreUse::None,
+    }
+}
+
 /// Handle an execute job
 #[allow(clippy::too_many_arguments)]
 async fn handle_execute_job(
@@ -2069,6 +2169,37 @@ async fn handle_execute_job(
     wasm_cache: Option<&Arc<Mutex<WasmCache>>>, // Local raw-bytes LRU cache (both targets)
 ) -> Result<()> {
     info!("⚙️ Starting execution job_id={}", job.job_id);
+
+    // The keystore serves a job by its ticket: the coordinator's signed word on
+    // whose run this is. This job's client carries it on every request, and so
+    // do the run's storage and VRF hosts. A job the coordinator gave no ticket
+    // (a request from the chain it could not hold to the contract) asks the
+    // keystore nothing: a run that names a secret row is refused here with the
+    // reason, and any other runs with no keystore.
+    // A job that carries its preparation's failure only reports it: it opens
+    // no row, whatever the request names.
+    let opens_secret_rows = job.compile_error.is_none() && (secrets_ref.is_some() || !extra_rows.is_empty());
+    let job_keystore = match keystore_use(keystore_client.is_some(), job.ticket.as_deref(), opens_secret_rows) {
+        KeystoreUse::Ticketed(ticket) => keystore_client.map(|keystore| keystore.for_job(ticket)),
+        KeystoreUse::None => {
+            if keystore_client.is_some() {
+                warn!(
+                    "Job {} has no ticket ({}): it asks the keystore nothing",
+                    job.job_id,
+                    job.ticket_refused.as_deref().unwrap_or("no_ticket")
+                );
+            }
+            None
+        }
+        KeystoreUse::Refused => {
+            let reason = job.ticket_refused.as_deref().unwrap_or("no_ticket");
+            warn!("Job {} has no ticket ({}) and names a secret row: refused", job.job_id, reason);
+            let msg = format!("No secret is opened for this request: the coordinator issued no job ticket for it ({reason}).");
+            report_refusal(api_client, near_client, job, request_id, is_https_call, call_id.map(|s| s.as_str()), msg, Some(api_client::JobStatus::AccessDenied)).await?;
+            return Ok(());
+        }
+    };
+    let keystore_client = job_keystore.as_ref();
 
     // Extract published_url from compile_result (if set by compiler)
     // For compile_only=true: send as result, for compile_only=false: use in compilation_note
@@ -2941,6 +3072,7 @@ async fn handle_execute_job(
     // exist refuses the run, and so does a name set differently by two rows
     // — named by its name and never by a value — so no row shadows another.
     let mut other_rows: Vec<tasks::RowGrant> = Vec::new();
+    let mut other_named: Vec<(String, String)> = Vec::new();
     let user_secrets = if extra_rows.is_empty() {
         user_secrets
     } else {
@@ -2962,6 +3094,7 @@ async fn handle_execute_job(
             let secrets = match result {
                 Ok(run) => match run.secrets {
                     Some(secrets) => {
+                        other_named.push((row.account_id.clone(), row.profile.clone()));
                         if let Some(grant) = run.task_grant {
                             other_rows.push(tasks::RowGrant { owner: row.account_id.clone(), profile: row.profile.clone(), grant });
                         }
@@ -3067,6 +3200,7 @@ async fn handle_execute_job(
     declared_run_keys.tasks = tasks::declared_in(declared_manifest.as_ref()).then(|| tasks::TasksRun {
         declared: true,
         grant: task_grant.take(),
+        row_opened: first_row_opened,
         run: task_run_id.clone(),
         project_id: job.project_id.clone(),
         project_uuid: project_uuid.clone(),
@@ -3075,6 +3209,7 @@ async fn handle_execute_job(
         owner: secrets_ref.map(|r| r.account_id.clone()),
         profile: secrets_ref.map(|r| r.profile.clone()),
         other_rows: std::mem::take(&mut other_rows),
+        other_named: std::mem::take(&mut other_named),
         caller: user_account_id.cloned(),
         predecessor: predecessor_id.map(str::to_string),
         payment_key_nonce: payment_key_nonce.and_then(|nonce| u32::try_from(nonce).ok()),
@@ -3179,6 +3314,7 @@ async fn handle_execute_job(
                 account_id: storage_account_id,
                 keystore_tee_session_id,
                 coordinator_tee_session_id: api_client.tee_session_id(),
+                job_ticket: kc.job_ticket().map(str::to_string),
             })
         }
         (None, _, _) | (_, None, _) => {
@@ -3209,6 +3345,7 @@ async fn handle_execute_job(
                 tee_session_id,
                 request_id,
                 sender_id,
+                job_ticket: kc.job_ticket().map(str::to_string),
             })
         }
         _ => None,
@@ -3275,7 +3412,9 @@ async fn handle_execute_job(
         job.project_id.as_deref(),
         declared_manifest.as_ref(),
     );
-    let wallet_config = wallet_id.map(|wid| {
+    // A job with no ticket has no scope on the coordinator either, which
+    // would refuse every wallet call of its run: such a run gets no wallet.
+    let wallet_config = wallet_id.filter(|_| job.ticket.is_some()).map(|wid| {
         debug!("Wallet enabled for execution: wallet_id={}", wid);
         executor::WalletConfig {
             wallet_id: wid.to_string(),
@@ -3485,17 +3624,46 @@ async fn handle_execute_job(
                 let call_id_str = call_id.ok_or_else(|| anyhow::anyhow!("HTTPS call missing call_id"))?;
                 info!("📤 HTTPS call: submitting result to coordinator (call_id={})", call_id_str);
 
-                // Convert ExecutionOutput to serde_json::Value
-                let output_json = execution_result.output.as_ref().map(|out| match out {
-                    api_client::ExecutionOutput::Bytes(bytes) => {
-                        use base64::{engine::general_purpose::STANDARD, Engine};
-                        serde_json::Value::String(STANDARD.encode(bytes))
+                let output_json = match https_output(execution_result.output.as_ref()) {
+                    Ok(output) => output,
+                    Err(too_large) => {
+                        // The caller is told why; an answer the coordinator refuses
+                        // would leave the call waiting for the stale sweep instead.
+                        if let Err(e) = api_client
+                            .complete_https_call(
+                                call_id_str,
+                                false,
+                                None,
+                                Some(too_large.clone()),
+                                execution_result.instructions,
+                                execution_result.execution_time_ms,
+                                Some(job.job_id),
+                            )
+                            .await
+                        {
+                            error!("❌ Failed to report an oversized HTTPS output: {}", e);
+                        }
+                        if let Err(e) = api_client
+                            .complete_job(
+                                job.job_id,
+                                false,
+                                None,
+                                Some(too_large),
+                                execution_result.execution_time_ms,
+                                execution_result.instructions,
+                                None,
+                                None,
+                                if compile_cost > 0 { Some(compile_cost.to_string()) } else { None },
+                                Some(api_client::JobStatus::ExecutionFailed),
+                                None,
+                            )
+                            .await
+                        {
+                            warn!("⚠️ Failed to report execute job completion: {}", e);
+                        }
+                        return Ok(());
                     }
-                    api_client::ExecutionOutput::Text(text) => {
-                        serde_json::Value::String(text.clone())
-                    }
-                    api_client::ExecutionOutput::Json(json) => json.clone(),
-                });
+                };
 
                 match api_client.complete_https_call(
                     call_id_str,
@@ -3509,12 +3677,13 @@ async fn handle_execute_job(
                     Ok(()) => {
                         info!("✅ HTTPS call result submitted to coordinator successfully");
 
-                        // Report success to coordinator job tracking
+                        // Report success to coordinator job tracking. The output went
+                        // with the call above; the job's record does not carry it.
                         if let Err(e) = api_client
                             .complete_job(
                                 job.job_id,
                                 true,
-                                execution_result.output.clone(),
+                                None,
                                 None,
                                 execution_result.execution_time_ms,
                                 execution_result.instructions,
@@ -4128,6 +4297,7 @@ async fn run_contract_system_callbacks_handler(
                                                 &result.key_hash,
                                                 &result.project_ids,
                                                 result.max_per_call.as_deref(),
+                                                result.statement.as_ref(),
                                                 data_id,
                                             )
                                         },
@@ -4370,37 +4540,21 @@ async fn run_contract_system_callbacks_handler(
 }
 
 
-/// Refuse an HTTPS job before it is claimed, and SAY SO on the call.
+/// Drop an HTTPS job refused before it could be claimed.
 ///
-/// Refused before the claim, nothing downstream would ever settle the call:
-/// without this report it sits `pending` until the stale sweeper bills it as a
-/// timeout an hour later. A refusal is an answer, and the caller gets it now.
-/// Blockchain jobs have no call to answer on and are left to the contract.
-/// Returns whether the call was answered. `true` means the task is DONE — the
-/// caller has its refusal — and the iteration should end as handled rather
-/// than as a failure, which would park the whole executor for the error
-/// back-off. `false` (not an HTTPS job, no call_id, or the report itself
-/// failed) leaves the caller to fail the iteration as before.
-async fn refuse_https_call(api_client: &ApiClient, is_https_call: bool, call_id: Option<&str>, msg: &str) -> bool {
+/// Only the job running a call settles it, and here there is no job: the
+/// request names no project, or the project could not be resolved, so there is
+/// no code to claim it with. The call ends at its window, free — it never
+/// started — and `true` ends the iteration as handled, so one such task does
+/// not park the executor for the error back-off. `false` (not an HTTPS job)
+/// leaves the caller to fail the iteration; the contract answers an on-chain
+/// request.
+fn drop_unclaimed_https_call(is_https_call: bool, call_id: Option<&str>, msg: &str) -> bool {
     if !is_https_call {
         return false;
     }
-    match call_id {
-        Some(cid) => match api_client
-            .complete_https_call(cid, false, None, Some(msg.to_string()), 0, 0, None)
-            .await
-        {
-            Ok(()) => true,
-            Err(e) => {
-                error!("❌ Failed to report the refused HTTPS call {}: {}", cid, e);
-                false
-            }
-        },
-        None => {
-            error!("❌ HTTPS job refused with no call_id to report on: {}", msg);
-            false
-        }
-    }
+    error!("❌ HTTPS call {} refused before its claim, left to end at its window: {}", call_id.unwrap_or("-"), msg);
+    true
 }
 
 /// Refuse every job claimed for one request, after the claim. The request —
@@ -4809,268 +4963,164 @@ struct TopUpResult {
     key_hash: String,
     project_ids: Vec<String>,
     max_per_call: Option<String>,
+    /// The keystore's statement of the three fields above.
+    statement: Option<keystore_client::PaymentKeyStatement>,
 }
 
-/// The public name of a payment key, as `payment_keys.key_hash` holds it.
-///
-/// A key's name is the HASH of its key string. Publishing the string itself
-/// would hand out an oracle for guessing it, so the hash is what the row carries
-/// and what every later rule compares against.
-///
-/// `None` when the blob carries no usable `key`. That used to mean an AGENT key
-/// — a key with no string, named after the wallet's account instead — and the
-/// account was substituted here. Those keys are not issued any more: a wallet
-/// pays with a key it owns and presents, like every other caller. So a blob
-/// without a key is not a second kind of key, it is a blob this worker cannot
-/// name, and the caller refuses it rather than inventing a name for a row that
-/// decides who may spend what.
-///
-/// A blob may not claim the answer either way: it is written by the key's owner,
-/// and the only thing it can do here is omit a field.
-fn public_key_name(blob: &serde_json::Value) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    blob.get("key")
-        .and_then(|v| v.as_str())
-        .map(|key| hex::encode(Sha256::digest(key.as_bytes())))
+/// Pauses before asking the chain again: for the project an HTTPS job names,
+/// and for the pending request a task from the chain stands for. An HTTPS job
+/// dropped because a read failed has nothing to claim with, and its call waits
+/// out its window, or the stale sweep when it is asynchronous.
+const PROJECT_READ_PAUSES: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+
+/// The most the chain reads before a claim take — a task from the chain held
+/// to its pending request, or the project an HTTPS job names — counted in the
+/// iteration's timeout. Nothing is claimed while they run, so a read cut off
+/// here leaves nothing in progress.
+const PRE_CLAIM_READS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The contract holds no pending request under this id.
+#[derive(Debug)]
+struct NotPending(u64);
+
+impl std::fmt::Display for NotPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request {} is not pending on the contract", self.0)
+    }
+}
+
+impl std::error::Error for NotPending {}
+
+/// Ask the chain until the RPC answers: a read the RPC failed is repeated
+/// after `pauses[i]`, the `i`-th time. An answer — a project or none — is the
+/// answer; so is one the contract gave that cannot be read
+/// ([`near_client::UnreadableView`]), which asking again does not change. A
+/// failure once the pauses are spent is the failure.
+async fn read_until_answered<T, F, Fut>(pauses: &[std::time::Duration], mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut pauses = pauses.iter();
+    loop {
+        match read().await {
+            Ok(answer) => return Ok(answer),
+            Err(e) if e.downcast_ref::<near_client::UnreadableView>().is_some() => return Err(e),
+            Err(e) => match pauses.next() {
+                Some(pause) => {
+                    warn!("The chain did not answer, reading again in {:?}: {:#}", pause, e);
+                    tokio::time::sleep(*pause).await;
+                }
+                None => return Err(e),
+            },
+        }
+    }
+}
+
+/// Ask the keystore until it answers: its "not yet" (`TryAgainShortly`, a 503)
+/// is repeated after `pauses[i]`, the `i`-th time; any other failure, and a
+/// "not yet" once the pauses are spent, is the answer.
+async fn ask_until_answered<T, F, Fut>(pauses: &[std::time::Duration], mut ask: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut pauses = pauses.iter();
+    loop {
+        match ask().await {
+            Ok(answer) => return Ok(answer),
+            Err(e) if e.downcast_ref::<keystore_client::TryAgainShortly>().is_some() => match pauses.next() {
+                Some(pause) => {
+                    warn!("The keystore has not answered yet, repeating in {:?}: {:#}", pause, e);
+                    tokio::time::sleep(*pause).await;
+                }
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Process a single TopUp task
 ///
-/// 1. Decrypt current Payment Key data via keystore
-/// 2. Parse JSON and update initial_balance
-/// 3. Re-encrypt via keystore
-/// 4. Call resume_topup on contract
+/// 1. Have the keystore read the key's row from the contract and add the
+///    amount to its sealed blob
+/// 2. Call resume_topup on the contract with the new blob
+///
+/// The key's plaintext never reaches the worker: the keystore answers the new
+/// blob and the key's name and limits, which the coordinator records.
 ///
 /// Returns: tx_hash and new_balance for coordinator notification
 ///
 /// Special case: amount=0 means PaymentKey was just created (store_secrets).
-/// In this case we only decrypt to get key_hash and init the key in coordinator.
-/// No re-encrypt or resume_topup (there's no yield promise to resume).
+/// The key is registered in the coordinator and nothing is resumed (there is
+/// no yield promise to resume).
 async fn process_topup_task(
     keystore_client: &KeystoreClient,
     near_client: &NearClient,
     api_client: &ApiClient,
     task: &api_client::TopUpTaskData,
 ) -> Result<TopUpResult> {
-    // 1. Decrypt current Payment Key data
-    // Seed format: "system:payment_key:{owner}:{nonce}"
-    let seed = format!("system:payment_key:{}:{}", task.owner, task.nonce);
-
-    // Which master this blob was written under, read from the CHAIN.
+    // The keystore reads the key's row from the contract, adds the amount and
+    // seals the blob again: what comes back is the new blob, the key's name and
+    // limits and the keystore's signed statement of them, never the key. The whole payment becomes spendable balance — a top-up converts
+    // nothing into an allowance, which is granted and accounted for by the
+    // coordinator.
     //
-    // A key created by a wallet with a per-customer vault lives under that
-    // vault's master; every other key lives under the default. Taking the
-    // answer from the task instead would let whoever queued it choose the
-    // key-space — and the whole point of a vault is that we cannot.
-    //
-    // A failure here is NOT treated as "no vault": guessing the default for a
-    // vault-bound key would fail to decrypt anyway, but reporting it as a
-    // missing RPC rather than as corrupt data is the difference between an
-    // operator retrying and an operator debugging the wrong thing.
-    let vault_id = near_client
-        .fetch_payment_key_vault(&task.owner, task.nonce)
-        .await
-        .context("Failed to read the payment key's vault binding from the contract")?;
+    // The keystore reads the row at its final block, which may be a block
+    // behind the event that brought this task: a key's creation is relayed the
+    // moment it is final. Its 503 is repeated over the pauses the top-up's
+    // other pre-check uses (`CREDITABLE_RETRY_DELAYS`, about a minute: inside
+    // the contract's yield window); any other failure is an answer.
+    let topped = ask_until_answered(&api_client::CREDITABLE_RETRY_DELAYS, || {
+        keystore_client.payment_key_top_up(&task.owner, task.nonce, &task.amount)
+    })
+    .await
+    .context("Failed to top up the Payment Key in the keystore")?;
+    let crate::keystore_client::PaymentKeyTopUp { new_encrypted_data, new_balance, key_hash, project_ids, max_per_call, statement } = topped;
 
-    let decrypted_bytes = keystore_client
-        .decrypt_raw(&seed, &task.encrypted_data, vault_id.as_deref())
-        .await
-        .context("Failed to decrypt Payment Key data")?;
-
-    let decrypted_str = String::from_utf8(decrypted_bytes)
-        .context("Payment Key data is not valid UTF-8")?;
-
-    // 2. Parse JSON and extract fields
-    // Payment Key format: {"key":"base64_key","initial_balance":"123","project_ids":[],"max_per_call":"1000"}
-    let mut payment_key_data: serde_json::Value = serde_json::from_str(&decrypted_str)
-        .context("Failed to parse Payment Key JSON")?;
-
-    // Refused, not renamed. A blob with no `key` was an agent key, and those are
-    // gone; naming the row after the account would resurrect the second kind of
-    // key inside a top-up, where nobody would look for it.
-    let key_hash = public_key_name(&payment_key_data).with_context(|| {
-        format!(
-            "payment key {}:{} has no `key` in its blob — keyless (agent) payment keys are no \
-             longer issued, and this worker will not name a key row after an account",
+    // The coordinator records a key's name only by the keystore's statement of
+    // it. A keystore that states nothing (no ed25519 registration key in the
+    // DAO) would have this top-up resumed on chain and then refused its credit:
+    // the money kept by the contract and credited nowhere. Stopped here, before
+    // the resume, the top-up fails and the contract returns the transfer.
+    if statement.is_none() {
+        anyhow::bail!(
+            "the keystore stated no name for payment key {}:{} (it has no ed25519 registration key in the keystore DAO), \
+             so the top-up is not resumed",
             task.owner, task.nonce
-        )
-    })?;
-
-    // Extract project_ids
-    let project_ids: Vec<String> = payment_key_data
-        .get("project_ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Extract max_per_call
-    let max_per_call = payment_key_data
-        .get("max_per_call")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    let current_balance = payment_key_data
-        .get("initial_balance")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Missing initial_balance field"))?;
-
-    let current_balance_u128: u128 = current_balance
-        .parse()
-        .context("Failed to parse initial_balance as u128")?;
-
-    let topup_amount: u128 = task.amount.parse()
-        .context("Failed to parse topup amount as u128")?;
-
-    // Special case: amount=0 means PaymentKey creation (store_secrets emitted this)
-    // Only initialize key in coordinator, no re-encrypt or resume
-    if topup_amount == 0 {
-        info!(
-            "🔑 PaymentKey creation (amount=0): owner={} nonce={}, initializing with key_hash={}...",
-            task.owner, task.nonce, &key_hash[..8]
         );
-
-        // Call POST /payment-keys/init with key_hash
-        api_client.init_payment_key(
-            &task.owner,
-            task.nonce,
-            &key_hash,
-            &project_ids,
-            max_per_call.as_deref(),
-        ).await.context("Failed to init payment key in coordinator")?;
-
-        // Return dummy result (no tx_hash since no resume)
-        return Ok(TopUpResult {
-            tx_hash: "init_only".to_string(),
-            new_balance: "0".to_string(),
-            key_hash: key_hash.clone(),
-            project_ids,
-            max_per_call,
-        });
     }
 
-    // Normal TopUp flow.
-    //
-    // A top-up is a top-up: the whole payment becomes spendable balance, on an
-    // agent's key exactly as on any other. The payment key's job is to pay for
-    // execution, and a transfer to it must not quietly turn the customer's
-    // money into subscription allowance — an allowance burns at `expires_at`
-    // and money does not.
-    //
-    // An allowance is GRANTED (the trial, a purchase, an admin gift) and is
-    // accounted for by the coordinator; nothing here converts one into the
-    // other. That is also why this function asks for no price at all: buying an
-    // allowance is a separate, explicit act, and a payment path that could
-    // convert would eventually convert by accident — a whole payment turned
-    // into something that expires, from a customer who only meant to fund their
-    // key.
-    let new_balance = current_balance_u128 + topup_amount;
+    // An amount of zero is a key's creation (`store_secrets` emitted the
+    // event): the key is registered in the coordinator, and there is nothing
+    // to resume.
+    let Some(new_encrypted_data) = new_encrypted_data else {
+        info!(
+            "🔑 PaymentKey creation (amount=0): owner={} nonce={}, initializing with key_hash={}...",
+            task.owner, task.nonce, &key_hash[..8.min(key_hash.len())]
+        );
+        api_client
+            .init_payment_key(&task.owner, task.nonce, &key_hash, &project_ids, max_per_call.as_deref(), statement.as_ref())
+            .await
+            .context("Failed to init payment key in coordinator")?;
+        return Ok(TopUpResult { tx_hash: "init_only".to_string(), new_balance: "0".to_string(), key_hash, project_ids, max_per_call, statement });
+    };
+    info!("💰 Payment key topped up: new balance {} (key_hash={}...)", new_balance, &key_hash[..8.min(key_hash.len())]);
 
-    info!(
-        "💰 Updating balance: {} + {} = {} (key_hash={}...)",
-        current_balance_u128, topup_amount, new_balance, &key_hash[..8]
-    );
-
-    payment_key_data["initial_balance"] = serde_json::json!(new_balance.to_string());
-
-    // 3. Re-encrypt via keystore
-    let updated_json = serde_json::to_string(&payment_key_data)
-        .context("Failed to serialize updated Payment Key")?;
-
-    let new_encrypted_data = keystore_client
-        .encrypt(&seed, updated_json.as_bytes(), vault_id.as_deref())
-        .await
-        .context("Failed to encrypt updated Payment Key data")?;
-
-    // 4. Call resume_topup on contract
+    // Resume the top-up on the contract with the new blob.
     let tx_hash = near_client
         .resume_topup(&task.data_id, &new_encrypted_data)
         .await
         .context("Failed to resume TopUp on contract")?;
 
-    Ok(TopUpResult {
-        tx_hash,
-        new_balance: new_balance.to_string(),
-        key_hash,
-        project_ids,
-        max_per_call,
-    })
+    Ok(TopUpResult { tx_hash, new_balance, key_hash, project_ids, max_per_call, statement })
 }
 
-
-#[cfg(test)]
-mod payment_key_name_tests {
-    use super::public_key_name;
-    use serde_json::json;
-
-    const OWNER: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-
-    /// A key is named by the hash of its string, and a blob without one has no
-    /// name at all — the caller refuses it rather than naming the row after an
-    /// account, which is what the removed agent keys did.
-    #[test]
-    fn a_key_is_named_by_its_hash_and_a_keyless_blob_has_no_name() {
-        assert_eq!(
-            public_key_name(&json!({"initial_balance": "0"})),
-            None,
-            "no key means no name: keyless keys are not issued and must not be invented"
-        );
-
-        let ordinary = public_key_name(&json!({"key": "aa", "initial_balance": "0"}))
-            .expect("a blob with a key has a name");
-        assert_ne!(
-            ordinary, OWNER,
-            "a key that HAS a key string is named by its hash, never by an account"
-        );
-        assert_eq!(
-            ordinary,
-            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"aa")),
-            "and an ordinary key's name is the hash of its key, unchanged"
-        );
-    }
-
-    /// An old blob predates agent keys, has a `key`, and must keep reading as
-    /// the ordinary key it is. Migration is silent by construction — there is no
-    /// field to add and nothing rewrites anything.
-    #[test]
-    fn an_old_blob_still_reads_as_an_ordinary_key() {
-        let old = json!({
-            "key": "deadbeef",
-            "initial_balance": "1000",
-            "project_ids": [],
-            "max_per_call": "0"
-        });
-        assert!(public_key_name(&old).is_some());
-    }
-
-    /// A blob cannot CLAIM a name, only carry a key or fail to. Written by the
-    /// key's owner, so anything it asserts about itself is unverified input.
-    #[test]
-    fn a_blob_cannot_declare_its_own_name() {
-        let forged = json!({
-            "key": "aa",
-            "target": OWNER,
-            "is_agent": true,
-            "allowance_usd": 999_999_999u64,
-        });
-        assert_eq!(
-            public_key_name(&forged),
-            public_key_name(&json!({"key": "aa"})),
-            "the extra fields change nothing — only `key` is read"
-        );
-    }
-
-    /// A non-string `key` is not a key, and a blob this malformed did not come
-    /// from us. It gets no name, so the caller refuses it — the same answer as
-    /// any blob without a key, and the one that cannot be mistaken for a row.
-    #[test]
-    fn a_key_that_is_not_a_string_has_no_name() {
-        assert_eq!(public_key_name(&json!({"key": 42})), None);
-    }
-}
 
 #[cfg(test)]
 mod verified_sender_tests {
@@ -5664,6 +5714,15 @@ mod refusal_settlement_tests {
         assert!(after("secrets_ref::well_formed_secrets_ref(&author.profile", 500).contains("JobStatus::Custom"));
         // The secrets refusals (caller's, author's, unknown sender).
         assert!(src.matches("report_refusal(").count() >= 7, "fewer refusal sites than expected");
+        // Only the job running a call settles it: a code source the contract
+        // does not name is refused on the jobs claimed with the contract's,
+        // and nothing settles a call before its claim.
+        assert!(after("this project. Code is resolved from the chain on this path", 900).contains("refused_before_running = Some(msg)"));
+        let claimed = src.find("info!(\"✅ Claimed {} job(s) for request_id={}\"").expect("the claim is logged");
+        assert!(src[claimed..].find("if let Some(error_msg) = refused_before_running").is_some_and(|at| at < 400), "the refusal is answered right after the claim");
+        let handler = &src[..src.find("async fn report_refusal(").expect("the refusal path exists")];
+        let before_claim = &handler[..handler.find("let claim_response = match api_client").expect("the claim exists")];
+        assert!(!before_claim.contains("complete_https_call("), "a call is settled before its claim");
     }
 }
 
@@ -6256,5 +6315,330 @@ mod guest_text_for_log_tests {
         let line = super::guest_text_for_log("panicked: apikey=SECRET");
         assert!(line.starts_with("23 bytes, sha256 "), "{line}");
         assert!(!line.contains("SECRET"));
+    }
+}
+
+/// The most an HTTPS call's `output` may take once encoded: the coordinator takes
+/// a worker's answer up to 10 MiB, and the rest of the answer fits in what is left.
+const HTTPS_OUTPUT_MAX_BYTES: usize = 9 * 1024 * 1024;
+
+/// A run's output as the HTTPS answer carries it: JSON as it is, text as a
+/// string, bytes as a base64 string. An output larger than an HTTPS answer
+/// takes is the run's failure, named with its size.
+fn https_output(output: Option<&api_client::ExecutionOutput>) -> Result<Option<serde_json::Value>, String> {
+    let Some(output) = output else { return Ok(None) };
+    let value = match output {
+        api_client::ExecutionOutput::Bytes(bytes) => {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            serde_json::Value::String(STANDARD.encode(bytes))
+        }
+        api_client::ExecutionOutput::Text(text) => serde_json::Value::String(text.clone()),
+        api_client::ExecutionOutput::Json(json) => json.clone(),
+    };
+    let encoded = value.to_string().len();
+    if encoded > HTTPS_OUTPUT_MAX_BYTES {
+        return Err(format!(
+            "The program's output is {encoded} bytes once encoded for the HTTPS answer, above the {HTTPS_OUTPUT_MAX_BYTES} an HTTPS call returns. Return less, or store the result and return a reference to it."
+        ));
+    }
+    Ok(Some(value))
+}
+
+#[cfg(test)]
+mod https_output_tests {
+    use super::*;
+    use api_client::ExecutionOutput;
+
+    #[test]
+    fn each_format_is_carried_as_the_call_answers_it() {
+        assert_eq!(https_output(None).unwrap(), None);
+        assert_eq!(https_output(Some(&ExecutionOutput::Text("hi".into()))).unwrap(), Some(serde_json::json!("hi")));
+        assert_eq!(https_output(Some(&ExecutionOutput::Bytes(vec![0, 1, 2]))).unwrap(), Some(serde_json::json!("AAEC")));
+        assert_eq!(
+            https_output(Some(&ExecutionOutput::Json(serde_json::json!({"a": 1})))).unwrap(),
+            Some(serde_json::json!({"a": 1}))
+        );
+    }
+
+    /// Bytes grow by a third in base64, so a stdout under the run's own cap can
+    /// still be too large for the answer: that is the run's failure, with its size.
+    #[test]
+    fn an_output_too_large_for_the_answer_is_a_failure_that_says_so() {
+        let fits = vec![7u8; HTTPS_OUTPUT_MAX_BYTES / 4 * 3 - 3];
+        assert!(https_output(Some(&ExecutionOutput::Bytes(fits))).is_ok());
+        let too_large = vec![7u8; HTTPS_OUTPUT_MAX_BYTES / 4 * 3 + 3];
+        let why = https_output(Some(&ExecutionOutput::Bytes(too_large))).unwrap_err();
+        assert!(why.contains("bytes once encoded") && why.contains(&HTTPS_OUTPUT_MAX_BYTES.to_string()), "{why}");
+        let text = "\u{1}".repeat(HTTPS_OUTPUT_MAX_BYTES / 6 + 1);
+        assert!(https_output(Some(&ExecutionOutput::Text(text))).is_err(), "a text escaped past the limit");
+    }
+}
+
+#[cfg(test)]
+mod job_ticket_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_job_without_a_ticket_asks_the_keystore_nothing() {
+        assert_eq!(keystore_use(true, Some("t"), true), KeystoreUse::Ticketed("t"));
+        assert_eq!(keystore_use(true, Some("t"), false), KeystoreUse::Ticketed("t"));
+        // No ticket: a call that names a secret row is refused, any other runs without a keystore.
+        assert_eq!(keystore_use(true, None, true), KeystoreUse::Refused);
+        assert_eq!(keystore_use(true, None, false), KeystoreUse::None);
+        // A worker with no keystore has nothing to refuse for.
+        assert_eq!(keystore_use(false, None, true), KeystoreUse::None);
+        assert_eq!(keystore_use(false, Some("t"), true), KeystoreUse::None);
+    }
+
+    fn code() -> &'static str {
+        include_str!("main.rs")
+    }
+
+    fn body_of(name: &str) -> &'static str {
+        let src = code();
+        let from = src.find(name).unwrap_or_else(|| panic!("`{name}` exists"));
+        &src[from..from + src[from..].find("\n}\n").expect("it ends")]
+    }
+
+    /// The job's own keystore client is the only one its run uses, and the
+    /// run's storage, VRF and wallet hosts follow the ticket.
+    #[test]
+    fn a_runs_hosts_follow_its_ticket() {
+        let job = body_of("async fn handle_execute_job(");
+        let decided = job.find("let job_keystore = match keystore_use(").expect("the ticket decides the keystore");
+        let shadowed = job.find("let keystore_client = job_keystore.as_ref();").expect("the job's client replaces the process's");
+        assert!(decided < shadowed);
+        let first_use = job.find("keystore_client.").or_else(|| job.find("(keystore_client,")).expect("the keystore is used");
+        assert!(job[..shadowed].matches("decrypt_secrets").count() == 0, "no secret is asked for before the job's client is in place");
+        assert!(shadowed < first_use || job[first_use..shadowed].contains("keystore_client.is_some()"));
+        assert_eq!(job.matches("job_ticket: kc.job_ticket().map(str::to_string),").count(), 2, "the storage and the VRF hosts carry the ticket");
+        assert!(job.contains("wallet_id.filter(|_| job.ticket.is_some())"), "a run with no ticket gets no wallet host");
+    }
+
+    /// A top-up is resumed on chain, or its key registered, only with the
+    /// keystore's statement in hand.
+    #[test]
+    fn a_top_up_is_resumed_only_with_the_keystores_statement() {
+        let task = body_of("async fn process_topup_task(");
+        let guard = task.find("if statement.is_none() {").expect("a top-up with no statement stops");
+        let init = task.find(".init_payment_key(").expect("a creation is registered");
+        let resume = task.find(".resume_topup(").expect("a top-up is resumed");
+        assert!(guard < init && guard < resume, "the statement is checked before anything is sent");
+        assert!(task[guard..init].contains("anyhow::bail!"), "and its absence ends the task");
+        assert!(task.contains("ask_until_answered(&api_client::CREDITABLE_RETRY_DELAYS"), "a keystore that is not ready yet is asked again");
+    }
+
+    #[tokio::test]
+    async fn a_keystore_that_is_not_ready_is_asked_again_and_a_refusal_is_final() {
+        let pauses = [std::time::Duration::ZERO; 3];
+        let not_yet = || anyhow::Error::new(keystore_client::TryAgainShortly).context("503");
+
+        // Ready on the third ask.
+        let asked = AtomicUsize::new(0);
+        let answer = ask_until_answered(&pauses, || async {
+            match asked.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(not_yet()),
+                _ => Ok("answered"),
+            }
+        })
+        .await;
+        assert_eq!((answer.unwrap(), asked.load(Ordering::SeqCst)), ("answered", 3));
+
+        // Never ready: one ask, and one more per pause.
+        let asked = AtomicUsize::new(0);
+        let answer: Result<()> = ask_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(not_yet())
+        })
+        .await;
+        assert!(answer.unwrap_err().downcast_ref::<keystore_client::TryAgainShortly>().is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), pauses.len() + 1);
+
+        // Any other failure is an answer: asked once.
+        let asked = AtomicUsize::new(0);
+        let answer: Result<()> = ask_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("Payment key top-up failed (400): this is not the payment key's blob"))
+        })
+        .await;
+        assert!(answer.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// A project read the RPC failed is asked again; an answer — the project,
+    /// or that there is none — is taken at once.
+    #[tokio::test]
+    async fn a_project_read_the_rpc_failed_is_asked_again_and_an_answer_is_final() {
+        let pauses = [std::time::Duration::ZERO; 3];
+
+        let asked = AtomicUsize::new(0);
+        let answer = read_until_answered(&pauses, || async {
+            match asked.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(anyhow::anyhow!("RPC request failed: timeout")),
+                _ => Ok(Some("project")),
+            }
+        })
+        .await;
+        assert_eq!((answer.unwrap(), asked.load(Ordering::SeqCst)), (Some("project"), 3));
+
+        let asked = AtomicUsize::new(0);
+        let answer = read_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok::<Option<&str>, anyhow::Error>(None)
+        })
+        .await;
+        assert_eq!((answer.unwrap(), asked.load(Ordering::SeqCst)), (None, 1), "no project is an answer");
+
+        let asked = AtomicUsize::new(0);
+        let answer: Result<Option<&str>> = read_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("RPC request failed: timeout"))
+        })
+        .await;
+        assert!(answer.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), pauses.len() + 1);
+
+        // An answer the contract gave that cannot be read is final: asked once.
+        let asked = AtomicUsize::new(0);
+        let answer: Result<Option<&str>> = read_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("expected value at line 1").context(near_client::UnreadableView("get_version")))
+        })
+        .await;
+        assert!(answer.unwrap_err().downcast_ref::<near_client::UnreadableView>().is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(include_str!("main.rs").contains("read_until_answered(&PROJECT_READ_PAUSES, || near_client.fetch_project(project_id))"));
+    }
+
+    /// A task from the chain is held to the contract's pending request before
+    /// anything is claimed: the check comes before the claim in the handler,
+    /// only an HTTPS call skips it, and a request the contract does not hold is
+    /// read again over the pauses before the task is dropped.
+    #[tokio::test]
+    async fn a_task_from_the_chain_is_checked_against_the_contract_before_its_claim() {
+        let source = include_str!("main.rs");
+        let check = source.find("if !is_https_call {\n        let pending = tokio::time::timeout(\n            PRE_CLAIM_READS,\n            read_until_answered(&PROJECT_READ_PAUSES").expect("the check");
+        assert!(source.contains("+ PRE_CLAIM_READS.as_secs()"), "the reads are counted in the iteration's timeout");
+        assert!(
+            source.contains("let opens_secret_rows = job.compile_error.is_none() &&"),
+            "a failed preparation is reported, not refused for want of a ticket"
+        );
+        let mismatch = source.find("event_monitor::chain_task_mismatch(&execution_request, pending)").expect("the comparison");
+        let claim = source.find("    let claim_response = match api_client\n        .claim_job(").expect("the claim");
+        assert!(check < mismatch && mismatch < claim);
+
+        let pauses = [std::time::Duration::ZERO; 3];
+        let asked = AtomicUsize::new(0);
+        let answer: Result<serde_json::Value> = read_until_answered(&pauses, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::Error::new(NotPending(5)))
+        })
+        .await;
+        assert!(answer.unwrap_err().downcast_ref::<NotPending>().is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), pauses.len() + 1, "a request not yet final is asked again");
+    }
+}
+
+#[cfg(test)]
+mod the_top_up_task_as_a_whole {
+    use super::*;
+    use crate::outlayer_storage::fake_http::{serve, FakeServer};
+    use serde_json::json;
+
+    const STATEMENT: &str = r#"{"keystore_public_key":"ed25519:11111111111111111111111111111111","signature":"sig"}"#;
+
+    /// A keystore that answers every top-up with `answer`, a coordinator that
+    /// accepts whatever it is sent, and a chain nothing listens on: a task
+    /// that reaches the contract fails there, and the test sees how far it got.
+    fn stand(answer: (u16, String)) -> (KeystoreClient, NearClient, ApiClient, FakeServer, FakeServer) {
+        let keystore = serve(move |_, _| answer.clone());
+        let coordinator = serve(|_, _| (200, "{}".to_string()));
+        let secret_key = near_crypto::SecretKey::from_random(near_crypto::KeyType::ED25519);
+        let signer = near_crypto::InMemorySigner { account_id: "operator.test".parse().unwrap(), public_key: secret_key.public_key(), secret_key };
+        let near = NearClient::new("http://127.0.0.1:1".to_string(), signer, "outlayer.test".parse().unwrap()).unwrap();
+        (
+            KeystoreClient::new(vec![keystore.url.clone()], "worker-token".to_string()).unwrap(),
+            near,
+            ApiClient::new(coordinator.url.clone(), "worker-token".to_string()).unwrap(),
+            keystore,
+            coordinator,
+        )
+    }
+
+    fn task(amount: &str) -> api_client::TopUpTaskData {
+        api_client::TopUpTaskData {
+            data_id: "00".repeat(32),
+            owner: "alice.near".to_string(),
+            nonce: 3,
+            amount: amount.to_string(),
+            encrypted_data: "the event's blob".to_string(),
+        }
+    }
+
+    fn named(new_blob: Option<&str>, statement: bool) -> (u16, String) {
+        let statement: serde_json::Value = if statement { serde_json::from_str(STATEMENT).unwrap() } else { serde_json::Value::Null };
+        (200, json!({
+            "new_encrypted_data": new_blob, "new_balance": if new_blob.is_some() { "1250" } else { "0" },
+            "key_hash": "ab".repeat(32), "project_ids": ["a.near/p"], "max_per_call": "500", "statement": statement,
+        }).to_string())
+    }
+
+    /// The keystore is asked by the key's owner, nonce and amount — never with
+    /// the blob the event carried — and a key's creation is registered in the
+    /// coordinator with the keystore's statement as it came.
+    #[tokio::test]
+    async fn a_creation_is_registered_by_the_keystores_statement() {
+        let (keystore_client, near, api, keystore, coordinator) = stand(named(None, true));
+        let done = process_topup_task(&keystore_client, &near, &api, &task("0")).await.expect("registered");
+        assert_eq!(done.tx_hash, "init_only");
+
+        let asked = keystore.seen();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].path, "/payment-key/top-up");
+        assert_eq!(asked[0].body, json!({ "owner": "alice.near", "nonce": 3, "amount": "0" }));
+        assert_eq!(asked[0].job_ticket, None, "a top-up is no job's");
+
+        let sent = coordinator.seen();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].path, "/payment-keys/init");
+        assert_eq!(sent[0].body["key_hash"], "ab".repeat(32));
+        assert_eq!(sent[0].body["statement"], serde_json::from_str::<serde_json::Value>(STATEMENT).unwrap());
+    }
+
+    /// With no statement the task ends before the coordinator or the chain
+    /// hears of it, for a creation and for a top-up alike.
+    #[tokio::test]
+    async fn without_a_statement_nothing_is_registered_and_nothing_resumed() {
+        for (amount, blob) in [("0", None), ("250", Some("bmV3"))] {
+            let (keystore_client, near, api, keystore, coordinator) = stand(named(blob, false));
+            let refused = process_topup_task(&keystore_client, &near, &api, &task(amount)).await.err().expect("stopped");
+            assert!(format!("{refused:#}").contains("stated no name"), "{refused:#}");
+            assert!(!format!("{refused:#}").contains("Failed to resume TopUp on contract"), "it never reached the contract: {refused:#}");
+            assert_eq!(keystore.seen().len(), 1);
+            assert!(coordinator.seen().is_empty(), "amount {amount}");
+        }
+    }
+
+    /// A keystore's refusal is the task's answer: asked once, nothing sent on.
+    #[tokio::test]
+    async fn a_keystores_refusal_ends_the_task() {
+        let (keystore_client, near, api, keystore, coordinator) =
+            stand((400, r#"{"error":"this is not the payment key's blob"}"#.to_string()));
+        let refused = process_topup_task(&keystore_client, &near, &api, &task("250")).await.err().expect("refused");
+        assert!(format!("{refused:#}").contains("not the payment key's blob"), "{refused:#}");
+        assert_eq!(keystore.seen().len(), 1, "a refusal is not asked again");
+        assert!(coordinator.seen().is_empty());
+    }
+
+    /// A top-up with its statement goes to the contract next, and the
+    /// coordinator hears nothing from this function: the credit is sent by its
+    /// caller, after the resume landed.
+    #[tokio::test]
+    async fn a_stated_top_up_is_resumed_on_the_contract_before_anything_is_credited() {
+        let (keystore_client, near, api, _keystore, coordinator) = stand(named(Some("bmV3"), true));
+        let failed = process_topup_task(&keystore_client, &near, &api, &task("250")).await.err().expect("no chain here");
+        assert!(format!("{failed:#}").contains("Failed to resume TopUp on contract"), "{failed:#}");
+        assert!(coordinator.seen().is_empty());
     }
 }

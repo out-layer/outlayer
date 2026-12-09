@@ -19,10 +19,12 @@ registry lists it there and nowhere else.
 | `address` | free | `get-sub-key-address` for `default`, `trading` and `bridge` on `base` are three different addresses, none of them the wallet's own (`get-address`); the empty label is `default`; `trading` on `hyperevm` is the same address as on `base` |
 | `sign` | $0.01 | `evm-sign-message("subkey-probe", utf8)` under `trading`; the module recovers the signer from the EIP-191 digest in-guest (k256) and compares it with the `trading` address. Then the same with the empty label: it must sign, and recover to the `default` sub-key — never to the wallet's own address (`get-address`) |
 | `foreign_label` | free | `hl.trading`, `near-email:send`, `Trading`, `a b`, `connector.mercury.trading` (all `invalid_label`) and `trading` on `near`/`solana` (refused by the coordinator) — every one must be a refusal |
+| `sign_typed` | $0.01 | `evm-sign-typed-data` over a fixed EIP-712 document and `evm-sign-transaction` over a fixed unsigned EIP-1559 transaction (chain 8453, never broadcast), both under `trading`. `ok` means both signatures came back as 65-byte r‖s‖v; the caller recovers each to `address` (`tests/wallet_probe_e2e.sh` K4) |
 
 `ok` is the verdict; `detail` says why. `address` carries the addresses,
 `sign` the signature and both signers, `foreign_label` every refusal it got and
-any request that was accepted but must not have been.
+any request that was accepted but must not have been, `sign_typed`
+`typed_signature`, `tx_signature` and the `trading` `address`.
 
 ## Calling it
 
@@ -41,9 +43,10 @@ wallet's id (what `GET /wallet/v1/address` returns as `wallet_id`), and it may
 only confirm the wallet the key identifies, never choose another. Without a
 wallet the module still runs, and every wallet function answers `no_wallet`.
 
-`sign` is gated by the wallet's `evm_sign` capability: a wallet with no policy
-is unrestricted; one with a policy needs `evm_sign.allowed: true`, or the
-operation answers `policy_denied`.
+`sign` and `sign_typed` are gated by the wallet's `evm_sign` capability: a
+wallet with no policy is unrestricted; one with a policy needs
+`evm_sign.allowed: true`, or the operation answers `policy_denied`. The raw
+transaction in `sign_typed` also needs `evm_sign.raw_tx: true` under a policy.
 
 ## Building and publishing
 

@@ -187,7 +187,7 @@ impl Config {
     /// Required environment variables:
     /// - API_BASE_URL: Coordinator API URL (e.g., http://localhost:8080)
     /// - API_AUTH_TOKEN: Bearer token for API authentication
-    /// - NEAR_RPC_URL: NEAR RPC endpoint (e.g., https://rpc.testnet.near.org)
+    /// - NEAR_RPC_URL: NEAR RPC endpoint (e.g., https://rpc.testnet.fastnear.com)
     /// - OFFCHAINVM_CONTRACT_ID: OffchainVM contract account ID
     /// - OPERATOR_ACCOUNT_ID: Worker operator account ID
     /// - OPERATOR_PRIVATE_KEY: Worker operator private key (ed25519:...)
@@ -399,23 +399,7 @@ impl Config {
             .ok()
             .filter(|t| !t.trim().is_empty());
 
-        let tee_mode_raw = env::var("TEE_MODE")
-            .unwrap_or_else(|_| "none".to_string());
-        // Remove quotes if present (Phala Cloud may add them)
-        let tee_mode = tee_mode_raw
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_lowercase();
-
-        // Validate TEE mode (case-insensitive, trimmed)
-        if !["outlayer_tee", "none"].contains(&tee_mode.as_str()) {
-            anyhow::bail!(
-                "Invalid TEE_MODE: received '{}' (raw: '{:?}'), must be 'outlayer_tee' or 'none' (case-insensitive)",
-                tee_mode,
-                tee_mode_raw
-            );
-        }
+        let tee_mode = tee_mode_of(env::var("TEE_MODE").ok())?;
 
         require_https_in_tee(&tee_mode, &api_base_url, keystore_base_urls.as_deref())?;
 
@@ -763,6 +747,21 @@ impl Config {
     }
 }
 
+/// `TEE_MODE`, trimmed, unquoted (Phala Cloud may add quotes) and lowercased. Unset is the TEE:
+/// running without attestation is something a deployment says (`none`).
+fn tee_mode_of(raw: Option<String>) -> Result<String> {
+    let Some(raw) = raw else { return Ok("outlayer_tee".to_string()) };
+    let mode = raw.trim().trim_matches('"').trim_matches('\'').to_lowercase();
+    if !["outlayer_tee", "none"].contains(&mode.as_str()) {
+        anyhow::bail!(
+            "Invalid TEE_MODE: received '{}' (raw: '{:?}'), must be 'outlayer_tee' or 'none' (case-insensitive)",
+            mode,
+            raw
+        );
+    }
+    Ok(mode)
+}
+
 /// In a TEE the worker reaches the coordinator and the keystores over https only: its token, its
 /// TEE session and the secrets it asks for travel to these addresses, and TLS is what makes the
 /// address in its (measured) compose the party it talks to.
@@ -845,6 +844,16 @@ mod tests {
         // Test invalid memory limit
         config.compile_memory_limit_mb = 100;
         assert!(config.validate().is_err());
+    }
+
+    /// `TEE_MODE` unset is the TEE; `none` is said, in any case and quoting.
+    #[test]
+    fn an_unset_tee_mode_is_the_tee() {
+        assert_eq!(tee_mode_of(None).unwrap(), "outlayer_tee");
+        assert_eq!(tee_mode_of(Some(" \"None\" ".to_string())).unwrap(), "none");
+        assert_eq!(tee_mode_of(Some("OUTLAYER_TEE".to_string())).unwrap(), "outlayer_tee");
+        assert!(tee_mode_of(Some("tdx".to_string())).is_err());
+        assert!(tee_mode_of(Some(String::new())).is_err());
     }
 
     /// A TEE executor without a keystore would boot and then fail every secrets job, so the

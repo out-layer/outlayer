@@ -393,7 +393,7 @@ cmd_reset() {
 # a random-register bearer key with no on-chain policy): deploy a MAINNET vault,
 # derive a sub-wallet, store an on-chain policy with approval.threshold + the
 # default-DENY `confidential` capability, then drive the same NEP-413 approver
-# `vote` helper T9/T10 use: sign `approve:{approval_id}:{wallet_pubkey}:{request_hash}`
+# `vote` helper T9/T10 use: sign `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`
 # and POST /wallet/v1/approve/{approval_id}.
 #
 # GATE: require_confidential_enabled (ONECLICK_CONFIDENTIAL_JWT) like every live
@@ -522,13 +522,14 @@ cmd_multisig() {
     sleep 5
     echo -e "  ${GREEN}policy stored${NC}"
 
-    # vote helper: identical binding to T9/T10 — fetch wallet_pubkey from the approval,
-    # sign NEP-413 `{vote}:{approval_id}:{wallet_pubkey}:{request_hash}`, POST it.
+    # vote helper: identical binding to T9/T10 — fetch wallet_pubkey and valid_until from the approval,
+    # sign NEP-413 `{vote}:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`, POST it.
     vote() {
-        local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk
-        wpk=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid" | jq -r '.wallet_pubkey // empty')
+        local v=$1 aid=$2 h=$3 priv=$4 pub=$5 acct=$6 nonce sj sig wpk vu det
+        det=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$aid")
+        wpk=$(echo "$det" | jq -r '.wallet_pubkey // empty'); vu=$(echo "$det" | jq -r '.valid_until // empty')
         nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
-        sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
+        sj=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$priv" "$RECOVERY_BIN" sign-nep413 --message "$v:$aid:$wpk:$h:$vu" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce")
         sig=$(echo "$sj" | jq -r '.signature')
         curl -sS -o /tmp/conf_vote.body -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/$v/$aid" -H 'Content-Type: application/json' \
             -d "$(jq -nc --arg s "$sig" --arg pk "$pub" --arg ac "$acct" --arg nc "$nonce" '{signature:$s,public_key:$pk,account_id:$ac,nonce:$nc}')"
@@ -556,7 +557,7 @@ cmd_multisig() {
 
     # ── 2: sign+submit the approver YES over the API-provided request_hash (threshold=1) ──
     if [ -n "$AID" ] && [ -n "$RH" ]; then
-        echo -e "${CYAN}[2/3] approver YES vote over approve:$AID:<wallet_pubkey>:$RH …${NC}"
+        echo -e "${CYAN}[2/3] approver YES vote over approve:$AID:<wallet_pubkey>:$RH:<valid_until> …${NC}"
         local APPROVAL_H C
         APPROVAL_H=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$AID" | jq -r '.request_hash // empty')
         [ "$APPROVAL_H" = "$RH" ] && mpass "approval.request_hash matches the swap response request_hash" \

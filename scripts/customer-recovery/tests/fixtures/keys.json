@@ -1,0 +1,23 @@
+{
+  "keys": "a key is ML-DSA.KeyGen_internal (FIPS 204) of its 32-byte seed; key_hash = SHA3-256(\"near:ml-dsa-65-pubkey-hash:v1\" ‖ public key); public_key_sha256 = SHA-256(public key)",
+  "owner": "alice.near",
+  "wallet_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "tee": {
+    "owner_master": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+    "derivation": "wallet-contract:ml-dsa-65:7c9e6679-7425-40de-944b-e07fc1f90ae7",
+    "seed_rule": "seed = HMAC-SHA256(key = owner_master, derivation)",
+    "seed": "a3dd9fd8733630b317c25ec8d9851c298cdcdee8de35ae38dfb47e7870cfd0aa",
+    "public_key_sha256": "5e64421992196109279328ff1ad7442f5334af5a14429cd05b1b9218011f8e6a",
+    "key_hash": "da5c8e0e57b15ab57e0f91ab396a0754b27786676dd582ebe32197cd4f6ac992"
+  },
+  "agent": {
+    "nep413_recipient": "outlayer-agent-key",
+    "nep413_nonce": "6f75746c617965722f6167656e742d6b65792f76322f6e6f6e63650000000000",
+    "nep413_message": "This signature is the key of your OutLayer agent. Sign it only on app.outlayer.ai, when you set up or recover an agent.\nOwner: alice.near\nWallet: 7c9e6679-7425-40de-944b-e07fc1f90ae7",
+    "derivation": "seed = HMAC-SHA256(key = \"outlayer/agent-key/v2\", signature ‖ nep413_message)",
+    "signature": "51515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151",
+    "seed": "70100884a3156b7c58be75b339c81b44d1fc129d0d2ca799d6ed3263f59e12ea",
+    "public_key_sha256": "ad4e0d2f075af58898ce348e7b623d02ef5763ec0061d27c49027ed9b173d058",
+    "key_hash": "ff968df88ee1a7f3050c6f1b8308462685f1ddb24689eca5bbead1567593b575"
+  }
+}

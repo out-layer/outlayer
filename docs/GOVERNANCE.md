@@ -69,6 +69,7 @@ near account list-keys worker.outlayer.near network-config mainnet now
 | Replace the operations owner of any contract | `SetOwner`, or a `Call` to `set_owner` |
 | Replace a contract's governance account or the main contract's operator | A `Call` to `set_governance` / `set_operator` |
 | Change the stablecoin the main contract accepts | A `Call` to `set_payment_token_contract` |
+| Approve a build of the wallet contract that keystores sign for (on-chain custody) | `ApproveWalletContract`: the code hash of the build. A later build is approved beside the earlier ones, since an account stays on the build it was installed with. `RevokeWalletContract` takes one off. Both wait out the delay |
 | Move a balance held by the main contract (a rescue) | A `Call` to `gov_transfer` |
 | Revoke keystore keys | `propose_revoke_keystore_keys`, decided by the members' vote |
 
@@ -115,6 +116,7 @@ None of them touches code, keys, members, the delay or build approvals.
 | DAO | `cancel` | Cancel a pending or approved proposal | A brake on a mistaken proposal. It cannot cancel a proposal that replaces an owner, a governance account or an operator — the owner cannot keep itself in place |
 | DAO, register | `update_collateral` | Store Intel's TDX reference data (at most 128 KiB per slot) | Intel republishes it about monthly, and every registration verifies against it |
 | Register | `remove_approved_measurements`, `clear_all_approved_measurements` | Revoke worker builds | The fast brake on a bad worker build |
+| DAO | `remove_approved_wallet_contract` | Take a wallet contract build off the list | The fast brake on a bad build: keystores stop signing for its accounts at once. It moves nothing: what lies on them moves by their own keys or through the owner's exit |
 | Register | `remove_worker_keys` | Remove worker keys | Retires keys of stopped workers |
 | Main | `set_paused` | Pause new requests, projects and policy changes | An emergency stop. While paused, users can still freeze their wallets, and refunds and withdrawals keep working |
 | Main | `set_pricing`, `set_subscription_plans`, `set_project_pricing`, `remove_project_pricing` | Prices of execution and of plans | Prices follow costs and the market |

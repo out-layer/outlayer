@@ -41,7 +41,7 @@ are enabled for arbitrary repositories is listed on
 | `executor/` | wasmtime execution of WASI P1 modules and P2 components ([README](src/executor/README.md)) |
 | `wasm_cache.rs`, `compiled_cache.rs` | Local cache of wasm bytes and of compiled modules |
 | `near_client.rs` | Submits results on chain: `resolve_execution` for a small result, `submit_execution_output_and_resolve` for a large one; top-up and payment-key resumes |
-| `keystore_client.rs` | Secret decryption (`/decrypt`) against the keystore TEE |
+| `keystore_client.rs` | Secret decryption (`/decrypt`) and payment-key top-ups (`/payment-key/top-up`: the keystore reads the key's row from the contract itself; the worker carries its signed statement of the key's name to the coordinator) against the keystore TEE. A job's requests — `/decrypt`, and the storage and VRF hosts' — carry the ticket the coordinator issued at claim (`X-Job-Ticket`), which is what tells the keystore whose run it is; a job claimed with no ticket asks the keystore nothing |
 | `event_monitor.rs` | Optional: reads contract events from neardata and relays them to the coordinator |
 | `ops_events.rs` | Counts errors and attack signals as codes and reports them with the heartbeat (see [Ops events](#ops-events)) |
 | `outlayer_*`, `signing_keys/`, `encryption_keys/`, `tasks/` | Host interfaces for components (see [Host functions](#host-functions)) |

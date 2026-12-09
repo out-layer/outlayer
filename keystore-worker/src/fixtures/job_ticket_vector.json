@@ -1,0 +1,22 @@
+{
+  "about": "A job ticket as the coordinator issues it and the keystore verifies it. The signing key is this vector's own and signs nothing else. The same file is in outlayer-coordinator/src/fixtures and near-offshore/keystore-worker/src/fixtures.",
+  "signing_key_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+  "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+  "valid_at": 1000,
+  "ticket": {
+    "v": 1,
+    "job_id": 7,
+    "kind": "onchain",
+    "request_id": 42,
+    "project_id": null,
+    "project_uuid": null,
+    "code_repo": null,
+    "code_wasm_hash": "abababababababababababababababababababababababababababababababab",
+    "user_account_id": "alice.near",
+    "predecessor_id": "dao.near",
+    "vrf_sender": "alice.near",
+    "not_before": 900,
+    "expires_at": 1100
+  },
+  "wire": "eyJ2IjoxLCJqb2JfaWQiOjcsImtpbmQiOiJvbmNoYWluIiwicmVxdWVzdF9pZCI6NDIsInByb2plY3RfaWQiOm51bGwsInByb2plY3RfdXVpZCI6bnVsbCwiY29kZV9yZXBvIjpudWxsLCJjb2RlX3dhc21faGFzaCI6ImFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIiLCJ1c2VyX2FjY291bnRfaWQiOiJhbGljZS5uZWFyIiwicHJlZGVjZXNzb3JfaWQiOiJkYW8ubmVhciIsInZyZl9zZW5kZXIiOiJhbGljZS5uZWFyIiwibm90X2JlZm9yZSI6OTAwLCJleHBpcmVzX2F0IjoxMTAwfQ.R6l6p_LUP23pLbiG9SC4MLUhnf1UxM7sGETn5fwZo5kv9NeHdcIBIEf16NmnA3ZdR2HIsBu2cvxlgd37ptMvAg"
+}

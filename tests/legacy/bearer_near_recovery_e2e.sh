@@ -123,8 +123,8 @@ PARENT_PRIVKEY=$(jq -r '.private_key' "$CREDS_FILE")
 bn_address() {
   local seed=$1 vault=$2 label=$3
   local token
-  token=$("$RECOVERY_BIN" sign-bearer-near \
-    --private-key "$PARENT_PRIVKEY" --account-id "$PARENT" --seed "$seed" \
+  token=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$PARENT_PRIVKEY" "$RECOVERY_BIN" sign-bearer-near \
+    --account-id "$PARENT" --seed "$seed" \
     ${vault:+--vault-id "$vault"})
   local resp http
   resp=$(curl -sS -w '\nHTTP:%{http_code}' -G "$COORDINATOR_URL/wallet/v1/address" \
@@ -142,8 +142,8 @@ bn_address() {
 bn_sign_message() {
   local seed=$1 vault=$2 msg=$3
   local token
-  token=$("$RECOVERY_BIN" sign-bearer-near \
-    --private-key "$PARENT_PRIVKEY" --account-id "$PARENT" --seed "$seed" \
+  token=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$PARENT_PRIVKEY" "$RECOVERY_BIN" sign-bearer-near \
+    --account-id "$PARENT" --seed "$seed" \
     ${vault:+--vault-id "$vault"})
   curl -sS -w '\nHTTP:%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/sign-message" \
     -H "Authorization: Bearer near:$token" \
@@ -216,8 +216,8 @@ log "6. Generate sovereign parent keypair"
 KEY_DIR="${KEY_DIR:-/tmp/bn-recov-e2e}"
 mkdir -p "$KEY_DIR" && chmod 700 "$KEY_DIR"
 KEY_FILE="$KEY_DIR/$VAULT_ID.json"
-"$RECOVERY_BIN" generate-key > "$KEY_FILE"
-chmod 600 "$KEY_FILE"
+rm -f -- "$KEY_FILE"
+"$RECOVERY_BIN" generate-key --key-file "$KEY_FILE" >/dev/null
 NEW_PARENT_PUBKEY=$(jq -r '.public_key' "$KEY_FILE")
 NEW_PARENT_PRIVKEY=$(jq -r '.private_key' "$KEY_FILE")
 pass "new sovereign pubkey: $NEW_PARENT_PUBKEY (priv in $KEY_FILE)"
@@ -269,16 +269,18 @@ fi
 
 log "9. Recover per-vault master via MPC CKD using NEW parent key"
 RECOVERY_RC=0
+MASTER_FILE=$(mktemp -u -t recovered_master.XXXXXX)
 RECOVERY_OUT=$(VAULT_PRIVATE_KEY="$NEW_PARENT_PRIVKEY" "$RECOVERY_BIN" \
   --vault-id "$VAULT_ID" \
   --from-chain \
+  --master-file "$MASTER_FILE" \
   --rpc-url "$RPC_URL" \
   --mpc-contract "$MPC_CONTRACT_ID" \
   --nearblocks-url "$NEARBLOCKS_URL" 2>&1) || RECOVERY_RC=$?
 echo "$RECOVERY_OUT" >&2
 [[ $RECOVERY_RC -eq 0 ]] || fail "customer-recovery exited $RECOVERY_RC"
-MASTER_HEX=$(echo "$RECOVERY_OUT" | awk -F= '/^master_hex=/{print $2; exit}')
-[[ -n "$MASTER_HEX" && ${#MASTER_HEX} -eq 64 ]] || fail "no master_hex (got: '$MASTER_HEX')"
+MASTER_HEX=""; [[ -f "$MASTER_FILE" ]] && { MASTER_HEX=$(<"$MASTER_FILE"); rm -f -- "$MASTER_FILE"; }
+[[ -n "$MASTER_HEX" && ${#MASTER_HEX} -eq 64 ]] || fail "customer-recovery wrote no master (${#MASTER_HEX} characters read)"
 pass "per-vault master recovered locally (64 hex chars, hidden)"
 
 # ─── 10. Offline-derive all 3 user wallets ───────────────────────
@@ -299,9 +301,10 @@ for i in 0 1 2; do
   # vault_id to reproduce the coordinator-side wallet_id.
   wallet_id_local=$("$RECOVERY_BIN" compute-wallet-id \
     --account-id "$PARENT" --seed "$seed" --vault-id "$VAULT_ID")
-  derived=$("$RECOVERY_BIN" derive-wallet-key --master "$MASTER_HEX" --wallet-id "$wallet_id_local")
+  derived_file=$(mktemp -u -t derived_keys.XXXXXX)
+  derived=$(CUSTOMER_RECOVERY_MASTER="$MASTER_HEX" "$RECOVERY_BIN" derive-wallet-key --wallet-id "$wallet_id_local" --keys-file "$derived_file")
   derived_addr=$(echo "$derived" | jq -r '.near_address')
-  derived_priv=$(echo "$derived" | jq -r '.private_key')
+  derived_priv=$(jq -r '.private_key' "$derived_file"); rm -f -- "$derived_file"
   ADDRS_POST+=("$derived_addr")
   PRIVKEYS_POST+=("$derived_priv")
   echo "  user $((i+1)): seed=$seed" >&2

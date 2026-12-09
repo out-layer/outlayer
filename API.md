@@ -33,6 +33,7 @@ dashboard host `app.outlayer.ai` serves no API.
 |--------|---------|---------|
 | `X-Payment-Key: owner:nonce:secret` | `/call`, `/calls/{id}`, `/payment-keys/balance`, `/subscription/*` | A payment key: a funded key, a subscription, or the wallet's trial key |
 | `Authorization: Bearer wk_...` or `Bearer near:...` | All wallet endpoints, `POST /trial-key`, `GET /calls/{id}` | Wallet API key, or a deterministic wallet's NEAR signature. It runs the wallet and does not pay: on `/call` alone it is refused as `401 wk_is_not_a_payer` |
+| `x-agent-account`, `x-agent-timestamp`, `x-agent-nonce`, `x-agent-signature` | `/wallet/contract/v1/*` | The agent's own ML-DSA-65 key, one of the pair in its wallet contract: each request is signed by it, and `x-agent-signature` is 3309 bytes in base64 with padding (4412 characters). No API key on these routes |
 | `X-Wallet-Id` | `/call` to a connector that acts on the wallet | The paying key's own wallet (`wallet_id` from `GET /wallet/v1/address`); without it the run has no wallet |
 | _(none)_ | `/register`, public read endpoints | No auth |
 
@@ -83,13 +84,41 @@ secret issued by the NEAR MPC network. All endpoints except `/register` require
 | POST | `/wallet/v1/intents/deposit/cross-chain` | Cross-chain deposit via 1Click (alias `/wallet/v1/deposit-intent`); `/cross-chain/status` + `/cross-chain/list` available · **mainnet only** |
 | POST/GET | `/wallet/v1/limit-orders` | Create / list limit orders (via 1Click); `/{id}`, `/{id}/cancel`, `/cancel-all` |
 | POST | `/wallet/v1/create-payment-key` | A key with money on it — no call limit (USDC or NEAR deposit) |
-| GET | `/wallet/v1/policy` | The wallet's policy |
-| POST | `/wallet/v1/sign-policy` · `/encrypt-policy` | Prepare a policy for storing on chain (spend limits, allowlists) |
+| GET | `/wallet/v1/policy` | One of the wallet's policies, `?of=agent` (absent) or `?of=wallet_contract`: the answer names it (`policy_of`), the key it is stored under (`wallet_pubkey`) and that policy's own usage. `of=wallet_contract` for a wallet with no wallet contract is `400 bad_request`. Also under the owner's session (`Bearer os_…`) with `X-Wallet-Id`, as `encrypt-policy`, `sign-policy`, `open-policy` and the status of a policy write are |
+| GET | `/wallet/v1/owner/wallets` | The wallets the signed-in owner holds (owner's session), with their wallet contracts and generations; for a wallet with a wallet contract, the key its policy is stored under (`contract_policy_pubkey`: null for a wallet with no wallet contract, or when it could not be read this time — ask again) and whether OutLayer holds that policy (`contract_policy`: null for a wallet with no wallet contract) |
+| POST | `/wallet/v1/sign-policy` · `/encrypt-policy` | Prepare a policy for storing on chain (spend limits, allowlists). `policy_of` names which of the wallet's policies (`agent`, the default, or `wallet_contract`, which is `400` for a wallet with no wallet contract); the answer names it back. `encrypt-policy` answers the ciphertext with its plaintext and the keystore's signed statement over the two, for the owner to verify before signing |
+| POST | `/wallet/v1/open-policy` | The plaintext of a policy's ciphertext (as the contract holds it) with the keystore's signed statement over the two: a stored policy read without trusting the API. `policy_of` names the policy the ciphertext is of (`agent`, the default, or `wallet_contract`, which is `400` for a wallet with no wallet contract); the answer names it back |
 | GET/POST | `/wallet/v1/approval/{id}` · `/approve/{id}` · `/reject/{id}` · `/pending_approvals` | Multisig approval flow |
 | PUT/DELETE | `/wallet/v1/api-key` · `/api-key/{key_hash}` | Register a delegate `wk_` key (for a sub-agent wallet by seed, or for a deterministic wallet by NEAR signature) / revoke one |
 | GET | `/wallet/v1/requests` · `/requests/{id}` | Request list / status |
 | GET | `/wallet/v1/audit` | Audit log |
 | POST | `/wallet/v1/delete` | Delete wallet |
+
+### On-chain custody (wallet contract)
+
+A wallet with an owner can keep its main balance in a wallet contract: a NEAR
+account, installed by the owner, that executes a request only under two
+ML-DSA-65 signatures — the agent's own key and the wallet's TEE key. The wallet's API
+key names the account; the agent's own key asks for each operation.
+
+| Method | Endpoint | Auth | Description |
+|--------|----------|------|-------------|
+| GET | `/wallet/v1/contract/key` | Wallet API key | The hash of the wallet's TEE key, one half of the pair the owner installs, with its standard, its root and the keystore's signed statement of them |
+| PUT | `/wallet/v1/contract` | Wallet API key | Name the account that is this wallet's wallet contract, with the agent's public key: the owner's account, a sub-account of it, or the `0s` address of a fresh wallet contract on an approved build. Its pair is read from the chain and must hold the hash of that key and of this wallet's TEE key. A wallet that has a wallet contract is named again with the same account only (`409` for any other) |
+| GET | `/wallet/v1/contract` | Wallet API key | The wallet contract of this wallet: its account, the agent's public key and its hash, the key root, and the key the wallet contract's policy is stored under on chain (`contract_policy_pubkey`) |
+| POST | `/wallet/v1/contract/setup` | Wallet API key | Open a setup: a one-time token for the owner's page, which the agent hands over as a link |
+| GET | `/wallet/v1/contract/setup` | Wallet API key | Collect the finished setup: the account and the owner's signature the agent's key is derived from, sealed to the agent's one-time key |
+| POST | `/wallet/v1/contract/setup/collected` | Wallet API key | The agent stored its key: the sealed key is dropped. Without it the sealed key is dropped 24 hours after the owner finished |
+| GET | `/wallet/v1/contract/setup/owner` | Setup token (`Authorization: Bearer`) | What the owner's page needs: the hash of the wallet's TEE key with the keystore's statement, the agent's one-time key and the message the agent's key is derived from |
+| POST | `/wallet/v1/contract/setup/owner` | Setup token (`Authorization: Bearer`); for a wallet that has a wallet contract, the owner's NEP-413 signature of the hand-over (`owner_signature`) | Finish: name the `0s` address of a fresh wallet contract, the owner's account or a sub-account of it, with the agent's public key, and hand the agent its sealed key; the token ends |
+| POST | `/wallet/contract/v1/operations` | Agent's signature | Ask for an operation: the wallet contract's own policy (`policy_of: wallet_contract`) judges it and counts it in its own purse, and the enclave signs its half of the request for an operation that policy allows. That policy must be stored by the wallet's exit owner: stored by any other account, every operation answers `403 policy_denied`; with no policy of its own, the built-in default judges (every operation but a call to the intents contract). A wallet has one prepared request at a time: another is `409 operation_waiting`, whose `waiting_operation_id` names it |
+| GET | `/wallet/contract/v1/operations` | Agent's signature | The operations the agent has under way, up to 100; one whose request is past use closes as it is read and is left out |
+| GET | `/wallet/contract/v1/operations/{id}` | Agent's signature | Where the operation stands |
+| POST | `/wallet/contract/v1/operations/{id}/relay` | Agent's signature | The agent adds its half: `{"agent_half": {"public_key", "signature"}}`, base64; the API joins it with the enclave's into the proof, and the wallet's own NEAR account sends the transaction to the wallet contract and pays its gas |
+
+Operations: a NEAR transfer, a contract call, a transfer inside NEAR Intents, a
+swap and a withdrawal to another chain through 1Click, a withdrawal to NEAR.
+The model, the setup and every refusal: [docs/ON_CHAIN_CUSTODY.md](docs/ON_CHAIN_CUSTODY.md).
 
 ### Confidential Intents (private balances)
 

@@ -770,7 +770,9 @@ Independent of anything you declare:
   key runs as many as its sponsor code's `max_parallel`); a further
   concurrent one is paid from the key's balance when that covers it, and is
   refused with `call_already_in_flight` (retryable) when it does not. Money-paid calls have no
-  concurrency limit and never occupy the subscription's slot.
+  concurrency limit and never occupy the subscription's slot. A synchronous
+  call is in flight until its result or the end of its 90-second window,
+  whether or not its caller stayed connected.
 * **compute** — resource limits per call, clamped to the tier's ceilings.
 
 ---

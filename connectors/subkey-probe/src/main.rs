@@ -11,6 +11,7 @@
 //! | `address` | free | the empty label is `default`; `default`/`trading`/`bridge` are three addresses, none the wallet's own (`get-address`); a label is one key on every EVM chain |
 //! | `sign` | paid | a `personal_sign` under `trading` recovers to the `trading` address; one under the empty label recovers to `default`, never to the wallet's own address |
 //! | `foreign_label` | free | a label that could spell another connector, or a sub-key on a non-EVM chain, is refused |
+//! | `sign_typed` | paid | `evm-sign-typed-data` over [`TYPED_DATA`] and `evm-sign-transaction` over [`UNSIGNED_TX`] under `trading`; the caller recovers both to the `trading` address |
 //!
 //! It is a connector (manifest with `connector_id`, deployed under
 //! `connectors.outlayer.testnet`) and imports `outlayer:wallet`, so every call
@@ -43,6 +44,18 @@ use wallet_host::outlayer::wallet::api as wallet;
 /// The EVM chain every sub-key is asked for. Any EVM name derives the same key;
 /// `address` also asks `hyperevm` to show exactly that.
 const CHAIN: &str = "base";
+
+/// The EIP-712 document `sign_typed` signs: the "Mail" example of EIP-712 on
+/// Base (chain id 8453). `tests/wallet_probe_e2e.sh` (K4) holds the same line
+/// and recovers the signer over it; a unit test below keeps the two equal.
+const TYPED_DATA: &str = r#"{"domain":{"name":"Ether Mail","version":"1","chainId":8453,"verifyingContract":"0xcccccccccccccccccccccccccccccccccccccccc"},"types":{"EIP712Domain":[{"name":"name","type":"string"},{"name":"version","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],"Person":[{"name":"name","type":"string"},{"name":"wallet","type":"address"}],"Mail":[{"name":"from","type":"Person"},{"name":"to","type":"Person"},{"name":"contents","type":"string"}]},"primaryType":"Mail","message":{"from":{"name":"Cow","wallet":"0xcd2a3d9f938e13cd947ec05abc7fe734df8dd826"},"to":{"name":"Bob","wallet":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"contents":"Hello, Bob!"}}"#;
+
+/// The unsigned EIP-1559 transaction `sign_typed` signs:
+/// `0x02 ‖ rlp(chainId 8453, nonce 0, maxPriorityFee 1 gwei, maxFee 120 gwei,
+/// gas 21000, to 0xabab…ab, value 0, data "", accessList [])`. The keystore
+/// signs keccak256 of these bytes; nothing is broadcast. The suite holds the
+/// same hex.
+const UNSIGNED_TX: &str = "0x02ea82210580843b9aca00851bf08eb00082520894abababababababababababababababababababab8080c0";
 
 #[derive(Debug, Deserialize, Default)]
 struct Input {
@@ -89,6 +102,16 @@ struct Output {
     /// A request that should have been refused but was not.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     accepted_but_should_not_be: Vec<Refusal>,
+    // ---- sign_typed ----
+    /// `evm-sign-typed-data` over [`TYPED_DATA`] under `trading`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    typed_signature: Option<String>,
+    /// `evm-sign-transaction` over [`UNSIGNED_TX`] under `trading`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tx_signature: Option<String>,
+    /// The `trading` sub-key's address: whom both signatures must recover to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
 }
 
 fn main() {
@@ -127,6 +150,7 @@ fn run(input: &Input) -> Output {
         "address" => address(op),
         "sign" => sign(op),
         "foreign_label" => foreign_label(op),
+        "sign_typed" => sign_typed(op),
         "" => Output {
             ok: false,
             operation: op.into(),
@@ -136,7 +160,7 @@ fn run(input: &Input) -> Output {
         other => Output {
             ok: false,
             operation: other.into(),
-            detail: format!("unknown operation `{other}` (address, sign, foreign_label)"),
+            detail: format!("unknown operation `{other}` (address, sign, foreign_label, sign_typed)"),
             ..Default::default()
         },
     }
@@ -343,6 +367,69 @@ fn foreign_label(op: &str) -> Output {
     out
 }
 
+/// Both remaining signing functions under `trading`: EIP-712 typed data and a
+/// raw transaction. `ok` says both signatures came back as 65-byte r‖s‖v with
+/// v ∈ {27, 28}; who signed is the caller's to recover, over the fixed
+/// [`TYPED_DATA`] and [`UNSIGNED_TX`], against `address`. The module carries no
+/// EIP-712 encoder, so it does not judge the signer itself.
+fn sign_typed(op: &str) -> Output {
+    const LABEL: &str = "trading";
+
+    let mut out = Output {
+        operation: op.into(),
+        ..Default::default()
+    };
+    match address_of(CHAIN, LABEL) {
+        Ok(a) => out.address = Some(a),
+        Err(e) => {
+            out.detail = format!("get-sub-key-address({CHAIN}, {LABEL}) failed: {e}");
+            return out;
+        }
+    }
+
+    let (json, err) = wallet::evm_sign_typed_data(CHAIN, TYPED_DATA, LABEL);
+    match signature_of("evm-sign-typed-data", &json, &err) {
+        Ok(sig) => out.typed_signature = Some(sig),
+        Err(e) => {
+            out.detail = e;
+            return out;
+        }
+    }
+
+    let (json, err) = wallet::evm_sign_transaction(CHAIN, UNSIGNED_TX, LABEL);
+    match signature_of("evm-sign-transaction", &json, &err) {
+        Ok(sig) => out.tx_signature = Some(sig),
+        Err(e) => {
+            out.detail = e;
+            return out;
+        }
+    }
+
+    out.ok = true;
+    out.detail = "typed data and a raw transaction signed under `trading`; recover both over the fixed document and transaction to `address`".into();
+    out
+}
+
+/// The `signature` of a signing answer, held to the shape every EVM signature
+/// has here: `0x` + 65 bytes, v ∈ {27, 28}.
+fn signature_of(what: &str, json: &str, err: &str) -> Result<String, String> {
+    if !err.is_empty() {
+        return Err(format!("{what} failed: {err}"));
+    }
+    let sig = serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("signature").and_then(|s| s.as_str()).map(str::to_string))
+        .ok_or_else(|| format!("{what} answer carries no `signature`"))?;
+    let bytes = hex::decode(sig.trim_start_matches("0x")).map_err(|e| format!("{what} signature hex: {e}"))?;
+    if bytes.len() != 65 || !matches!(bytes[64], 27 | 28) {
+        return Err(format!(
+            "{what} signature is not 65 bytes r‖s‖v with v 27/28 ({} bytes)",
+            bytes.len()
+        ));
+    }
+    Ok(sig)
+}
+
 /// Recover the `0x` address that produced `sig_hex` over the EIP-191 digest of
 /// `message` (`keccak256("\x19Ethereum Signed Message:\n{len}{message}")`).
 fn recover_personal_sign(message: &[u8], sig_hex: &str) -> Result<String, String> {
@@ -406,6 +493,39 @@ mod tests {
         assert_eq!(recover_personal_sign(message, &sig_hex).unwrap(), expected);
         // A different message recovers to some other address, never to ours.
         assert_ne!(recover_personal_sign(b"other", &sig_hex).unwrap(), expected);
+    }
+
+    /// The fixtures `sign_typed` signs are what they claim: a typed-data
+    /// object, and a well-formed type-2 envelope for chain 8453 — and the
+    /// suite that recovers over them holds the very same text.
+    #[test]
+    fn sign_typed_fixtures_are_well_formed_and_match_the_suite() {
+        let typed: serde_json::Value = serde_json::from_str(TYPED_DATA).expect("TYPED_DATA is JSON");
+        for key in ["domain", "types", "primaryType", "message"] {
+            assert!(typed.get(key).is_some(), "TYPED_DATA has no `{key}`");
+        }
+        assert_eq!(typed["domain"]["chainId"], 8453);
+
+        let tx = hex::decode(UNSIGNED_TX.trim_start_matches("0x")).expect("UNSIGNED_TX is hex");
+        assert_eq!(tx[0], 0x02, "an EIP-1559 envelope");
+        assert_eq!(tx[1] as usize, 0xc0 + tx.len() - 2, "the RLP list header covers the payload exactly");
+        assert_eq!(&tx[2..5], &[0x82, 0x21, 0x05], "chainId 8453");
+        assert_eq!(&tx[tx.len() - 3..], &[0x80, 0x80, 0xc0], "value 0, no data, no access list: nothing to move if broadcast");
+
+        let suite = include_str!("../../../tests/wallet_probe_e2e.sh");
+        assert!(suite.contains(TYPED_DATA), "tests/wallet_probe_e2e.sh K4 must hold TYPED_DATA verbatim");
+        assert!(suite.contains(UNSIGNED_TX), "tests/wallet_probe_e2e.sh K4 must hold UNSIGNED_TX verbatim");
+    }
+
+    #[test]
+    fn signing_answers_are_held_to_their_shape() {
+        let good = format!("0x{}1b", "11".repeat(64));
+        let answer = serde_json::json!({ "signature": good }).to_string();
+        assert_eq!(signature_of("x", &answer, "").unwrap(), good);
+        assert!(signature_of("x", "", "policy_denied: no").unwrap_err().contains("policy_denied"));
+        assert!(signature_of("x", "{}", "").unwrap_err().contains("no `signature`"));
+        let bad_v = serde_json::json!({ "signature": format!("0x{}01", "11".repeat(64)) }).to_string();
+        assert!(signature_of("x", &bad_v, "").is_err());
     }
 
     #[test]

@@ -312,10 +312,10 @@ impl Keystore {
     }
 
     /// Remove a per-customer master and drop any cached keypairs for
-    /// it. Called from the `/admin/evict-customer` endpoint when the
-    /// monitoring service detects a vault should no longer operate
-    /// (race-attack ban, etc.). Subsequent derive_* calls for this
-    /// customer will fail until `add_customer` is called again.
+    /// it. Called by the serving gate (`mpc_ckd::assert_serving_allowed`)
+    /// when a vault is no longer verified, is unlocked or is gone.
+    /// Subsequent derive_* calls for this customer will fail until
+    /// `add_customer` is called again.
     pub fn evict_customer(&self, customer: &AccountId) {
         let customer = &Customer::Vault(customer.clone());
         {
@@ -548,12 +548,7 @@ impl Keystore {
         let signing_key = SigningKey::from_bytes(&secret_bytes);
         let verifying_key = signing_key.verifying_key();
 
-        tracing::debug!(
-            customer = ?customer,
-            "Derived keypair for seed='{}', pubkey={}",
-            seed,
-            hex::encode(verifying_key.as_bytes())
-        );
+        tracing::debug!(customer = ?customer, "Derived keypair for seed='{}'", seed);
 
         // Cache the result — still under the `masters` guard taken above.
         {
@@ -563,6 +558,26 @@ impl Keystore {
         drop(masters);
 
         Ok((signing_key, verifying_key))
+    }
+
+    /// The 32 bytes `HMAC-SHA256(master, seed)` of `(customer, seed)` for the
+    /// TEE key of a wallet contract: `seed` is `custody_core`'s derivation
+    /// string, which starts at the root `wallet-contract:` and names the
+    /// algorithm. Any other string is refused, so this never hands out the
+    /// bytes an Ed25519 or secp256k1 key of the keystore is made from.
+    ///
+    /// Nothing is cached and nothing is logged, and the bytes are wiped when
+    /// the caller drops them.
+    pub fn derive_seed(&self, customer: Option<&Customer>, seed: &str) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        if !seed.starts_with(shared_tee_helpers::custody_core::keys::TEE_KEY_LABEL_ROOT) {
+            anyhow::bail!("derive_seed is for the TEE key of a wallet contract only");
+        }
+        let masters = self.masters.read().unwrap();
+        let master = Self::master_from_loaded(self.default_master, &masters, customer)?;
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&master)
+            .expect("HMAC can take key of any size");
+        mac.update(seed.as_bytes());
+        Ok(zeroize::Zeroizing::new(mac.finalize().into_bytes().into()))
     }
 
     /// Get Ed25519 public key for `(customer, seed)`.
@@ -604,26 +619,15 @@ impl Keystore {
     ///
     /// Produces a 64-char lowercase hex digest of `HMAC-SHA256(master, "secret-path:" || seed)`.
     ///
-    /// **Why this matters (Layer 2 of per-vault master derivation):** the
-    /// per-customer master is requested from MPC by signing FROM the
-    /// customer's vault account. The MPC contract derives a per-app key
-    /// from `SHA3(prefix || predecessor || derivation_path)`. If the
-    /// derivation_path were customer-controllable (e.g. literally `vault.id`
-    /// or empty string), a malicious customer with a backup vault key could
-    /// pre-empt the worker and call MPC themselves before vault-checker
-    /// runs, getting the same master.
-    ///
-    /// **Race-window protection, not forever-secret.** Before the worker's
-    /// first MPC call, the path is unguessable without OutLayer master
-    /// access — that's the property that buys us the race-window. After
-    /// the worker submits the tx, the path goes on-chain in plaintext as
-    /// part of the tx args; from that moment it is publicly visible. The
-    /// race-attack mitigation is therefore *first-write-wins*: an
-    /// off-chain indexer watches for duplicate `(predecessor, path)`
-    /// pairs and bans vaults that race the worker. Pair this with the
-    /// guarantee that a customer can't compute the path before the
-    /// worker uses it, and the attack surface collapses to a few-block
-    /// window that the indexer covers.
+    /// **Layer 2 of per-vault master derivation:** the per-customer master
+    /// is requested from MPC by signing FROM the customer's vault account,
+    /// and MPC derives it from `SHA3(prefix || predecessor || derivation_path)`.
+    /// What keeps it the keystore's is the vault, not this path: while a
+    /// vault is locked its only key is the TEE function-call key on
+    /// `request_master`, a self-call (`vault_verifier::verify_vault_for_signing`
+    /// checks that before the first request), so nobody else signs as the
+    /// vault. The path is not computable outside the TEE before the
+    /// keystore's first request, and is on chain in plaintext after it.
     ///
     /// Recovery flow still works: any approved TEE has the default
     /// master, can re-derive the same path, and gets the same master
@@ -1091,8 +1095,8 @@ mod tests {
     /// `evict_customer` drops the master and then purges the keypair cache, as two separate
     /// critical sections. A derivation that had already read the master could slip between
     /// them and insert a live `SigningKey` for the evicted vault back into the cache, where it
-    /// would stay until the process restarted — defeating `/admin/evict-customer`, which the
-    /// race-attack monitor calls precisely to get that key material out of TEE memory.
+    /// would stay until the process restarted — defeating the eviction, whose purpose is to get
+    /// that key material out of TEE memory.
     ///
     /// The property under test: once `evict_customer` has returned, NOTHING may put a key for
     /// that vault back into the cache, because there is no longer a master to derive from.
@@ -1728,9 +1732,8 @@ mod tests {
 
     #[test]
     fn isolation_evict_then_re_derive_fails_without_master() {
-        // Plan: "/admin/evict-customer: banned vault triggers eviction
-        // → next call fails verify check". At the crypto layer the
-        // evict-then-derive shape is: after evict, derive_* fails
+        // A banned vault is evicted and its next call fails the verify
+        // check. At the crypto layer the evict-then-derive shape is: after evict, derive_* fails
         // with the master-not-loaded error. The lazy-load gate
         // (mpc_ckd) is what tries to refresh on top — but if the
         // gate is bypassed (e.g. cached customer assumption broken),

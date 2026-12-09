@@ -88,6 +88,14 @@
 #       is refused by that row's condition. The prerequisite for retiring
 #       the agent-secret path: without it a wallet with no named account
 #       behind it could keep no secret at all
+#   W2  the same wallet lends a row of its own: it edits the row's condition
+#       to Whitelist[$PARENT] through /wallet/v1/call (`update_access`), and
+#       $PARENT, over HTTPS on its own key, names {wallet's implicit account,
+#       profile} and reads the wallet's canary with payer and sender = $PARENT.
+#       Each caller asks twice: $PARENT is refused by the condition before the
+#       grant and admitted after it; the AGENT2 wallet runs the project naming
+#       no row, then is refused for the row with a message naming the access
+#       condition — not a spent key, not an empty balance
 #   U5  the caller names the AUTHOR's row directly. This project's manifest
 #       already declares that profile, so naming it again makes the SAME key
 #       arrive twice and the collision rule refuses — which is correct, and is
@@ -130,12 +138,17 @@
 #   $PARENT/test-secrets published from wasi-examples/test-secrets-example
 #                        with ./build.sh (the manifest build); the `author`
 #                        profile is stored here if it is missing
-#   OWNER_PAYMENT_KEY    (M*, B*, Y1) a payment key owned by PARENT:
-#                        `outlayer keys create`, then `outlayer keys show <nonce>`
-#   AGENT_PAYMENT_KEY / AGENT_ACCOUNT   (S1, P1) a custody wallet's key and
-#                        implicit account — a wallet the rows here never name
-#   AGENT_WK             (P1) that wallet's wk_, for `secrets set-for-agent`
-#   AGENT2_PAYMENT_KEY / AGENT2_ACCOUNT   (C8) a SECOND custody wallet
+#   OWNER_PAYMENT_KEY    (M*, B*, Y1, C6, C9, D12, W2) a payment key owned by
+#                        PARENT: `outlayer keys create`, then
+#                        `outlayer keys show <nonce>`
+#   AGENT_PAYMENT_KEY / AGENT_ACCOUNT   (S1, P1, W1; W2 the account only) a
+#                        custody wallet's key and implicit account — a wallet
+#                        the rows here never name
+#   AGENT_WK             that wallet's wk_: `secrets set-for-agent` (P1), the
+#                        wallet's own transactions through /wallet/v1/call
+#                        (D2, W1, W2) and its binding (D7)
+#   AGENT2_PAYMENT_KEY / AGENT2_ACCOUNT   (C8; W1 and W2 the key only) a SECOND
+#                        custody wallet
 #   RUN_CONNECTOR_BODY=0 (P1) skip it against an older coordinator; default 1
 #   FRESH_CONNECTOR_AGENT=1   (P1) mint a wallet and a funded payment key for
 #                        the connector row, so it runs as a caller nothing else
@@ -145,7 +158,9 @@
 #
 # Money: ~10 on-chain runs at 0.1 NEAR attached (0.001 charged, the rest
 # refunded), a handful of HTTPS calls on the keys above, two storage rows, one
-# throwaway sub-account at 1 NEAR on the first run only.
+# throwaway sub-account at 1 NEAR on the first run only. W1 and W2 each store
+# and delete one row from the AGENT_WK wallet's own balance (0.1 NEAR attached,
+# the excess refunded, the deposit returned on delete).
 #
 # Run:
 #   PARENT=you.testnet ./tests/secrets_security_e2e.sh            # dry run: the plan
@@ -196,7 +211,9 @@ DEPOSIT='0.1 NEAR'
 
 MODE="${1:-}"
 if [[ "$MODE" != "--apply" ]]; then
-  sed -n '3,112p' "$0" >&2
+  # The header, from the case list through Needs and Run: every comment line
+  # up to the first line of code.
+  awk 'NR >= 3 && !/^#/ { exit } NR >= 3' "$0" >&2
   echo "  Pass --apply to run." >&2
   exit 0
 fi
@@ -1292,6 +1309,43 @@ else
   restore_row
 fi
 
+# ── the wallet lane: the AGENT_WK wallet signs on the contract itself ────────
+#
+# The wallet's key lives in the enclave, so nothing here can sign for it: every
+# transaction it makes goes through `/wallet/v1/call`, and the rows it stores
+# it owns as its implicit account. `wallet_call <method> <args-json> <gas>
+# <deposit>` sends one call and leaves WCALL_ANS (the answer) and WCALL_TX (the
+# transaction hash, empty when nothing was sent); it fails without a hash.
+WCALL_ANS=""; WCALL_TX=""
+wallet_call() {
+  WCALL_ANS=$(curl -sS --max-time 120 -X POST "$COORDINATOR_URL/wallet/v1/call" \
+    -H @<(printf '%s\n' "Authorization: Bearer $AGENT_WK") -H 'Content-Type: application/json' \
+    -d "$(jq -nc --arg c "$CONTRACT_ID" --arg m "$1" --argjson a "$2" --arg g "$3" --arg d "$4" \
+      '{receiver_id:$c, method_name:$m, args:$a, gas:$g, deposit:$d}')" 2>&1)
+  WCALL_TX=$(jq -r '.tx_hash // empty' <<<"$WCALL_ANS" 2>/dev/null)
+  [[ -n "$WCALL_TX" ]]
+}
+# `wallet_seal <profile> <secrets-json>` prints the envelope for a row the
+# wallet owns, sealed to the keystore's key for that owner, or nothing.
+wallet_seal() {
+  "$ROW_HELPER" "$PROJECT" "$1" "$AGENT_ACCOUNT" "$2" 2>/dev/null \
+    | grep -o '"encrypted_secrets_base64": "[^"]*"' | head -1 | cut -d'"' -f4
+}
+# `wallet_store_own <profile> <envelope>` — the row under the wallet's own name,
+# whitelisting only the wallet. Overwrites a row of that profile, condition too.
+wallet_store_own() {
+  wallet_call store_secrets \
+    "$(jq -nc --arg pj "$PROJECT" --arg pr "$1" --arg b "$2" --arg a "$AGENT_ACCOUNT" \
+      '{accessor:{Project:{project_id:$pj}}, profile:$pr,
+        encrypted_secrets_base64:$b, access:{Whitelist:{accounts:[$a]}}}')" \
+    100000000000000 100000000000000000000000
+}
+wallet_delete_own() { # wallet_delete_own <profile>
+  wallet_call delete_secrets \
+    "$(jq -nc --arg pj "$PROJECT" --arg pr "$1" '{accessor:{Project:{project_id:$pj}}, profile:$pr}')" \
+    100000000000000 0
+}
+
 # ── W1: the wallet lane — a wallet keeps a secret of its own ─────────────────
 #
 # The Phase 5 prerequisite. If the agent-secret machinery is to be retired, a
@@ -1307,32 +1361,21 @@ if [[ -z "$AGENT_WK" || -z "$AGENT_PAYMENT_KEY" || -z "$AGENT_ACCOUNT" ]]; then
   skip "W1 needs AGENT_WK, AGENT_PAYMENT_KEY and AGENT_ACCOUNT (one custody wallet's own credentials)"
 elif [[ -z "$AGENT2_PAYMENT_KEY" ]]; then
   skip "W1 needs AGENT2_PAYMENT_KEY — without a second wallet the refusal half cannot run, and a self-whitelist read by self would prove nothing"
-elif [[ ! -x "$SCRIPT_DIR/lib/store_row_for_owner.py" ]]; then
-  skip "W1 needs tests/lib/store_row_for_owner.py — it seals an envelope for an owner the CLI cannot sign as"
+elif [[ ! -x "$ROW_HELPER" ]]; then
+  skip "W1 needs $ROW_HELPER — it seals an envelope for an owner the CLI cannot sign as"
 else
   log "W1 a custody wallet stores its OWN row through /wallet/v1/call and reads it back"
   W1_PROFILE="wallet-own"
   W1_CANARY="w1-$(openssl rand -hex 6)"
   W1_BEFORE=$(jq -r '.updated_at // 0' <<<"$(row_of_owner "$PROJECT" "$W1_PROFILE" "$AGENT_ACCOUNT")")
-  W1_BLOB=$("$SCRIPT_DIR/lib/store_row_for_owner.py" "$PROJECT" "$W1_PROFILE" "$AGENT_ACCOUNT" \
-      "$(jq -nc --arg v "$W1_CANARY" '{USER_SECRET:$v}')" 2>/dev/null \
-    | grep -o '"encrypted_secrets_base64": "[^"]*"' | head -1 | cut -d'"' -f4)
+  W1_BLOB=$(wallet_seal "$W1_PROFILE" "$(jq -nc --arg v "$W1_CANARY" '{USER_SECRET:$v}')")
   if [[ -z "$W1_BLOB" ]]; then
     fail "W1 no envelope could be sealed for owner=$AGENT_ACCOUNT — the keystore's pubkey for that owner is what the row needs"
   else
-    W1_ANS=$(curl -sS --max-time 120 -X POST "$COORDINATOR_URL/wallet/v1/call" \
-      -H @<(printf '%s\n' "Authorization: Bearer $AGENT_WK") -H 'Content-Type: application/json' \
-      -d "$(jq -nc --arg c "$CONTRACT_ID" --arg pj "$PROJECT" --arg pr "$W1_PROFILE" \
-               --arg b "$W1_BLOB" --arg a "$AGENT_ACCOUNT" \
-        '{receiver_id:$c, method_name:"store_secrets",
-          args:{accessor:{Project:{project_id:$pj}}, profile:$pr,
-                encrypted_secrets_base64:$b, access:{Whitelist:{accounts:[$a]}}},
-          gas:"100000000000000", deposit:"100000000000000000000000"}')" 2>&1)
-    W1_TX=$(jq -r '.tx_hash // empty' <<<"$W1_ANS" 2>/dev/null)
-    if [[ -z "$W1_TX" ]]; then
-      fail "W1 the wallet could not store its own row: $(head -c 220 <<<"$W1_ANS")"
+    if ! wallet_store_own "$W1_PROFILE" "$W1_BLOB"; then
+      fail "W1 the wallet could not store its own row: $(head -c 220 <<<"$WCALL_ANS")"
     else
-      pass "W1 the wallet signed its own store_secrets (tx $W1_TX)"
+      pass "W1 the wallet signed its own store_secrets (tx $WCALL_TX)"
       # `/wallet/v1/call` answers once the transaction is IN; a FINAL view read
       # can still miss the row for a second or two. Polling here rather than
       # asserting at once is the difference between reading the chain and
@@ -1360,16 +1403,176 @@ else
         fail "W1 the second wallet neither read the secret nor was clearly refused: success=$RUN_OK err='$RUN_ERR'"
       fi
 
-      curl -sS --max-time 120 -X POST "$COORDINATOR_URL/wallet/v1/call" \
-        -H @<(printf '%s\n' "Authorization: Bearer $AGENT_WK") -H 'Content-Type: application/json' \
-        -d "$(jq -nc --arg c "$CONTRACT_ID" --arg pj "$PROJECT" --arg pr "$W1_PROFILE" \
-          '{receiver_id:$c, method_name:"delete_secrets",
-            args:{accessor:{Project:{project_id:$pj}}, profile:$pr},
-            gas:"100000000000000", deposit:"0"}')" >/dev/null 2>&1
-      note "W1 the wallet's row was deleted again, so a re-run starts from nothing"
+      # Asked of the chain, not of the answer: a re-run starts from nothing.
+      if wallet_delete_own "$W1_PROFILE"; then
+        W1_GONE=""
+        for _ in $(seq 1 15); do
+          W1_ROW=$(row_of_owner "$PROJECT" "$W1_PROFILE" "$AGENT_ACCOUNT")
+          if [[ -n "$W1_ROW" ]] && jq empty >/dev/null 2>&1 <<<"$W1_ROW" && [[ -z "$(jq -r '.encrypted_secrets // empty' <<<"$W1_ROW")" ]]; then
+            W1_GONE=1; break
+          fi
+          sleep 2
+        done
+        [[ -n "$W1_GONE" ]] \
+          && note "W1 the wallet's row was deleted again (tx $WCALL_TX)" \
+          || fail "W1 the wallet's row $AGENT_ACCOUNT/$W1_PROFILE is still on chain 30 s after its delete_secrets (tx $WCALL_TX) — delete it through /wallet/v1/call"
+        unset W1_GONE
+      else
+        fail "W1 the wallet could not delete its row $AGENT_ACCOUNT/$W1_PROFILE: $(head -c 160 <<<"$WCALL_ANS") — delete it through /wallet/v1/call"
+      fi
     fi
   fi
 fi
+fi
+
+# ── W2: the wallet lends a row of its own ────────────────────────────────────
+#
+# W1 is a wallet keeping a secret for itself; this is the same kind of row
+# granted to someone else. The wallet edits its OWN row's condition through
+# `/wallet/v1/call` — `update_access` is keyed by its predecessor, so only the
+# owning wallet can — to `Whitelist[$PARENT]`, and $PARENT, a named account
+# calling over HTTPS on its own key, names `{<wallet's implicit account>,
+# profile}` and reads the wallet's secret. The row lives under the wallet's
+# name and the reader is billed as itself: `payer` and `sender` are $PARENT.
+#
+# Each verdict is asked twice, so neither can come from a dead door. $PARENT
+# is refused by the condition before the grant and admitted after it, and both
+# callers first run the project naming no row (the control S1 uses). The
+# account the grant does not name (the AGENT2 wallet) is then refused for the
+# row, and the refusal must name the access condition: a spent key or an empty
+# balance answers with the same shape and is not the condition's verdict.
+#
+# Nothing shared changes: the row is the wallet's own profile, deleted at the
+# end. A row left by an interrupted run is overwritten by the next store, which
+# also puts its condition back to the wallet alone.
+if ! want W2; then
+  :
+elif [[ -z "$AGENT_WK" || -z "$AGENT_ACCOUNT" ]]; then
+  skip "W2 needs AGENT_WK and AGENT_ACCOUNT (the wallet that owns the row and edits its condition)"
+elif [[ -z "$OWNER_PAYMENT_KEY" ]]; then
+  skip "W2 needs OWNER_PAYMENT_KEY (a payment key owned by $PARENT, the account the grant names)"
+elif [[ -z "$AGENT2_PAYMENT_KEY" ]]; then
+  skip "W2 needs AGENT2_PAYMENT_KEY — the account the grant does not name; without it the refusal half cannot run"
+elif [[ ! -x "$ROW_HELPER" ]]; then
+  skip "W2 needs $ROW_HELPER — it seals an envelope for an owner the CLI cannot sign as"
+else
+  log "W2 the wallet grants its own row to $PARENT through /wallet/v1/call update_access"
+  W2_PROFILE="wallet-grant"
+  W2_CANARY="w2-$(openssl rand -hex 6)"
+  W2_BODY=$(jq -nc --arg a "$AGENT_ACCOUNT" --arg pr "$W2_PROFILE" \
+    '{input:{message:"w2"}, secrets_ref:{account_id:$a, profile:$pr}}')
+  W2_UPDATED=$(jq -r '.updated_at // 0' <<<"$(row_of_owner "$PROJECT" "$W2_PROFILE" "$AGENT_ACCOUNT")")
+  W2_BLOB=$(wallet_seal "$W2_PROFILE" "$(jq -nc --arg v "$W2_CANARY" '{USER_SECRET:$v}')")
+  if [[ -z "$W2_BLOB" ]]; then
+    fail "W2 no envelope could be sealed for owner=$AGENT_ACCOUNT — the keystore's pubkey for that owner is what the row needs"
+  elif ! wallet_store_own "$W2_PROFILE" "$W2_BLOB"; then
+    fail "W2 the wallet could not store its own row: $(head -c 220 <<<"$WCALL_ANS")"
+  else
+    wait_row_after "$PROJECT" "$W2_PROFILE" "$W2_UPDATED" "$AGENT_ACCOUNT" \
+      || note "W2 the row did not appear within 30 s of the store"
+    W2_LIVE=1
+
+    # The controls. Both keys must run the project when they name no row: the
+    # author's row is AllowAll, so a refusal here is the key, the balance or
+    # the project — and every verdict below would read it as the condition.
+    POLL_KEY="$OWNER_PAYMENT_KEY"
+    https_post "$OWNER_PAYMENT_KEY" "$PROJECT" '{"input":{"message":"w2-control"}}'
+    if [[ "$RUN_OK" == "true" ]]; then
+      pass "W2 control: $PARENT's key runs the project when it names no row"
+    else
+      fail "W2 control: $PARENT's key did not run the project naming no row ($RUN_OK, $(head -c 120 <<<"$RUN_ERR")) — the verdicts below would prove nothing, so they are not judged"
+      W2_LIVE=0
+    fi
+    POLL_KEY="$AGENT2_PAYMENT_KEY"
+    https_post "$AGENT2_PAYMENT_KEY" "$PROJECT" '{"input":{"message":"w2-control"}}'
+    if [[ "$RUN_OK" == "true" ]]; then
+      pass "W2 control: the AGENT2 wallet's key runs the project when it names no row"
+    else
+      fail "W2 control: the AGENT2 wallet's key did not run the project naming no row ($RUN_OK, $(head -c 120 <<<"$RUN_ERR")) — its refusal below would prove nothing, so it is not judged"
+      W2_LIVE=0
+    fi
+
+    if [[ "$W2_LIVE" == "1" ]]; then
+      # Before the grant the row names the wallet alone.
+      POLL_KEY="$OWNER_PAYMENT_KEY"
+      https_post "$OWNER_PAYMENT_KEY" "$PROJECT" "$W2_BODY"
+      if [[ "$(secret_value USER_SECRET)" == "$W2_CANARY" ]]; then
+        fail "W2 $PARENT read the wallet's row BEFORE the grant — the wallet's Whitelist[self] did not gate it"
+        W2_LIVE=0
+      elif [[ "$RUN_OK" == "false" ]] && grep -qi "access condition" <<<"$RUN_ERR"; then
+        pass "W2 before the grant, $PARENT is refused by the wallet's condition: $(head -c 90 <<<"$RUN_ERR")"
+      else
+        fail "W2 before the grant, $PARENT neither read the row nor was refused by the condition: success=$RUN_OK err='$(head -c 160 <<<"$RUN_ERR")' — the grant below would prove nothing, so it is not judged"
+        W2_LIVE=0
+      fi
+    fi
+
+    if [[ "$W2_LIVE" == "1" ]]; then
+      # The grant: the wallet's own update_access, priced by the contract
+      # against the row's real ciphertext. The deposit already held counts
+      # towards it and the excess comes back in the same transaction.
+      W2_COND=$(whitelist "$PARENT")
+      W2_PRICE=$(access_price "$PROJECT" "$W2_PROFILE" "$W2_COND" "$AGENT_ACCOUNT")
+      [[ "$W2_PRICE" =~ ^[0-9]+$ ]] || W2_PRICE=100000000000000000000000
+      W2_UPDATED=$(jq -r '.updated_at // 0' <<<"$(row_of_owner "$PROJECT" "$W2_PROFILE" "$AGENT_ACCOUNT")")
+      if ! wallet_call update_access \
+           "$(jq -nc --arg pj "$PROJECT" --arg pr "$W2_PROFILE" --argjson x "$W2_COND" \
+             '{accessor:{Project:{project_id:$pj}}, profile:$pr, new_access:$x}')" \
+           30000000000000 "$W2_PRICE"; then
+        fail "W2 the wallet could not send its own update_access: $(head -c 220 <<<"$WCALL_ANS")"
+      else
+        wait_row_after "$PROJECT" "$W2_PROFILE" "$W2_UPDATED" "$AGENT_ACCOUNT" \
+          || note "W2 the row's condition did not move within 30 s of the update_access"
+        W2_ACCESS=$(jq -Sc '.access // empty' <<<"$(row_of_owner "$PROJECT" "$W2_PROFILE" "$AGENT_ACCOUNT")" 2>/dev/null)
+        if [[ "$W2_ACCESS" != "$(jq -Sc . <<<"$W2_COND")" ]]; then
+          fail "W2 after the wallet's update_access (tx $WCALL_TX) the row's condition is '$W2_ACCESS', expected Whitelist[$PARENT]"
+        else
+          pass "W2 the wallet's own update_access landed (tx $WCALL_TX): its row now whitelists $PARENT alone"
+
+          POLL_KEY="$OWNER_PAYMENT_KEY"
+          https_post "$OWNER_PAYMENT_KEY" "$PROJECT" "$W2_BODY"
+          [[ "$RUN_OK" == "true" && "$(field .user)" == "true" && "$(secret_value USER_SECRET)" == "$W2_CANARY" ]] \
+            && pass "W2 $PARENT reads the wallet's row through the grant, with the wallet's canary" \
+            || fail "W2 $PARENT was not admitted by the wallet's grant: success=$RUN_OK user=$(field .user) err='$(head -c 160 <<<"$RUN_ERR")'"
+          if [[ "$RUN_OK" == "true" ]]; then
+            [[ "$(field .payer)" == "$PARENT" && "$(field .sender)" == "$PARENT" ]] \
+              && pass "W2 and the run is $PARENT's own: payer=$(field .payer) sender=$(field .sender) — the row's owner pays nothing and is acted as by no one" \
+              || fail "W2 the guest saw payer='$(field .payer)' sender='$(field .sender)', expected $PARENT for both"
+          fi
+
+          POLL_KEY="$AGENT2_PAYMENT_KEY"
+          https_post "$AGENT2_PAYMENT_KEY" "$PROJECT" "$W2_BODY"
+          if [[ "$(secret_value USER_SECRET)" == "$W2_CANARY" || "$(field .user)" == "true" ]]; then
+            fail "W2 an account the grant does not name READ the wallet's row"
+          else
+            answered "W2 an account the grant does not name"
+            grep -qi "access condition" <<<"$RUN_ERR" \
+              && pass "W2 and the refusal names the access condition, not a spent key or an empty balance" \
+              || fail "W2 refused, but not by the condition: '$(head -c 160 <<<"$RUN_ERR")'"
+          fi
+        fi
+      fi
+    fi
+
+    # The row goes, whatever the verdicts: a grant to $PARENT must not outlive
+    # the case. Asked of the chain, not of the answer.
+    if wallet_delete_own "$W2_PROFILE"; then
+      W2_GONE=""
+      for _ in $(seq 1 15); do
+        W2_ROW=$(row_of_owner "$PROJECT" "$W2_PROFILE" "$AGENT_ACCOUNT")
+        if [[ -n "$W2_ROW" ]] && jq empty >/dev/null 2>&1 <<<"$W2_ROW" && [[ -z "$(jq -r '.encrypted_secrets // empty' <<<"$W2_ROW")" ]]; then
+          W2_GONE=1; break
+        fi
+        sleep 2
+      done
+      [[ -n "$W2_GONE" ]] \
+        && note "W2 the wallet's row was deleted again (tx $WCALL_TX)" \
+        || fail "W2 the wallet's row $AGENT_ACCOUNT/$W2_PROFILE is still on chain 30 s after its delete_secrets (tx $WCALL_TX) — delete it through /wallet/v1/call"
+    else
+      fail "W2 the wallet could not delete its row $AGENT_ACCOUNT/$W2_PROFILE: $(head -c 160 <<<"$WCALL_ANS") — delete it through /wallet/v1/call"
+    fi
+  fi
+  unset W2_LIVE W2_GONE
 fi
 
 # ── D12 a body that claims another sender ────────────────────────────────────

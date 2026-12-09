@@ -70,8 +70,8 @@ are the owner's.
 
 A wallet's scope — which master its keys derive from — arrives in `X-Customer-Vault`: a
 vault's account id, or an owner path. A secret is never sealed under an owner's master: the
-secrets of an owner's wallet are under the default master, and `/encrypt` and
-`/decrypt-raw` refuse an owner scope.
+secrets of an owner's wallet are under the default master, and `/payment-key/top-up`
+refuses an owner scope.
 
 The contract side, and what the DAO owner and the DAO account's full-access key can do at
 this stage, is in [keystore-dao-contract/README.md](../keystore-dao-contract/README.md).
@@ -129,15 +129,17 @@ re-registers and retries.
 | `GET /health` | none | `{"status": "ok", "tee_mode": "outlayer_tee" \| "none"}` |
 | `POST /pubkey` | none; coordinator or worker token when `vault_id` is set | public key to encrypt a secret to |
 | `GET /vrf/pubkey` | none | VRF public key |
-| `POST /decrypt`, `/encrypt`, `/decrypt-raw`, `/storage/encrypt`, `/storage/decrypt`, `/vrf/generate` | worker token + TEE session | job secrets and declared keys; storage; VRF |
+| `POST /decrypt`, `/storage/encrypt`, `/storage/decrypt`, `/vrf/generate` | worker token + TEE session + the job's ticket (`X-Job-Ticket`) | job secrets and declared keys; storage; VRF — for the user, the predecessor and the project the ticket names ([Job tickets](#job-tickets)) |
+| `POST /payment-key/top-up` | worker token + TEE session | `{owner, nonce, amount}`: the keystore reads the key's row from the contract at the final block (a request carries no blob), adds the amount and answers the re-sealed blob, the key's SHA-256, `project_ids`, `max_per_call` and its `statement` of them — `OUTLAYER_PAYMENT_KEY/V1`, signed by the ed25519 registration key in the keystore DAO — never the key. The coordinator records a key's name only with that statement. `amount` `0` names a new key and re-seals nothing. A row the contract does not hold yet answers 503 |
 | `POST /add_generated_secret`, `/update_user_secrets` | coordinator token | secrets generated inside the keystore; secret updates |
 | `POST /encryption-pubkey` | coordinator token | public key a client seals an input to (`outlayer:encryption-keys`, `open`) |
-| `POST /wallet/*` (derive-address, sign, evm/*, solana/*, sign-policy, sign-secret-store, sign-secret-delete, check-policy, encrypt-policy, decrypt-policy, derive-ephemeral-key) | coordinator token | custody wallets |
+| `POST /wallet/*` (derive-address, sign, evm/*, solana/*, sign-policy, sign-secret-store, sign-secret-delete, check-policy, encrypt-policy, decrypt-policy, open-policy, policy-pubkey, derive-ephemeral-key) | coordinator token | custody wallets. `encrypt-policy` and `open-policy` answer a policy's ciphertext and plaintext with the `OUTLAYER_WALLET_POLICY/V1` statement (`dao`, `wallet`, `blob`, `policy`, `vote`) signed by the ed25519 registration key in the keystore DAO; without that key, or for a plaintext that is not JSON, they refuse. A wallet with a wallet contract has two policies: `sign-policy`, `check-policy`, `encrypt-policy`, `decrypt-policy` and `open-policy` take `policy_of` (`agent`, the default, or `wallet_contract`) and use that policy's keys ([The keys of a wallet's policies](#the-keys-of-a-wallets-policies)); `policy-pubkey` `{wallet_id, policy_of}` answers `{wallet_pubkey}`, the key the contract files that policy's entry under |
+| `POST /wallet/contract/key`, `/wallet/contract/prepare`, `/wallet/contract/relay` | coordinator token | on-chain custody: the hash of the TEE's key of a wallet with its standard and root, in a statement signed by the registration key; its half of a request (the agent's public key comes with it and is held to the hash on chain) the wallet contract's own policy (`wallet_contract`) allows, its votes bound to that policy's key, judged against the coordinator's whole usage document (`daily`, `hourly`, `monthly`, `hourly_tx_count`; any other shape is refused); the relaying transaction ([docs/ON_CHAIN_CUSTODY.md](../docs/ON_CHAIN_CUSTODY.md)) |
+| `POST /wallet/contract/identity` | worker token | whether a caller's wallet is the one an account is the wallet contract of, before a program runs as that account |
 | `POST /sign-vault-verification` | coordinator token | verifies a vault and submits `mark_vault_verified` on the DAO |
 | `POST /derive-vault-tee-key` | coordinator or worker token | public key a vault must carry for the keystore |
 | `POST /tee-challenge`, `/register-tee` | coordinator or worker token | TEE session |
-| `GET /admin/loaded-vaults` | coordinator or worker token | vault masters currently in memory |
-| `POST /admin/evict-customer`, `/admin/ban-vault` | worker token | drop a vault master; ban a vault on the DAO |
+| `GET /admin/loaded-vaults` | coordinator or worker token | vault masters currently in memory, TEE sessions held, and `job_tickets`: what the ticket door served and refused since this instance started |
 
 **A route with no token costs nothing to answer.** The listener is reachable from the
 internet and has no rate limit of its own. The three routes above marked `none` derive or
@@ -211,7 +213,8 @@ membership and ownership are read from the chain. A body that names `signing_key
 | `NEAR_CONTRACT_ID` | yes, to read secrets, except for a production DAO | the contract secrets are read from (`outlayer.near`) |
 | `ALLOWED_WORKER_TOKEN_HASHES` | yes | comma-separated SHA-256 hex of worker tokens |
 | `ALLOWED_COORDINATOR_TOKEN_HASHES` | yes | comma-separated SHA-256 hex of coordinator tokens |
-| `TEE_MODE` | no (`none`) | `outlayer_tee` or `none` |
+| `JOB_TICKET_PUBLIC_KEYS` | with `outlayer_tee` | comma-separated Ed25519 public keys, 64 hex each: the public half of the coordinator's `JOB_TICKET_SIGNING_KEY` (two while it rotates). Without it a keystore in the TEE does not start |
+| `TEE_MODE` | no (`outlayer_tee`) | `outlayer_tee` or `none`; `none` (no TEE session, development only) is set explicitly |
 | `USE_TEE_REGISTRATION` | no (`false`) | `true`: master from MPC after the DAO vote |
 | `OPERATOR_ACCOUNT_ID` | with `outlayer_tee`, except for a production DAO | account whose access keys admit a worker (`worker.outlayer.near`) |
 | `TEE_ALLOWED_KEY_TYPES` | no (`ed25519`) | worker key schemes accepted for sessions, e.g. `ed25519,ml-dsa-65` |
@@ -219,12 +222,10 @@ membership and ownership are read from the chain. A body that names `signing_key
 | `KEYSTORE_DAO_CONTRACT` | with TEE registration | `dao.outlayer.near` |
 | `INIT_ACCOUNT_ID`, `INIT_ACCOUNT_PRIVATE_KEY` | with TEE registration | pays for `submit_keystore_registration` (`init-keystore.outlayer.near`) |
 | `MPC_CONTRACT_ID` | with TEE registration | `v1.signer` (mainnet), `v1.signer-prod.testnet` |
-| `MPC_DOMAIN_ID` | with TEE registration | BLS12-381 domain, `2` |
 | `MPC_PUBLIC_KEY` | with TEE registration | the domain's `bls12381g2:` public key; CKD responses are verified against it |
 | `DSTACK_SIMULATOR_ENDPOINT` | no | dstack socket for quotes, `/var/run/dstack.sock` in the CVM |
 | `KEYSTORE_MASTER_SECRET` | non-TEE only | 64-hex master |
 | `KEYSTORE_MASTER_SECRET_OUT_PATH_NON_TEE` | non-TEE only | file a generated master is written to (mode 0600) |
-| `KEYSTORE_ALLOW_INLINE_POLICY` | no | testing only: lets `/wallet/check-policy` take an inline encrypted policy instead of reading it from the chain |
 | `LOG_MASTER_KEY_HASH` | no | `true` logs a SHA-256 of the master and extra registration diagnostics |
 | `RUST_LOG` | no | log filter |
 
@@ -290,6 +291,8 @@ approved image.
 Every key this keystore holds is `HMAC-SHA256(master, seed)` over a seed
 STRING, and the two curves — ed25519 (`derive_keypair`) and secp256k1
 (`derive_secp256k1_keypair`) — feed the seed into the HMAC without a curve tag.
+`derive_seed` is the same HMAC for the ML-DSA-65 TEE key of a wallet contract,
+and takes no string outside the root `wallet-contract:`.
 So two seeds that are the same string are the same key, whatever curve or
 endpoint asked for it. The seed namespace is flat, and what keeps families of
 keys apart is only the shape of their strings. Three consequences for anyone
@@ -324,6 +327,58 @@ adding a family:
 
 `no_exportable_seed_can_name_a_signing_key` in `api_tests.rs` encodes the invariant:
 add the new family's seed to that test before adding the family.
+
+### The TEE's key of a wallet contract
+
+A wallet with an owner may have a wallet contract (Agent On-chain custody): an
+account that runs the two-key ML-DSA-65 standard and executes a request only
+under two signatures, the agent's and the TEE's. The contract's state holds the
+hash of each key, not the key.
+
+The TEE's key is an ML-DSA-65 key whose 32-byte seed is
+`HMAC-SHA256(owner master, "wallet-contract:ml-dsa-65:{wallet_id}")`:
+`wallet-contract:` is a root of its own that no caller-written seed may start
+at (`DECLARED_KEY_ROOTS`). The seed is derived in `src/custody.rs` (`tee_key`,
+through `Keystore::derive_seed`), is neither cached nor logged, and the key
+signs one thing: its half of a request that `/wallet/contract/prepare` built
+for an operation the wallet contract's policy allowed, with fresh random bytes. An owner
+who leaves derives the same key from their master
+(`custody_core::keys::tee_key`).
+
+`/wallet/contract/key` states the hash of the TEE's key with the standard and
+the root it is for, signed by the registration key (`custody_core::statement`).
+`/wallet/contract/prepare` takes the agent's public key from the coordinator
+and refuses it unless its hash is the one in the contract's state; `relay`
+verifies both halves against the hashes it read from the chain and signs only
+the working account's transaction.
+
+The builds of that contract the keystore signs for are the keystore DAO's list
+(`get_approved_wallet_contracts`, set by `ApproveWalletContract`), read on
+every request, and of them the ones whose standard this build knows
+(`custody_core::standard`); an account that runs any other code is refused.
+
+### The keys of a wallet's policies
+
+A wallet with a wallet contract has two policies, each an entry of its own in the
+OutLayer contract under the key it is filed under: the agent's own (`agent`), over
+the working account the keystore signs for alone, and the wallet contract's
+(`wallet_contract`), over what `/wallet/contract/prepare` co-signs. Each has a
+key that signs its store message (whose public half, `ed25519:<hex>`, is the
+entry's `wallet_pubkey` and what an approver's vote is bound to) and a key it is
+encrypted to, both in the wallet's scope (`api::policy_seeds`):
+
+| | signs the store message | encrypts the policy |
+|---|---|---|
+| `agent` | `wallet:{id}:near`, the wallet's NEAR key | `wallet-policy:{id}` |
+| `wallet_contract` | `contract-policy:{id}` | `contract-policy-data:{id}` |
+
+`contract-policy:` and `contract-policy-data:` are roots of their own: not under
+`wallet:`, whose deeper strings the exporter spells, nor under `wallet-contract:`,
+whose bytes `derive_seed` hands out. A policy has two seeds because the legacy
+decrypt takes a seed's Ed25519 public key as its AEAD key, and the signing key's
+public half is on chain. `/wallet/sign` judges under `agent`, `/wallet/contract/prepare`
+under `wallet_contract`; a contract with no policy of its own is judged by the
+stand-in for a wallet with none, never by the agent's.
 
 ### Signing keys
 
@@ -374,7 +429,9 @@ No other binding exists; any other `bind` value is refused.
   naming one of those members twice is neither and is refused (422) before
   either parser reads it. The answer is an object with independent parts:
   `{"secrets": {"status": "decrypted", "plaintext_secrets": …} | {"status": "not_found", "error": …}, "signing_keys": {path: seed_hex}, "encryption_keys": {path: key_hex}, "task_key": …}`
-  (each part only when the request asked for it).
+  (each part only when the request asked for it; `task_key` is also left out
+  beside a row that admitted the caller by a rule naming no account, unless the
+  caller is the row's owner).
 - **Independent checks.** The keys are judged first and in full; any refusal
   fails the whole request with `{"error": …, "code": "signing_keys_refused"}`
   before the row is read. The row is then judged by its own access condition,
@@ -404,7 +461,7 @@ No other binding exists; any other `bind` value is refused.
   in its place. A `wasm` key cannot name a vault.
 - `signing_key_seed_audit` in `api_tests.rs` pins the root against every other
   family, for both string shapes. A caller-written seed — a raw seed sent to
-  `/pubkey`, `/encrypt` or `/add_generated_secret`, or a `Repo` secret
+  `/pubkey` or `/add_generated_secret`, or a `Repo` secret
   accessor's `{repo}:{owner}[:{branch}]`, whose repository and branch are free
   strings on chain — that starts with `signing-key:`, `encryption-key:` or
   `task-key:` is refused with a 400; a repository URL never starts there. Were
@@ -436,13 +493,49 @@ proposal.
 
 The keystore has no session for this worker: it restarted, the session is older than an hour
 ("TEE session expired"), the request carries another bearer token than the handshake did, or
-the worker never completed the handshake. The worker re-registers on this error for `/decrypt`, `/encrypt` and
-`/decrypt-raw`; if that fails, check that the worker's key is still an access key on
+the worker never completed the handshake. The worker re-registers on this error for `/decrypt` and
+`/payment-key/top-up`; if that fails, check that the worker's key is still an access key on
 `OPERATOR_ACCOUNT_ID`.
+
+### "job_ticket_…"
+
+A request at the ticket door was refused (403). `job_ticket_expired`: the job outran its
+execution limit plus the claim margin. Every other code — `job_ticket_missing`,
+`job_ticket_malformed`, `job_ticket_signature`, `job_ticket_not_yet_valid`, `job_ticket_scope` —
+is something an honest worker of this release never causes: a worker sends the ticket its job
+was claimed with and names what the job carries. Check that `JOB_TICKET_PUBLIC_KEYS` holds the
+public key the coordinator logs at start; if it does, treat the worker as compromised
+(stop its CVM, remove its key from the operator account).
 
 ### "Invalid worker token"
 
 The worker's `KEYSTORE_AUTH_TOKEN` hashes to nothing in `ALLOWED_WORKER_TOKEN_HASHES`.
+
+## Job tickets
+
+A worker's token and TEE session say which instance is calling, not for whom. The coordinator
+dispatches the jobs, so it signs each execute job's facts when a worker claims it, and the
+worker sends that ticket in `X-Job-Ticket` with every request it makes for the job. The
+keystore takes the user, the predecessor and the project from the ticket: a worker opens what
+the jobs dispatched to it are owed, and nothing of an account whose job runs elsewhere.
+
+| Route | What must equal the ticket |
+|---|---|
+| `/decrypt` | `user_account_id`; `predecessor_id` when sent; a keyed request's `project_id`, exactly (absent where the ticket has none). With a project, the row's accessor is that project. Without one, the row's accessor is the ticket's code — a `Repo` row its `code_repo`, a `WasmHash` row its `code_wasm_hash` — the executed hash is that `code_wasm_hash`, and a keyed request is served only where the ticket names one: a repository's ticket derives no key. The row's owner and profile are the caller's and the manifest's to name: each row is judged by its own access condition, for the ticket's user |
+| `/storage/*` | `project_uuid` (storage is a project's: a run without one has none); `account_id` is the ticket's user, its predecessor, `@worker`, or `anonymous` for a run with no user |
+| `/vrf/generate` | `alpha` starts with `vrf:{request_id}:{vrf_sender}:` |
+
+A ticket is `base64url(payload) "." base64url(signature)`: the payload is JSON (`v`, `job_id`,
+`kind`, `request_id`, `project_id`, `project_uuid`, `code_repo`, `code_wasm_hash`,
+`user_account_id`, `predecessor_id`,
+`vrf_sender`, `not_before`, `expires_at`), the signature Ed25519 over
+`OUTLAYER_JOB_TICKET/V1`, a newline and the payload bytes, under one of
+`JOB_TICKET_PUBLIC_KEYS`. It is not single-use and names no worker: it fixes what an answer may
+contain, and is worth nothing without a worker's token and session.
+
+Refusals are counted and read with `GET /admin/loaded-vaults` (`job_tickets`); the coordinator
+relays them in `/health/detailed` and records new ones as the ops event
+`keystore_ticket_refused`.
 
 ## Development
 

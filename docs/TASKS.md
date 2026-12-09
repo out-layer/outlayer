@@ -164,7 +164,7 @@ answered tasks of more than one conversation opens none: `open` is refused
 | the project's, made by an account the owner's row admits **by name** | open a task for that owner; read, cancel and delete its tasks — those it made and the turns of its conversations; read their outcomes |
 | the one the platform started for an approved task: the preparer's, on the preparer's key | answer that task, report its result, and open the next turn of its conversation |
 | the project's, made by the owner | open tasks for themselves; open their waiting tasks for a new device (`tasks_unlock`) |
-| the project's, admitted by a row open to everyone, to a pattern, or to holders of a token or a role | run; `open` is refused `not-granted-by-name` |
+| the project's, admitted by a row open to everyone, to a pattern, or to holders of a token or a role | run; every tasks call is refused `not-granted-by-name`: the keystore gives the task key to the owner's own run and to a run the row admits by name, and to no other |
 | the project's, made by another agent of the same owner | nothing of the first agent's tasks |
 | another project's | nothing of this project's tasks |
 | any run that names no row, or whose row did not open | nothing: `no-owner` |

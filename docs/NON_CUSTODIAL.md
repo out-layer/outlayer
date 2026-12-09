@@ -16,6 +16,14 @@ which the owner writes and only the owner can change. This page states
 precisely what each party can and cannot do, and how to configure a
 wallet so that nothing moves without the owner signing it.
 
+A wallet with on-chain custody keeps its main balance in a wallet
+contract, which executes a request only under two signatures: the agent's
+own key and a key in the enclave. There the enclave's key alone moves
+nothing out of the wallet contract, and the enclave gives its signature only
+under the wallet contract's own policy, a second policy beside the wallet's,
+stored in the same contract under a key the enclave derives for it; see
+[ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md).
+
 ---
 
 ## 1. No one holds a private key
@@ -40,6 +48,11 @@ Four properties follow, and each is verifiable without trusting us:
 The consequence for the custody test: there is no key for OutLayer to
 hand over, seize, or lose, and no version of our software that behaves
 differently without a new on-chain registration that anyone can see.
+
+The TEE key of a wallet contract is derived the same way, under the
+owner's master, from the string `wallet-contract:ml-dsa-65:{wallet_id}`: an
+ML-DSA-65 key. The second key of that pair is the agent's own, an ML-DSA-65 key the
+agent keeps outside OutLayer.
 
 ## 2. Every master secret is issued on chain
 
@@ -81,7 +94,7 @@ not rows in a database we control:
 
 | What | Where it lives | Who can read it | Who can change it |
 |---|---|---|---|
-| Wallet policy | encrypted in the NEAR contract | the enclave decrypts it; our coordinator keeps a readable copy (below) | only its controller account |
+| Wallet policy (and a wallet contract's own) | encrypted in the NEAR contract | the enclave decrypts it; our coordinator keeps a readable copy (below) | only its controller account |
 | Freeze flag | the same contract entry | anyone | only the controller |
 | Secrets | encrypted in the NEAR contract, bound to an owner and a profile | only the enclave decrypts them | their owner |
 | Approved builds | the DAO contract | anyone | the DAO owner, at this stage |
@@ -112,7 +125,7 @@ checked against the wallet's policy **inside the enclave** before a
 signature exists.
 
 The policy lives encrypted in a NEAR smart contract, and only its
-controller can change it, so the rules cannot be edited by our operations
+controller — the owner account that stores it — can change it, so the rules cannot be edited by our operations
 team or anyone who compromises our servers. They can be read: the
 coordinator keeps a readable copy (see section 3).
 
@@ -125,12 +138,15 @@ Two facts about the policy matter more than any other on this page:
   the controller cannot be set to someone else by mistake or by us, and a
   signature is good for one write.
 - **A locked policy is changed only with its approvers' quorum.** A policy
-  with `approval.locked` makes every later write — including the one that
-  clears the lock — and every delete wait for the votes of the approvers it
+  with `approval.locked` makes every later write, including the one that
+  clears the lock, and every delete wait for the votes of the approvers it
   names, counted against its threshold, inside the enclave. The controller
-  alone can set the lock, as a tightening, and cannot lift it; freezing stays
-  the controller's alone. So an organisation whose wallet is governed two of
-  two cannot have one controller rewrite the policy to one of one.
+  alone can set the lock, as a tightening, and cannot lift it. The controller
+  is not one of the approvers: a lock that names the controller's account
+  among them is refused when it is stored. The controller freezes the wallet
+  alone; under a lock that freeze is lifted only by a policy write the quorum
+  approves, and the lock stays. So an organisation whose wallet is governed
+  two of two cannot have one controller rewrite the policy to one of one.
 - **A wallet with no policy is unrestricted.** Registration does not
   create rules. Until a policy is stored, whoever holds the API key can
   move the balance within the limits of the primitives enabled by
@@ -138,8 +154,14 @@ Two facts about the policy matter more than any other on this page:
 
 The controller can also freeze the wallet by sending one transaction
 directly to the contract. That path does not involve our API at all, so a
-freeze works even if OutLayer is unreachable or uncooperative, except while
-the contract is paused (section 11).
+freeze works even if OutLayer is unreachable or uncooperative, and while
+the contract is paused (section 11). `freeze_wallet` freezes the entry it
+names. An agent with a wallet contract has two entries, the working
+account's and the wallet contract's, each frozen and locked on its own:
+freezing one leaves the other running. The wallet contract's entry is the one
+that stops moves made with the agent's key; to stop both, the controller sends
+one `freeze_wallet` action per key in one transaction, as OutLayer's site does
+([ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md), section 7).
 
 ## 5. Making the owner's signature mandatory
 
@@ -190,16 +212,40 @@ refused, asking or not:
 A payment that asks is held to everything else first — its type, its token,
 the limits — and neither rule raises a limit.
 
+`rules.recipients` lists addresses a payment to which is not counted:
+`[{"address": "0s…", "exempt": true}]`. A payment on NEAR to one (`transfer`,
+`withdraw` to that account, `intents_transfer`) is outside the general limits,
+the hourly count and the approval trigger. Everything else still applies:
+the freeze, the kinds, the tokens, the address list, the hours and the
+capabilities. A withdrawal to another chain is counted — an address names no
+chain, and the same string elsewhere is another holder — and so is a call or
+any other kind aimed at it: a NEP-141 token sent back from the wallet's NEAR
+account is an `ft_transfer` call. An entry does not list an address: the policy
+is refused when stored if it names an address the address list refuses.
+
+The coordinator records every payment under its recipient as well as in the
+total of the policy that judged it, whatever the rules say (a wallet contract's
+policy keeps totals of its own); the enclave takes the payments to
+exempt addresses off the totals before it compares them with a limit or with
+`auto_up_to`. So making an address exempt frees what was paid to it earlier in
+the window, and dropping the exemption counts it again. The breakdown is the
+coordinator's counter, with the standing of the daily limit (see
+[Limits we state plainly](#11-limits-we-state-plainly)); when it cannot be read,
+nothing is taken off the totals. The `usage` a policy read returns is the gross
+total.
+
 With this policy in place:
 
 - An API key can **propose** a transfer. The response is a pending
   approval, not a transaction.
-- The approver signs `approve:{approval_id}:{wallet_pubkey}:{request_hash}`
-  as a NEP-413 message with their own wallet.
+- The approver signs `approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`
+  as a NEP-413 message with their own wallet. `valid_until` is the end of
+  the approval, 24 hours after it was opened.
 - The enclave re-derives `request_hash` from the stored canonical
-  operation and verifies the signature itself. Our coordinator transports
-  the approver's signature; it cannot forge one, and it cannot re-bind it
-  to a different operation. What the approval then covers depends on who
+  operation and verifies the signature itself, and counts no vote from
+  `valid_until` on. Our coordinator transports the approver's signature; it
+  cannot forge one, re-bind it to a different operation, or use it after
+  its approval has ended. What the approval then covers depends on who
   builds the signed message: see the intents operations under
   [Limits we state plainly](#11-limits-we-state-plainly).
 - Only then does a signature over the transaction come into existence.
@@ -209,13 +255,17 @@ is a precondition enforced by measured code, using the public key pinned
 in the on-chain policy. An approver entry without a `pubkey` accepts any
 full-access key of that account, which the enclave checks on chain.
 
+This configuration cannot carry `approval.locked`: a lock refuses the account
+that stores it as an approver. To have both, approve from a second account
+that holds none of the controller's keys.
+
 ## 6. The four configurations
 
 | Configuration | Who holds the API credential | Who can move funds | What OutLayer can do alone |
 |---|---|---|---|
 | **Default, no policy** | whoever registered the wallet | that credential holder, unrestricted | nothing outside the primitives, but the rules are empty — do not run value on this |
 | **Policy, no approvers** | the operator of the agent | the credential holder, within the owner's limits, whitelists and caps | nothing outside the policy; the controller can freeze on chain at any time |
-| **Policy with the owner as approver** | may be the platform or the agent | **no one without the owner's NEP-413 signature** | nothing; a proposal without the owner's signature never becomes a transaction |
+| **Policy with the owner as approver** (never under a lock) | may be the platform or the agent | **no one without the owner's NEP-413 signature** | nothing; a proposal without the owner's signature never becomes a transaction |
 | **Bound personal account** | the agent holds only a scoped extension | the account holder, always | nothing; the account's own keys stay with its holder, and the extension is revoked in one transaction |
 
 These describe who may authorise a transaction. The last column holds for
@@ -385,9 +435,22 @@ registration flow, is at https://app.outlayer.ai/docs/trust-verification.
   and monthly caps are counted outside the enclave, so a burst of
   simultaneous requests can overshoot one. Per-transaction limits,
   multisig and freeze are enforced inside the enclave and are exact.
-- **A contract pause blocks freezing.** The contract owner can pause the
-  contract; while it is paused, writes to it fail, `freeze_wallet`
-  included. The enclave does not read the pause, so signing continues.
+- **An approval is good for its day, not for one signature.** The enclave
+  counts the approvers' votes until the approval's `valid_until`, 24 hours
+  after it was opened. Within that day a compromised coordinator could
+  present the same votes again and have the same approved operation (same
+  receiver, same amount) signed more than once, each time within the
+  per-transaction cap. After `valid_until`, by the enclave's clock (which its
+  host supplies), the votes count for nothing. A
+  wallet contract's operation moves once: within its approval the enclave
+  gives its half for each request the agent asks for under it, the agent
+  signs one request for an operation, and the contract takes each request's
+  nonce once.
+- **A contract pause blocks storing a policy and unfreezing, not freezing.**
+  The contract owner can pause the contract; while it is paused,
+  `store_wallet_policy` and `unfreeze_wallet` fail, but `freeze_wallet`
+  works: a pause never takes the owner's emergency stop away. The enclave
+  does not read the pause, so signing continues.
 - **We can refuse service.** An operator can stop executing or shut down
   infrastructure. Outside the governance keys below it cannot move funds,
   and with a vault it cannot prevent you from taking over your own keys.

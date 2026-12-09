@@ -66,6 +66,11 @@
 #        (= /wallet/v1/address); hyperliquid `status` reports the trading
 #        sub-key the public address route derives under the same vault — the
 #        worker's host functions read the vault the near: request wrote
+#   SP22 (HANGUP=1, takes the call window + ~20 s) a caller who hangs up: a
+#        synchronous `sleep` longer than the window, dropped after 3 s, holds
+#        the key's slot (a second call → 429 call_already_in_flight) until the
+#        window ends and no longer; the call is `failed` with `Timeout` and
+#        marked started (PSQL_CMD)
 #   SP13 (CEILING=1, spends NEAR) custody ceiling: a wallet sponsored by a
 #        code with `lifts_custody_ceiling` makes more transfers than
 #        `custody:*` allows and none is refused; one sponsored by a code
@@ -108,6 +113,9 @@ COORDINATOR_URL="${COORDINATOR_URL%/}"
 source "$SCRIPT_DIR/lib/hos_common.sh"
 
 CEILING="${CEILING:-0}"
+HANGUP="${HANGUP:-0}"
+# The coordinator's synchronous window (HTTPS_CALL_TIMEOUT_SECONDS).
+CALL_WINDOW_SECONDS="${CALL_WINDOW_SECONDS:-90}"
 VAULT_ID="${VAULT_ID:-}"
 # The near: bearer, with the vault folded into the signature while TOKEN_VAULT
 # is set (SP16). Overrides hos_common's, which signs no vault.
@@ -149,7 +157,7 @@ WALLET_HDR=""
 req() {
   local auth=$1 secret=$2 method=$3 path=$4 body=${5:-} out="$RUN_TMP/body"
   throttle
-  local -a args=(-sS -o "$out" -w '%{http_code}' -X "$method" --max-time 150 -H @-)
+  local -a args=(-sS -o "$out" -w '%{http_code}' -X "$method" --max-time "${REQ_MAX_TIME:-150}" -H @-)
   [[ -n "$WALLET_HDR" ]] && args+=(-H "X-Wallet-Id: $WALLET_HDR")
   if [[ -n "$body" ]]; then
     ( umask 077; printf '%s' "$body" > "$RUN_TMP/req" )
@@ -670,6 +678,33 @@ if [[ -n "$VAULT_ID" ]]; then
   fi
 else
   skip "SP16 vault — VAULT_ID=<a vault whose parent is PARENT>"
+fi
+
+# ── SP22 ─────────────────────────────────────────────────────────────────────
+if [[ "$HANGUP" == 1 ]]; then
+  log "SP22 a caller who hangs up holds the slot for the window and no longer"
+  create_code "{\"name\":\"$RUN-h\",\"allowance_usd\":\"$ALLOW\",\"grant_days\":1}"; H=$CODE
+  redeem "$(seed h1)" "$H"; H_PK=$PK
+  # The run must outlast the window, and a call's default limit is 60 s.
+  hung_at=$(date +%s)
+  REQ_MAX_TIME=3 req pk "$H_PK" POST "/call/$PROBE_PROJECT" "{\"input\":{\"operation\":\"sleep\",\"seconds\":$((CALL_WINDOW_SECONDS + 30))},\"resource_limits\":{\"max_execution_seconds\":$((CALL_WINDOW_SECONDS + 60))}}"
+  [[ "$HTTP" == 000 ]] && pass "SP22 the caller gave up after 3 s" || fail "SP22 the call answered before the hang-up: HTTP $HTTP"
+  req pk "$H_PK" POST "/call/$PROBE_PROJECT" '{"input":{"operation":"sleep","seconds":1},"async":true}'
+  [[ "$HTTP" == 429 && "$(j .reason)" == call_already_in_flight ]] \
+    && pass "SP22 the abandoned call is in flight: a second → 429 call_already_in_flight" \
+    || fail "SP22 second call → HTTP $HTTP $(j .reason)"
+  wait_s=$(( hung_at + CALL_WINDOW_SECONDS + 8 - $(date +%s) ))
+  (( wait_s > 0 )) && { note "waiting ${wait_s}s for the window to end"; sleep "$wait_s"; }
+  req pk "$H_PK" POST "/call/$PROBE_PROJECT" '{"input":{"operation":"sleep","seconds":1},"async":true}'
+  [[ "$HTTP" =~ ^2 ]] && pass "SP22 the window is over: the key is admitted again" \
+    || fail "SP22 after the window → HTTP $HTTP $(j .reason)"
+  if $HAVE_SQL; then
+    H_OWNER=${H_PK%%:*}
+    row=$(q "SELECT status || '|' || COALESCE(error_message,'') || '|' || (started_at IS NOT NULL)::text FROM https_calls WHERE owner = '$H_OWNER' ORDER BY created_at LIMIT 1" | tr -d ' ')
+    [[ "$row" == "failed|Timeout|true" ]] && pass "SP22 the abandoned call: failed, Timeout, started" || fail "SP22 the abandoned call's row: '$row'"
+  else skip "SP22 the abandoned call's row — PSQL_CMD"; fi
+else
+  skip "SP22 a caller who hangs up — HANGUP=1 (takes the call window + ~20 s)"
 fi
 
 # ── SP13 ─────────────────────────────────────────────────────────────────────

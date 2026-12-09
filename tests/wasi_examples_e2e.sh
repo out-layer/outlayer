@@ -36,6 +36,8 @@ CONTRACT_ID="${CONTRACT_ID:-outlayer.testnet}"
 CALLER="${CALLER:-outlayer-elena.testnet}"
 SECRETS_OWNER="${SECRETS_OWNER:-zavodil2.testnet}"
 ONLY="${ONLY:-}"
+# X2's model: one the provider behind the secret (Fireworks) serves serverless.
+AI_MODEL="${AI_MODEL:-accounts/fireworks/models/glm-5p3}"
 
 PASS=0; FAIL=0
 pass() { echo "✓ $*"; PASS=$((PASS + 1)); }
@@ -99,7 +101,7 @@ fi
 
 if want X2; then
   echo "▶ X2 AI completions (WASI P2, a secret system prompt)"
-  INPUT='{"prompt":"What could the NEAR OutLayer project do?","history":[{"role":"user","content":"Tell me about NEAR"},{"role":"assistant","content":"NEAR is the most scalable Layer 1 blockchain."}],"model_name":"accounts/fireworks/models/gpt-oss-120b","max_tokens":16384}'
+  INPUT='{"prompt":"What could the NEAR OutLayer project do?","history":[{"role":"user","content":"Tell me about NEAR"},{"role":"assistant","content":"NEAR is the most scalable Layer 1 blockchain."}],"model_name":"'"$AI_MODEL"'","max_tokens":16384}'
   A=$(call "$CONTRACT_ID" request_execution \
     "$(wasm_args 142b02e8f18360900065b9397a385d1b374958405802fdb020fb301250c742ce wasm32-wasip2 "$INPUT" secret-system-prompt Text https://test.fastfs.io/outlayer-alice.testnet/outlayer.testnet/142b02e8f18360900065b9397a385d1b374958405802fdb020fb301250c742ce.wasm)" '0.1 NEAR')
   # The secret prompt makes every sentence start with "O": the answer proves the secret reached the run.

@@ -173,7 +173,15 @@ impl TasksHostState {
             return no_owner("this run names no secret row, so it has no owner to address a task to");
         };
         let Some(grant) = run.grant else {
-            return no_owner("the secret row this run names was not opened, so it has no owner to address a task to");
+            return match run.row_opened {
+                true => Access::Refused(
+                    wit::Reason::NotGrantedByName,
+                    "the owner's secret row admitted this run by a rule that names no account; tasks are used by \
+                     the owner and by the accounts the owner granted by name"
+                        .to_string(),
+                ),
+                false => no_owner("the secret row this run names was not opened, so it has no owner to address a task to"),
+            };
         };
         let Some(caller) = run.caller else {
             return no_owner("this run has no caller, and a task is made and answered by an account");
@@ -224,11 +232,16 @@ impl TasksHostState {
             Ok(rpc) => rpc,
             Err(_) => return Access::Refused(wit::Reason::Unavailable, "the chain cannot be reached".to_string()),
         };
-        let named_rows = if run.other_rows.is_empty() {
+        // Every row the call named, keyed or not: the voucher's list must be
+        // the call's own, or the coordinator refuses the task.
+        let named_rows = if run.other_named.is_empty() {
             Vec::new()
         } else {
             std::iter::once(client::NamedRow { account_id: owner.clone(), profile: profile.clone() })
-                .chain(run.other_rows.iter().map(|row| client::NamedRow { account_id: row.owner.clone(), profile: row.profile.clone() }))
+                .chain(run.other_named.iter().map(|(account_id, profile)| client::NamedRow {
+                    account_id: account_id.clone(),
+                    profile: profile.clone(),
+                }))
                 .collect()
         };
         Access::Ready(Box::new(Ready {

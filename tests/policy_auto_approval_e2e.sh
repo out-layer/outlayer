@@ -288,12 +288,13 @@ must_wait() {  # $1 = label, $2 = to, $3 = yocto
 }
 # The approver's vote on APPROVAL_ID; prints the HTTP code.
 vote() {  # $1 = approve | reject
-  local details hash pubkey nonce sig
+  local details hash pubkey valid_until nonce sig
   details=$(curl -sS "$COORDINATOR_URL/wallet/v1/approval/$APPROVAL_ID")
   hash=$(echo "$details" | jq -r '.request_hash'); pubkey=$(echo "$details" | jq -r '.wallet_pubkey')
+  valid_until=$(echo "$details" | jq -r '.valid_until')
   nonce=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   sig=$(CUSTOMER_RECOVERY_PRIVATE_KEY="$APPROVER_PRIVKEY" "$RECOVERY_BIN" sign-nep413 \
-    --message "$1:$APPROVAL_ID:$pubkey:$hash" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce" | jq -r '.signature')
+    --message "$1:$APPROVAL_ID:$pubkey:$hash:$valid_until" --recipient "$CONTRACT_ID" --nonce-base64 "$nonce" | jq -r '.signature')
   curl -sS -o /dev/null -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/$1/$APPROVAL_ID" \
     -H 'Content-Type: application/json' \
     -d "$(jq -nc --arg sig "$sig" --arg pk "$APPROVER_PUBKEY" --arg ac "$APPROVER" --arg nc "$nonce" \

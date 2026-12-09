@@ -78,8 +78,8 @@ held() {
   AID=$(jq -r '.approval_id // empty' <<<"$BODY"); RID=$(jq -r '.request_id // empty' <<<"$BODY")
   [[ -n "$AID" ]] || { fail "$1: transfer was not held for approval: HTTP $HTTP $(msg_of)"; return 1; }
   api - GET "/wallet/v1/approval/$AID" >/dev/null
-  local wpk rh; wpk=$(jq -r .wallet_pubkey <<<"$BODY"); rh=$(jq -r .request_hash <<<"$BODY")
-  MSG_A="approve:$AID:$wpk:$rh"; MSG_R="reject:$AID:$wpk:$rh"
+  local wpk rh vu; wpk=$(jq -r .wallet_pubkey <<<"$BODY"); rh=$(jq -r .request_hash <<<"$BODY"); vu=$(jq -r .valid_until <<<"$BODY")
+  MSG_A="approve:$AID:$wpk:$rh:$vu"; MSG_R="reject:$AID:$wpk:$rh:$vu"
   note "$1: approval $AID"
 }
 

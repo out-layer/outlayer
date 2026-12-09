@@ -660,6 +660,22 @@ buy_payment_key() {
   # short, and a bare `wallet_underfunded` sends the reader to the coordinator
   # instead of to the funding above.
   [[ -n "$PAID_KEY" ]] || { warn "create-payment-key refused (HTTP $HTTP): $(jq -r '.message // .error // .' <<<"$BODY" | head -c 200)"; return 1; }
+
+  # The key exists at once; its deposit is credited when the top-up settles on
+  # chain, seconds later. A caller spends the key, so the purchase is done when
+  # the money is on it. BODY is the purchase's answer again on return: callers
+  # read its `nonce`.
+  local created=$BODY created_http=$HTTP pk_owner=${PAID_KEY%%:*} pk_rest=${PAID_KEY#*:} want available=0
+  want=$(awk -v d="$deposit" 'BEGIN{printf "%d", d*1000000 + 0.5}')
+  for i in $(seq 1 30); do
+    api - GET "/public/payment-keys/$pk_owner/${pk_rest%%:*}/balance" >/dev/null
+    available=$(jq -r '.available // "0"' <<<"$BODY")
+    [[ "$available" =~ ^[0-9]+$ ]] && (( available >= want )) && break
+    sleep 2
+  done
+  BODY=$created; HTTP=$created_http
+  [[ "$available" =~ ^[0-9]+$ ]] && (( available >= want )) \
+    || { warn "the key's deposit was not credited within a minute: available $available of $want"; return 1; }
   return 0
 }
 

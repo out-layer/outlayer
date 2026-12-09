@@ -139,8 +139,8 @@ scenario_unilateral() {
       log "Building customer-recovery binary"
       (cd "$SCRIPT_DIR/../scripts/customer-recovery" && cargo build --release --quiet)
     fi
-    "$recovery_bin" generate-key > "$key_file"
-    chmod 600 "$key_file"
+    rm -f -- "$key_file"
+    "$recovery_bin" generate-key --key-file "$key_file" >/dev/null
     NEW_PARENT_PUBKEY=$(jq -r '.public_key' "$key_file")
     log "Generated new_parent_pubkey: $NEW_PARENT_PUBKEY"
     log "  (private key stored at $key_file — sole authority over the vault post-finalize)"

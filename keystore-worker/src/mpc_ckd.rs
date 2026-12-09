@@ -88,9 +88,9 @@ fn vault_tee_keypair_seed(vault_id: &AccountId) -> String {
 /// function-call access key.
 ///
 /// **Why this is Layer 1**: the vault account holds a function-call key
-/// `(receiver=mpc_contract, methods=["request_app_private_key"])` that
-/// the worker uses (only inside the TEE) to call MPC FROM the vault. The
-/// secret half of that keypair must:
+/// `(receiver=vault_id, methods=["request_master"])` that the worker
+/// uses (only inside the TEE) to call MPC FROM the vault through the
+/// vault's self-call proxy. The secret half of that keypair must:
 ///   * be re-derivable on any approved TEE after a worker restart
 ///     (no sealed storage for vault keys in our trust model)
 ///   * be unique per vault_id (so customer A's vault key is not
@@ -273,6 +273,12 @@ pub(crate) fn is_invalid_nonce(
 /// legitimate cause is one concurrent submitter per vault, and every retry costs a CKD fee.
 const CKD_INVALID_NONCE_RETRIES: u32 = 1;
 
+/// The MPC domain every master is asked from: BLS12-381, the one domain the
+/// keystore DAO's `request_key` takes. It is part of the measured build, so a
+/// keystore cannot be started on another domain: another domain gives other
+/// keys, and a key root (`KeyRoot`) names the domain its keys came from.
+pub const CKD_DOMAIN_ID: u64 = 2;
+
 /// MPC CKD configuration from environment
 #[derive(Debug, Clone)]
 pub struct MpcCkdConfig {
@@ -280,9 +286,6 @@ pub struct MpcCkdConfig {
     /// so a malformed env var fails fast instead of erroring on the
     /// first per-vault request.
     pub mpc_contract_id: AccountId,
-
-    /// MPC domain ID for BLS12-381 (usually 2)
-    pub mpc_domain_id: u64,
 
     /// MPC public key for the domain (BLS12-381 G2)
     pub mpc_public_key: String,
@@ -332,12 +335,6 @@ impl MpcCkdConfig {
         Ok(Self {
             // CRITICAL: No fallback - must be explicitly configured
             mpc_contract_id,
-
-            // CRITICAL: No fallback - wrong domain gives wrong keys
-            mpc_domain_id: std::env::var("MPC_DOMAIN_ID")
-                .unwrap_or_else(|_| "2".to_string())
-                .parse()
-                .context("Invalid MPC_DOMAIN_ID - must be a number")?,
 
             mpc_public_key: std::env::var("MPC_PUBLIC_KEY")
                 .context("MPC_PUBLIC_KEY required for CKD")?,
@@ -410,7 +407,7 @@ impl MpcCkdClient {
     ) -> Result<[u8; 32]> {
         tracing::info!(
             account = %signer.account_id,
-            domain = self.config.mpc_domain_id,
+            domain = CKD_DOMAIN_ID,
             "Requesting OutLayer default master from MPC via keystore-dao proxy"
         );
 
@@ -456,7 +453,7 @@ impl MpcCkdClient {
     ) -> Result<[u8; 32]> {
         tracing::info!(
             vault = %vault_signer.account_id,
-            domain = self.config.mpc_domain_id,
+            domain = CKD_DOMAIN_ID,
             "Requesting per-vault master via vault.request_master proxy"
         );
 
@@ -513,7 +510,7 @@ impl MpcCkdClient {
             request: CkdArgs {
                 derivation_path: derivation_path.to_string(),
                 app_public_key,
-                domain_id: self.config.mpc_domain_id,
+                domain_id: CKD_DOMAIN_ID,
             },
         };
 
@@ -526,13 +523,10 @@ impl MpcCkdClient {
         //    account id (= predecessor on the MPC side) and the path.
         let predecessor_id = signer.account_id.as_str();
         let app_id = derive_app_id(predecessor_id, derivation_path);
-        // SECURITY: the per-vault `derivation_path` is HMAC-derived from the
-        // OutLayer default master and is what protects the race-window
-        // before the customer's first on-chain MPC call (a leak before
-        // that call would let the customer pre-empt us). Once the tx
-        // commits the path goes on-chain in plaintext, but we still must
-        // not expose it via the TEE log channel — Phala dashboard, log
-        // shippers, error reports could otherwise leak it pre-commit.
+        // The per-vault `derivation_path` is HMAC-derived from the OutLayer
+        // default master. It goes on chain in plaintext with the request,
+        // and is still not put on the TEE's log channel, where log shippers
+        // and error reports would carry it before the transaction commits.
         // We log a hash for correlation only.
         let derivation_path_fingerprint =
             hex::encode(<sha2::Sha256 as sha2::Digest>::digest(derivation_path.as_bytes()));
@@ -978,11 +972,10 @@ pub async fn check_keystore_approval(
 /// (without re-issuing access keys) is detected loudly instead of
 /// silently sending txs that fail at access-key validation.
 ///
-/// The DAO's `internal_execute_proposal` grants
-/// `["request_key", "mark_vault_verified", "ban_vault"]` for any new
-/// keystore. An older keystore approved before that change has only
-/// `["request_key"]` — silent failure surface for vault verification
-/// and ban operations. Returning Err here forces the operator to
+/// The DAO's `internal_execute_proposal` grants every method below
+/// (and `ban_vault`, which this build does not call) to any new
+/// keystore. A key that lacks one is a silent failure surface for
+/// vault verification and the owner escrow. Returning Err here forces the operator to
 /// regenerate the keystore keypair (TEE mode: restart the container)
 /// or to manually delete-and-re-add the access key with the wider
 /// method-list before the worker continues.
@@ -994,7 +987,7 @@ pub async fn check_access_key_methods(
     use near_primitives::views::{AccessKeyPermissionView, QueryRequest as Qr};
 
     const REQUIRED: &[&str] =
-        &["request_key", "mark_vault_verified", "ban_vault", "request_escrow_key", "store_escrow"];
+        &["request_key", "mark_vault_verified", "request_escrow_key", "store_escrow"];
 
     let client = crate::near::rpc_client(near_rpc_url);
     let request = methods::query::RpcQueryRequest {
@@ -1096,7 +1089,7 @@ pub async fn initialize_mpc_keystore(
     })?;
     tracing::info!("MPC config: contract={}, domain={}",
         config.mpc_contract_id,
-        config.mpc_domain_id
+        CKD_DOMAIN_ID
     );
 
     // The keystore DAO contract account is the signer for CKD —
@@ -1176,8 +1169,9 @@ fn vault_load_locks() -> &'static tokio::sync::Mutex<
 ///      re-derives the Ed25519 keypair the customer added to the vault as
 ///      a function-call key during atomic deploy. This is the signer we
 ///      need to call MPC FROM the vault.
-///   2. **Layer 2** (MPC CKD, on-chain): the worker submits a
-///      `request_app_private_key` tx FROM the vault, with derivation_path
+///   2. **Layer 2** (MPC CKD, on-chain): the worker submits
+///      `vault.request_master` FROM the vault, which forwards
+///      `request_app_private_key` to MPC, with derivation_path
 ///      = `HMAC(default_master, "vault-master:{vault_id}")`. MPC hashes
 ///      `(prefix || predecessor=vault_id || derivation_path)` into an
 ///      app_id and returns an encrypted (big_y, big_c). We decrypt locally
@@ -1190,10 +1184,10 @@ fn vault_load_locks() -> &'static tokio::sync::Mutex<
 /// mutex below — only the winning task pays the MPC round-trip, the
 /// rest take the fast path on the recheck inside the critical section.
 ///
-/// **Race-attack protection**: the path is HMAC'd with `default_master`
-/// (held only inside TEE), so a malicious customer with a backup vault
-/// key cannot pre-empt us — they can't compute the path without the
-/// master.
+/// **Who else can derive it**: nobody while the vault is locked. Its only
+/// key is the TEE function-call key on `request_master`, checked before the
+/// first request (`vault_verifier::verify_vault_for_signing`), and the path
+/// is HMAC'd with `default_master`, which only the TEE holds.
 ///
 /// **Recovery**: any approved TEE has access to `default_master`, so it
 /// re-derives Layer 1 + path identically and gets the same master back
@@ -1238,7 +1232,7 @@ pub async fn add_customer(
     // Build the vault signer: signer_id = vault_id, key = Layer 1 secret.
     // The matching public_key was added as a function-call AccessKey on
     // `vault_id` during atomic deploy by the customer, restricted to
-    // `(receiver=mpc_contract, methods=["request_app_private_key"])`.
+    // `(receiver=vault_id, methods=["request_master"])`.
     let vault_signer =
         near_crypto::InMemorySigner {
             account_id: vault_id.clone(),
@@ -2183,7 +2177,6 @@ mod tests {
         // tests that want to assert a code path NEVER reaches the wire.
         MpcCkdConfig {
             mpc_contract_id: vault("mpc.testnet"),
-            mpc_domain_id: 2,
             mpc_public_key: "bls12381g2:invalid".to_string(),
             near_rpc_url: "http://127.0.0.1:1".to_string(),
             keystore_dao_id: vault("keystore-dao.testnet"),

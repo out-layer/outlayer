@@ -31,7 +31,6 @@ against us in both fundraising and acquisition diligence.
 | Worker (TEE execution) | `worker/` | Apache-2.0 |
 | Keystore worker (TEE custody) | `keystore-worker/` | Apache-2.0 |
 | Dashboard | `dashboard/` | Apache-2.0 |
-| Monitor | `outlayer-monitor/` | Apache-2.0 |
 | Deployment tooling, docs, scripts | `deploy/`, `docs/`, `docker/`, `scripts/`, `tests/` | Apache-2.0 |
 | **Rust SDK** | `sdk/outlayer/` | **MIT OR Apache-2.0** |
 | **WASI examples** | `wasi-examples/` | **MIT OR Apache-2.0** |

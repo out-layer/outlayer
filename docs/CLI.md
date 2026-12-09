@@ -339,6 +339,130 @@ Every `vault` command that signs needs a NEAR full-access key login, as the vaul
 | `outlayer vault set-exit-window <account> <window>` | Change the exit window for future recoveries |
 | `outlayer vault unlocked-add-key <account> <ed25519:pubkey> [--full-access]` | After a recovery, add a key (default: function-call key with 1 NEAR allowance) |
 
+### Wallet contract (Agent On-chain custody)
+
+An agent with on-chain custody keeps its main balance in a wallet contract on
+NEAR, which moves funds only under two ML-DSA-65 signatures: the agent's and
+one from OutLayer's enclave. These commands hold the agent's side on this
+machine: they set the agent's key up with the wallet's owner, keep its seed,
+and sign with it. They send no key anywhere, and they do not ask for an
+operation, send one or relay one: the agent calls the API itself
+(`/wallet/contract/v1/operations`) and brings what the API answered to `sign`.
+
+| Command | Description |
+|---------|-------------|
+| `outlayer wallet-contract setup --owner <account> --wallet-id <id> [--no-wait]` | Open a setup, print the link for the owner, wait until the owner has finished, then take the key as `collect` does. `--no-wait` prints the link and returns |
+| `outlayer wallet-contract collect --owner <account> --wallet-id <id>` | Take the agent's key from a setup the owner has finished |
+| `outlayer wallet-contract key` | The agent's public key (base64) and its hash |
+| `outlayer wallet-contract address` | The `0s` address of the wallet contract of the agent's key and the TEE's |
+| `outlayer wallet-contract sign --message <file> --op <file> --tee-half <file> [--account <id>]` | The agent's half of a prepared request, to stdout |
+| `outlayer wallet-contract sign-request --method <M> --path <path> [--body <file>] [--account <id>]` | The `x-agent-*` headers of a signed request, as JSON |
+| `outlayer wallet-contract forget [--wallet-id <id>] [--setup-key]` | Remove the agent's seed and the record of its wallet contract from this machine. The one-time key of a setup that was not collected stays, unless `--setup-key` removes it too |
+
+```bash
+export OUTLAYER_WALLET_KEY=wk_...     # the wallet's API key, for setup and collect only
+
+# 1. Set up. The link goes to the wallet's owner; the command waits for them.
+outlayer wallet-contract setup --owner alice.near --wallet-id 7c9e6679-7425-40de-944b-e07fc1f90ae7
+
+# 2. Ask for an operation: sign the request, send it yourself.
+echo -n '{"id":"pay-1","op":{"kind":"transfer","to":"bob.near","amount":"1000000000000000000000000"}}' > op.json
+outlayer wallet-contract sign-request --method POST --path /wallet/contract/v1/operations --body op.json
+#    -> x-agent-account, x-agent-timestamp, x-agent-nonce, x-agent-signature
+#    Send the file byte for byte: `curl --data-binary @op.json`. `curl -d @op.json`
+#    drops line breaks, and a body that is not the signed bytes is a 401.
+
+# 3. Save `message` and `tee_half` of the answer to files, then sign your half.
+outlayer wallet-contract sign --message message.json --op op.json --tee-half tee_half.json > agent_half.json
+
+# 4. Relay it yourself: POST /wallet/contract/v1/operations/pay-1/relay with {"agent_half": <agent_half.json>},
+#    under the four x-agent-* headers of `wallet-contract sign-request` for that method, path and body
+```
+
+`--owner` is the owner's account as you know it from the owner, and
+`--wallet-id` is the agent's OutLayer wallet id as `register` answered it:
+neither is taken from an API answer about the setup, and a setup the API names
+for another wallet is refused. `setup` makes the link as
+`https://app.outlayer.ai/wallet/custody#to=<hash>&setup=<token>` only from a
+token of 64 characters of lowercase hex, and waits for the owner until the
+setup ends, at most 24 hours; every ask of the API or the RPC has 30 seconds
+to answer. While it waits for the owner, an ask that fails is printed and
+asked again; a refusal (a 4xx answer) ends the wait.
+
+`collect` takes nothing on the API's word. It opens the sealed
+bytes with the setup's one-time key, which never left this machine; verifies
+the owner's NEP-413 signature over the message it builds itself, and reads on
+chain that the key that made it is a full-access key of the owner; checks the
+keystore's statement of the TEE's key for this owner and wallet, the
+`wallet-two-key-ml-dsa-65` standard and a key root this build of the CLI
+accepts, and that the keystore DAO approves that keystore; accepts the account
+only as the `0s` address of the two keys, the owner's account or an account
+under it; and reads on chain that the account runs a build this CLI knows and
+holds exactly the two keys' hashes. Then it stores the seed, reads it back,
+tells the API to drop its sealed copy, and destroys the one-time key. A step
+that fails leaves the later ones undone; run `collect` again.
+
+A machine that already holds the key of another wallet (in the same
+`OUTLAYER_HOME`) is refused by `setup` and `collect` before anything is asked
+of the API. A key already stored for the same wallet is not replaced by a
+different one: `collect` says so and the setup stays open; `forget`, then
+`collect` again, takes the new key. `forget` leaves the setup's one-time key in
+place for that reason; `--setup-key` removes it, after which a setup opened
+with it can never be collected.
+
+`sign` reads the contract's pair of key hashes from the chain and refuses unless
+all of this holds, naming the check that did not:
+
+- the request is of this wallet contract and for the network the CLI addresses;
+- the key on this machine is the contract's agent key;
+- the request is exactly what the operation in `--op` builds: the same
+  receiver, action, amounts, arguments and gas;
+- the request was made no later than this machine's clock says and is still
+  usable (a wallet contract takes one for 600 seconds). The enclave dates a
+  request one minute back, so a clock more than a minute slow refuses valid
+  requests: set the clock;
+- the TEE's half verifies under the TEE key the contract holds;
+- no request with another hash was signed for this operation id before. The
+  hash signed under each id is written down in
+  `~/.outlayer/{network}/wallet-contract-signed/`, one file per operation, and
+  kept: the files are never removed. A file left empty by a signing that was
+  cut short refuses its id; ask under a new id. In a container whose
+  `OUTLAYER_HOME` does not outlive it the files go with it, and so does this
+  check across restarts: mount the directory to keep it.
+
+It signs for `transfer`, `call`, `intents_transfer` and `withdraw`, the two
+NEAR Intents kinds on mainnet only. It refuses
+`swap` and `cross_chain_withdraw`: their requests go to a 1Click deposit
+address, and reading 1Click's quote for it is done by `@outlayer/sdk`. The
+request it signed is printed to stderr, field by field, with its hash.
+
+`--op` is the body the operation was asked with (`{"id": …, "op": …}`, these
+two fields and no other; the id is 1 to 64 characters of letters, digits, `-`
+and `_`), the same file `sign-request --body` signed. `--account` names the wallet contract;
+without it the one `collect` wrote down is used.
+
+**Where the seed is kept.** One store per platform, chosen when the CLI is
+built, with no fallback to another: the login keychain on macOS and the
+Credential Manager on Windows, in an item named by the network and the wallet
+id; and on Linux the file `~/.outlayer/{network}/agent-seed.json`, written with
+mode `0600` in a directory the CLI creates with mode `0700`, and naming the
+wallet it is of. An `OUTLAYER_HOME` holds one agent key per network: the key of
+a second wallet goes under another `OUTLAYER_HOME`. In a
+container with no store, set `OUTLAYER_AGENT_SEED` to the seed (64 characters of
+lowercase hex); it is read in place of the stored one. The seed is never taken
+on a command line and never printed.
+
+A process running as the same user can read the seed, whichever of these holds
+it: the keychain item, the file, the environment. That includes the agent's own
+programs. The store keeps the seed from other users of the machine; it does
+not keep it from code the agent runs. The seed belongs outside OutLayer: not in
+OutLayer secrets, and not where a program running as the wallet contract's
+account can read it.
+
+A lost seed is not lost funds: the key comes from the owner's signature, so a
+new setup for the same wallet, signed by the owner with the same key of theirs,
+makes the same agent key.
+
 ### Upload (FastFS)
 
 Upload files to on-chain storage via NEAR transactions.
@@ -422,9 +546,10 @@ payment_key_nonce = 1      # outlayer logs; add it yourself
 |----------|-------------|
 | `OUTLAYER_HOME` | Config directory (default: `~/.outlayer`) |
 | `OUTLAYER_NETWORK` | Network: `mainnet` or `testnet` |
-| `OUTLAYER_RPC_URL` | NEAR RPC endpoint for the active network (default: `https://rpc.mainnet.near.org` / `https://test.rpc.fastnear.com`) |
+| `OUTLAYER_RPC_URL` | NEAR RPC endpoint for the active network (default: `https://rpc.mainnet.fastnear.com` / `https://rpc.testnet.fastnear.com`) |
 | `PAYMENT_KEY` | Payment key for `outlayer run` and `outlayer status <call_id>` (format: `owner:nonce:secret`); also read from a `PAYMENT_KEY=` line in `./.env` |
-| `OUTLAYER_WALLET_KEY` | Custody wallet API key (`wk_...`) for `checks`, `redeem`, `keys trial-key`, `secrets set-for-agent` / `delete-for-agent` |
+| `OUTLAYER_WALLET_KEY` | Custody wallet API key (`wk_...`) for `checks`, `redeem`, `keys trial-key`, `secrets set-for-agent` / `delete-for-agent` and `wallet-contract setup` / `collect` |
+| `OUTLAYER_AGENT_SEED` | The seed of the agent's key of a wallet contract (64 characters of lowercase hex), read in place of the stored one by `wallet-contract` |
 
 ### Global Flags
 

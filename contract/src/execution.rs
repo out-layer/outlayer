@@ -376,6 +376,7 @@ impl Contract {
             &request_id,
             &RequestMeta { admitted_height: env::block_height(), held_bytes: input_len as u64 },
         );
+        request_signer().insert(&request_id, &signer_id);
 
         // Emit event for workers to catch
         events::emit::execution_requested(&self.event_standard, &self.event_version, &request_data.to_string(), data_id);
@@ -500,7 +501,7 @@ impl Contract {
         #[callback_result] response: Result<ExecutionResponse, PromiseError>,
     ) {
         // Remove the pending request and check if output was submitted separately
-        if let Some(request) = self.pending_requests.remove(&request_id) {
+        if let Some(request) = self.take_pending_request(request_id) {
             self.total_executions += 1;
 
             match response {
@@ -909,12 +910,15 @@ impl Contract {
             .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
             .unwrap_or(0);
         let mut metas = request_meta();
+        let mut signers = request_signer();
         let (mut cursor, mut looks, mut settled) = (start, 0, 0);
         while cursor < self.next_request_id && looks < SWEEP_MAX_LOOKS && settled < SWEEP_MAX_SETTLED {
             looks += 1;
             if !self.pending_requests.contains_key(&cursor) {
-                // Settled already: its meta goes with the cursor.
+                // Settled already: whatever is still kept beside it goes with
+                // the cursor.
                 metas.remove(&cursor);
+                signers.remove(&cursor);
                 cursor += 1;
                 continue;
             }
@@ -929,6 +933,7 @@ impl Contract {
             }
             if meta.held_bytes as usize <= SWEEP_MAX_HELD_BYTES && self.settle_stale(cursor) {
                 metas.remove(&cursor);
+                signers.remove(&cursor);
                 settled += 1;
             }
             cursor += 1;
@@ -950,7 +955,7 @@ impl Contract {
         // Removal is what makes this safe to pay out. It is the same single
         // token `on_execution_response` claims, so a request is settled here or
         // there, never in both.
-        if let Some(stale_request) = self.pending_requests.remove(&request_id) {
+        if let Some(stale_request) = self.take_pending_request(request_id) {
             let charge = if stale_request.output_submitted {
                 self.estimate_cost(&stale_request.resource_limits)
             } else {
@@ -1039,7 +1044,7 @@ impl Contract {
     /// That count said five when this was written, and it was wrong: the two
     /// BULK admin paths were missed, and each destroyed a caller's stablecoin
     /// while dutifully returning their NEAR. An enumeration in a comment is not
-    /// a guard. What to check when adding a caller is `pending_requests.remove`
+    /// a guard. What to check when adding a caller is `take_pending_request`
     /// — the operation that ends a request is the one that owes the money back. A path that forgets is
     /// invisible from the outside: the tokens stay on the contract with no
     /// ledger row pointing at them, so no balance anyone can read ever says

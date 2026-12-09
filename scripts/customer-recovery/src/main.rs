@@ -19,9 +19,9 @@
 //! ## Usage
 //!
 //! ```bash
-//! cargo run --release -- \
+//! VAULT_PRIVATE_KEY="$(jq -r .private_key <key file>)" cargo run --release -- \
 //!     --vault-id vault.alice.testnet \
-//!     --signer-private-key ed25519:5m... \
+//!     --master-file <new file> \
 //!     --derivation-path '<HMAC-derived hex from past on-chain tx>' \
 //!     --mpc-contract v1.signer-prod.testnet \
 //!     --mpc-public-key 'bls12381g2:...' \
@@ -60,6 +60,7 @@ use sha2::Sha256;
 use sha3::{Digest, Sha3_256};
 
 mod owner_exit;
+mod wallet_contract;
 mod wallet_keys;
 
 const BLS12381G1_PUBLIC_KEY_SIZE: usize = 48;
@@ -80,9 +81,10 @@ struct Cli {
     #[arg(long)]
     vault_id: AccountId,
 
-    /// Vault's FullAccess private key in `ed25519:base58` form.
-    #[arg(long, env = "VAULT_PRIVATE_KEY", hide_env_values = true)]
-    signer_private_key: String,
+    /// Where the recovered master is written, in hex: a new file, readable by
+    /// its user alone. An existing file is never overwritten.
+    #[arg(long)]
+    master_file: std::path::PathBuf,
 
     /// Derivation path the keystore used. Either pass it directly here
     /// or use `--from-chain` to auto-extract it from the vault's tx
@@ -136,37 +138,102 @@ struct CkdResponse {
     big_c: String,
 }
 
-/// `customer-recovery generate-key` — emit a fresh ed25519 keypair
-/// as JSON to stdout and exit. Used by `walkthrough.sh` step 1 so
-/// the user doesn't need an external NEAR keygen tool installed.
-/// The output shape matches what the rest of the walkthrough
-/// expects: `{public_key: "ed25519:...", private_key: "ed25519:..."}`
-/// — same format `near-cli-rs`'s key files use, so other NEAR tools
-/// can read it.
-fn generate_key_subcommand() -> Result<()> {
+/// `customer-recovery generate-key --key-file <path>`: make a fresh ed25519
+/// keypair and write it to `path`, a new file its user alone can read, as
+/// `{public_key: "ed25519:...", private_key: "ed25519:..."}`, the shape
+/// `near-cli-rs` key files have. Stdout gets the public key and the path;
+/// the private key is not printed.
+fn generate_key_subcommand(key_file: &std::path::Path) -> Result<()> {
+    file_is_new("--key-file", key_file)?;
     let sk = SecretKey::from_random(near_crypto::KeyType::ED25519);
     let pk = sk.public_key();
-    let json = serde_json::json!({
+    let json = zeroize::Zeroizing::new(serde_json::to_string_pretty(&serde_json::json!({
         "public_key": pk.to_string(),
         "private_key": sk.to_string(),
-    });
-    warn_sensitive_stdout("a freshly generated FullAccess key");
-    println!("{}", serde_json::to_string_pretty(&json)?);
+    }))?);
+    let shown = write_private_file("--key-file", key_file, json.as_bytes())?;
+    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "public_key": pk.to_string(), "key_file": shown }))?);
     Ok(())
 }
 
-/// Print a one-line stderr warning before stdout emits a secret.
-/// Drawn to the user's attention because they often pipe the tool's
-/// stdout into `tee`, log files, or shell history while testing.
-fn warn_sensitive_stdout(what: &str) {
-    eprintln!(
-        "\x1b[33m⚠  About to write {what} to stdout.\n   \
-         Redirect to a 0600 file, do NOT log or paste publicly. \
-         Anything captured here grants control of the wallet.\x1b[0m"
-    );
+/// The master, read from `CUSTOMER_RECOVERY_MASTER` and nowhere else: a command
+/// line is shown to every process on the machine and kept in shell history.
+pub(crate) fn master_from_env(command: &str) -> Result<zeroize::Zeroizing<String>> {
+    std::env::var("CUSTOMER_RECOVERY_MASTER").map(zeroize::Zeroizing::new).map_err(|_| {
+        anyhow!(
+            "{command}: CUSTOMER_RECOVERY_MASTER is not set. It is the master in hex, as the file of \
+             `--master-file` holds it: export CUSTOMER_RECOVERY_MASTER=\"$(cat <that file>)\""
+        )
+    })
 }
 
-/// `customer-recovery decrypt-secret --master <hex> --seed <s>
+/// Refuses a file a secret would be written to when it exists, before
+/// anything is sent or made: a secret is never written over a file, and a
+/// command that cannot keep its result does not start.
+pub(crate) fn file_is_new(flag: &str, path: &std::path::Path) -> Result<()> {
+    // `symlink_metadata` sees a link that points nowhere, which `exists` does not
+    if path.symlink_metadata().is_ok() {
+        anyhow::bail!("{flag} {} exists. A secret is written to a new file only: give another path", path.display());
+    }
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => std::path::Path::new("."),
+    };
+    if !dir.is_dir() {
+        anyhow::bail!("{flag} {}: the directory {} does not exist", path.display(), dir.display());
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `path`, a new file its user alone can read. A write that
+/// fails leaves no file behind. Returns the path from the root.
+pub(crate) fn write_private_file(flag: &str, path: &std::path::Path, bytes: &[u8]) -> Result<std::path::PathBuf> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file =
+        options.open(path).with_context(|| format!("{flag} {}: the file must be a new one", path.display()))?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).or_else(|error| {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        Err(error).with_context(|| format!("writing {}", path.display()))
+    })?;
+    Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+pub(crate) fn master_file_is_new(path: &std::path::Path) -> Result<()> {
+    file_is_new("--master-file", path)
+}
+
+/// Write the master in hex to `path`, a new file its user alone can read, and
+/// say on stdout where it is and how the other commands take it. The master
+/// itself is not printed.
+pub(crate) fn write_master_file(path: &std::path::Path, master: &[u8; 32]) -> Result<()> {
+    let text = zeroize::Zeroizing::new(format!("{}\n", hex::encode(master)));
+    let shown = write_private_file("--master-file", path, text.as_bytes())?;
+    let private = if cfg!(unix) { " (readable by you alone)" } else { "" };
+    println!("# The master is in {}{private}. Whoever reads that file controls the wallets.", shown.display());
+    println!("# The other commands take it from the environment:");
+    let word = format!("'{}'", shown.display().to_string().replace('\'', r"'\''"));
+    println!("export CUSTOMER_RECOVERY_MASTER=\"$(cat {word})\"");
+    Ok(())
+}
+
+/// A private key, read from the environment variable `name` and nowhere else:
+/// a command line is shown to every process on the machine and kept in shell
+/// history.
+pub(crate) fn private_key_from_env(command: &str, name: &str) -> Result<zeroize::Zeroizing<String>> {
+    std::env::var(name).map(zeroize::Zeroizing::new).map_err(|_| {
+        anyhow!(
+            "{command}: {name} is not set. It is the private key, `ed25519:<base58>`, as a key file holds it: \
+             export {name}=\"$(jq -r .private_key <key file>)\""
+        )
+    })
+}
+
+/// `CUSTOMER_RECOVERY_MASTER=<hex> customer-recovery decrypt-secret --seed <s>
 /// --ciphertext-base64 <b64>` — locally decrypt a secret that was
 /// stored on-chain via `outlayer secrets set`. Used by
 /// `tests/sovereignty_e2e.sh` after `finalize_recovery` to prove
@@ -195,6 +262,54 @@ fn warn_sensitive_stdout(what: &str) {
 /// and asserts they round-trip. If this test ever starts failing, the
 /// HMAC → ed25519 → ChaCha20 chain has diverged between CLI and
 /// customer-recovery.
+#[cfg(test)]
+mod master_file_tests {
+    /// The master goes to a new file only its user reads, and never over one
+    /// that exists.
+    #[test]
+    fn the_master_is_written_to_a_new_private_file() {
+        let dir = std::env::temp_dir().join(format!("customer-recovery-master-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m");
+        let _ = std::fs::remove_file(&path);
+        super::master_file_is_new(&path).unwrap();
+        super::write_master_file(&path, &[0xab; 32]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", "ab".repeat(32)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(super::master_file_is_new(&path).is_err());
+        assert!(super::write_master_file(&path, &[0xcd; 32]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", "ab".repeat(32)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A generated key is in its file alone: a pair that parses, private to its user.
+    #[test]
+    fn a_generated_key_is_written_to_a_new_private_file() {
+        let dir = std::env::temp_dir().join(format!("customer-recovery-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("k.json");
+        let _ = std::fs::remove_file(&path);
+        super::generate_key_subcommand(&path).unwrap();
+        let key: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let secret: near_crypto::SecretKey = key["private_key"].as_str().unwrap().parse().unwrap();
+        assert_eq!(secret.public_key().to_string(), key["public_key"].as_str().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // a second key is never written over the first
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(super::generate_key_subcommand(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod roundtrip_tests {
     use chacha20poly1305::aead::Aead;
@@ -330,9 +445,9 @@ fn decrypt_secret_subcommand(
     type HmacSha256 = Hmac<sha2::Sha256>;
 
     let master = hex::decode(master_hex.trim())
-        .context("--master must be hex-encoded (32 bytes)")?;
+        .map_err(|_| anyhow!("CUSTOMER_RECOVERY_MASTER must be hex-encoded (32 bytes)"))?;
     if master.len() != 32 {
-        anyhow::bail!("--master must decode to 32 bytes, got {}", master.len());
+        anyhow::bail!("CUSTOMER_RECOVERY_MASTER must decode to 32 bytes, got {}", master.len());
     }
 
     let blob = base64::Engine::decode(
@@ -600,13 +715,13 @@ fn verify_sign_message_subcommand(
     Ok(())
 }
 
-/// `customer-recovery sign-nep413 --private-key <ed25519:base58>
+/// `CUSTOMER_RECOVERY_PRIVATE_KEY=<ed25519:base58> customer-recovery sign-nep413
 /// --message <s> --recipient <s> --nonce-base64 <b64>`
 ///
 /// Produces a NEP-413 signature in base64. The inverse of
-/// `verify-sign-message`. Used by `tests/approval_flow_e2e.sh` to
-/// have the approver locally sign `approve:<approval_id>:<request_hash>`
-/// without a wallet UI.
+/// `verify-sign-message`. Used by the e2e suites to have an approver
+/// sign its vote (`approve:{approval_id}:{wallet_pubkey}:{request_hash}:{valid_until}`)
+/// locally, without a wallet UI.
 ///
 /// Parse an `ed25519:<base58>` NEAR-expanded private key into a
 /// `SigningKey` + base58 pubkey, with a **consistency check** that
@@ -627,7 +742,7 @@ fn parse_near_expanded_private_key(
         .ok_or_else(|| anyhow!("private key must start with 'ed25519:'"))?;
     let sk_bytes = bs58::decode(b58)
         .into_vec()
-        .context("private key base58 decode")?;
+        .map_err(|_| anyhow!("the private key is not base58 after `ed25519:`"))?;
     if sk_bytes.len() != 64 {
         anyhow::bail!(
             "private key must decode to 64 bytes (NEAR expanded form), got {}",
@@ -716,7 +831,7 @@ fn sign_nep413_subcommand(
     Ok(())
 }
 
-/// `customer-recovery sign-api-key-claim --private-key <ed25519:base58>
+/// `CUSTOMER_RECOVERY_PRIVATE_KEY=<ed25519:base58> customer-recovery sign-api-key-claim
 /// --account-id <acct> --seed <s> --sub-key <wk_...> [--vault-id <v>]
 /// [--timestamp <unix-s>]`
 ///
@@ -774,7 +889,7 @@ fn sign_api_key_claim_subcommand(
     Ok(())
 }
 
-/// `customer-recovery sign-bearer-near --private-key <ed25519:base58>
+/// `CUSTOMER_RECOVERY_PRIVATE_KEY=<ed25519:base58> customer-recovery sign-bearer-near
 /// --account-id <acct> --seed <s> [--vault-id <v>] [--timestamp <unix-s>]`
 ///
 /// Builds the base64url(json) value that goes after `Bearer near:` in
@@ -1086,10 +1201,6 @@ fn require_https(url: &str, flag: &str) -> Result<()> {
 ///
 /// The flag is kept available for testing / CI where the env-var form
 /// is awkward.
-fn flag_or_env(flag_value: Option<String>, env_name: &str) -> Option<String> {
-    flag_value.or_else(|| std::env::var(env_name).ok())
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     // Subcommand bypass: avoids restructuring clap for a single
@@ -1099,20 +1210,21 @@ async fn main() -> Result<()> {
     if argv.len() >= 2 && argv[1] == "owner-exit" {
         return owner_exit::run(&argv[2..]).await;
     }
-    if argv.len() == 2 && argv[1] == "generate-key" {
-        return generate_key_subcommand();
+    if argv.len() >= 2 && argv[1] == "wallet-contract" {
+        return wallet_contract::run(&argv[2..]);
+    }
+    if argv.len() >= 2 && argv[1] == "generate-key" {
+        return match &argv[2..] {
+            [flag, path] if flag == "--key-file" => generate_key_subcommand(std::path::Path::new(path)),
+            _ => anyhow::bail!("Usage: customer-recovery generate-key --key-file <new file>"),
+        };
     }
     if argv.len() >= 2 && argv[1] == "decrypt-secret" {
-        let mut master_hex: Option<String> = None;
         let mut seed: Option<String> = None;
         let mut ciphertext: Option<String> = None;
         let mut i = 2;
         while i < argv.len() {
             match argv[i].as_str() {
-                "--master" => {
-                    master_hex = argv.get(i + 1).cloned();
-                    i += 2;
-                }
                 "--seed" => {
                     seed = argv.get(i + 1).cloned();
                     i += 2;
@@ -1122,13 +1234,12 @@ async fn main() -> Result<()> {
                     i += 2;
                 }
                 other => anyhow::bail!(
-                    "unknown decrypt-secret flag: {}\nUsage: customer-recovery decrypt-secret --master <hex> --seed <s> --ciphertext-base64 <b64>",
+                    "unknown decrypt-secret flag: {}\nUsage: CUSTOMER_RECOVERY_MASTER=<hex> customer-recovery decrypt-secret --seed <s> --ciphertext-base64 <b64>",
                     other
                 ),
             }
         }
-        let m = flag_or_env(master_hex, "CUSTOMER_RECOVERY_MASTER")
-            .ok_or_else(|| anyhow!("decrypt-secret: --master <hex> or $CUSTOMER_RECOVERY_MASTER required"))?;
+        let m = master_from_env("decrypt-secret")?;
         let s = seed
             .ok_or_else(|| anyhow!("decrypt-secret: --seed <s> required"))?;
         let c = ciphertext.ok_or_else(|| {
@@ -1166,34 +1277,30 @@ async fn main() -> Result<()> {
         return verify_sign_message_subcommand(&pk, &m, &r, &n, &s);
     }
     if argv.len() >= 2 && argv[1] == "sign-nep413" {
-        let mut private_key: Option<String> = None;
         let mut message: Option<String> = None;
         let mut recipient: Option<String> = None;
         let mut nonce_b64: Option<String> = None;
         let mut i = 2;
         while i < argv.len() {
             match argv[i].as_str() {
-                "--private-key" => { private_key = argv.get(i + 1).cloned(); i += 2; }
                 "--message" => { message = argv.get(i + 1).cloned(); i += 2; }
                 "--recipient" => { recipient = argv.get(i + 1).cloned(); i += 2; }
                 "--nonce-base64" => { nonce_b64 = argv.get(i + 1).cloned(); i += 2; }
                 other => anyhow::bail!(
                     "unknown sign-nep413 flag: {}\nUsage: customer-recovery sign-nep413 \
-                     --private-key <ed25519:base58> --message <s> --recipient <s> \
+                     --message <s> --recipient <s> \
                      --nonce-base64 <b64>\nOutputs JSON {{signature, public_key}}.",
                     other
                 ),
             }
         }
-        let pk = flag_or_env(private_key, "CUSTOMER_RECOVERY_PRIVATE_KEY")
-            .ok_or_else(|| anyhow!("sign-nep413: --private-key or $CUSTOMER_RECOVERY_PRIVATE_KEY required"))?;
+        let pk = private_key_from_env("sign-nep413", "CUSTOMER_RECOVERY_PRIVATE_KEY")?;
         let m = message.ok_or_else(|| anyhow!("sign-nep413: --message required"))?;
         let r = recipient.ok_or_else(|| anyhow!("sign-nep413: --recipient required"))?;
         let n = nonce_b64.ok_or_else(|| anyhow!("sign-nep413: --nonce-base64 required"))?;
         return sign_nep413_subcommand(&pk, &m, &r, &n);
     }
     if argv.len() >= 2 && argv[1] == "sign-api-key-claim" {
-        let mut private_key: Option<String> = None;
         let mut account_id: Option<String> = None;
         let mut seed: Option<String> = None;
         let mut sub_key: Option<String> = None;
@@ -1202,7 +1309,6 @@ async fn main() -> Result<()> {
         let mut i = 2;
         while i < argv.len() {
             match argv[i].as_str() {
-                "--private-key" => { private_key = argv.get(i + 1).cloned(); i += 2; }
                 "--account-id" => { account_id = argv.get(i + 1).cloned(); i += 2; }
                 "--seed" => { seed = argv.get(i + 1).cloned(); i += 2; }
                 "--sub-key" => { sub_key = argv.get(i + 1).cloned(); i += 2; }
@@ -1215,21 +1321,19 @@ async fn main() -> Result<()> {
                 }
                 other => anyhow::bail!(
                     "unknown sign-api-key-claim flag: {}\nUsage: customer-recovery sign-api-key-claim \
-                     --private-key <ed25519:base58> --account-id <acct> --seed <s> \
+                     --account-id <acct> --seed <s> \
                      --sub-key <wk_...> [--vault-id <v>] [--timestamp <unix-s>]",
                     other
                 ),
             }
         }
-        let pk = flag_or_env(private_key, "CUSTOMER_RECOVERY_PRIVATE_KEY")
-            .ok_or_else(|| anyhow!("sign-api-key-claim: --private-key or $CUSTOMER_RECOVERY_PRIVATE_KEY required"))?;
+        let pk = private_key_from_env("sign-api-key-claim", "CUSTOMER_RECOVERY_PRIVATE_KEY")?;
         let a = account_id.ok_or_else(|| anyhow!("sign-api-key-claim: --account-id required"))?;
         let s = seed.ok_or_else(|| anyhow!("sign-api-key-claim: --seed required"))?;
         let sk = sub_key.ok_or_else(|| anyhow!("sign-api-key-claim: --sub-key required"))?;
         return sign_api_key_claim_subcommand(&pk, &a, &s, &sk, vault_id.as_deref(), timestamp);
     }
     if argv.len() >= 2 && argv[1] == "sign-bearer-near" {
-        let mut private_key: Option<String> = None;
         let mut account_id: Option<String> = None;
         let mut seed: Option<String> = None;
         let mut vault_id: Option<String> = None;
@@ -1238,7 +1342,6 @@ async fn main() -> Result<()> {
         let mut i = 2;
         while i < argv.len() {
             match argv[i].as_str() {
-                "--private-key" => { private_key = argv.get(i + 1).cloned(); i += 2; }
                 "--account-id" => { account_id = argv.get(i + 1).cloned(); i += 2; }
                 "--seed" => { seed = argv.get(i + 1).cloned(); i += 2; }
                 "--vault-id" => { vault_id = argv.get(i + 1).cloned(); i += 2; }
@@ -1251,15 +1354,14 @@ async fn main() -> Result<()> {
                 }
                 other => anyhow::bail!(
                     "unknown sign-bearer-near flag: {}\nUsage: customer-recovery sign-bearer-near \
-                     --private-key <ed25519:base58> --account-id <acct> --seed <s> \
+                     --account-id <acct> --seed <s> \
                      [--vault-id <v> | --owner] [--timestamp <unix-s>]\n\
                      Prints base64url(json) ready to drop in 'Authorization: Bearer near:<TOKEN>'.",
                     other
                 ),
             }
         }
-        let pk = flag_or_env(private_key, "CUSTOMER_RECOVERY_PRIVATE_KEY")
-            .ok_or_else(|| anyhow!("sign-bearer-near: --private-key or $CUSTOMER_RECOVERY_PRIVATE_KEY required"))?;
+        let pk = private_key_from_env("sign-bearer-near", "CUSTOMER_RECOVERY_PRIVATE_KEY")?;
         let a = account_id.ok_or_else(|| anyhow!("sign-bearer-near: --account-id required"))?;
         let s = seed.ok_or_else(|| anyhow!("sign-bearer-near: --seed required"))?;
         return sign_bearer_near_subcommand(&pk, &a, &s, vault_id.as_deref(), owner, timestamp);
@@ -1286,11 +1388,11 @@ async fn main() -> Result<()> {
         return compute_wallet_id_subcommand(&a, &s, vault_id.as_deref());
     }
     if argv.len() >= 2 && argv[1] == "derive-wallet-key" {
-        // `derive-wallet-key --wallet-id <id> [--master <hex>] [--chain <c>]… [--sub-path <p>]…
+        // `derive-wallet-key --wallet-id <id> [--chain <c>]… [--sub-path <p>]…
         // [--checks <n>]` — see `wallet_keys`. Hand-rolled like the other side paths.
-        const USAGE: &str = "Usage: customer-recovery derive-wallet-key --wallet-id <id> [--master <hex>] \
-            [--chain near|evm|solana|all]... [--sub-path <p>]... [--checks <n>]";
-        let mut master_hex: Option<String> = None;
+        const USAGE: &str = "Usage: customer-recovery derive-wallet-key --wallet-id <id> \
+            [--chain near|evm|solana|all]... [--sub-path <p>]... [--checks <n>] [--keys-file <new file>]";
+        let mut keys_file: Option<std::path::PathBuf> = None;
         let mut wallet_id: Option<String> = None;
         let mut chains: Vec<String> = Vec::new();
         let mut sub_paths: Vec<String> = Vec::new();
@@ -1303,8 +1405,8 @@ async fn main() -> Result<()> {
                 .cloned()
                 .ok_or_else(|| anyhow!("derive-wallet-key: {flag} takes a value\n{USAGE}"))?;
             match flag {
-                "--master" => master_hex = Some(value),
                 "--wallet-id" => wallet_id = Some(value),
+                "--keys-file" => keys_file = Some(value.into()),
                 "--chain" => chains.push(value),
                 "--sub-path" => sub_paths.push(value),
                 "--checks" => {
@@ -1316,13 +1418,9 @@ async fn main() -> Result<()> {
             }
             i += 2;
         }
-        let master = zeroize::Zeroizing::new(
-            flag_or_env(master_hex, "CUSTOMER_RECOVERY_MASTER").ok_or_else(|| {
-                anyhow!("derive-wallet-key: --master <hex> or $CUSTOMER_RECOVERY_MASTER required")
-            })?,
-        );
+        let master = master_from_env("derive-wallet-key")?;
         let wallet = wallet_id.ok_or_else(|| anyhow!("derive-wallet-key: --wallet-id <id> required"))?;
-        return wallet_keys::run(&master, &wallet, &chains, &sub_paths, checks);
+        return wallet_keys::run(&master, &wallet, &chains, &sub_paths, checks, keys_file.as_deref());
     }
 
     tracing_subscriber::fmt()
@@ -1342,11 +1440,15 @@ async fn main() -> Result<()> {
     // on `--rpc-url`, but the cleaner contract is "no HTTP, period".
     require_https(&cli.rpc_url, "--rpc-url")?;
     require_https(&cli.nearblocks_url, "--nearblocks-url")?;
+    master_file_is_new(&cli.master_file)?;
+    // Read before the transaction is sent: a key that does not parse would
+    // leave MPC's answer with nothing to check it against.
+    let mpc_g2 = parse_g2(&cli.mpc_public_key)?;
 
-    let secret_key: SecretKey = cli
-        .signer_private_key
+    // The vault's full-access private key, `ed25519:<base58>`.
+    let secret_key: SecretKey = private_key_from_env("customer-recovery", "VAULT_PRIVATE_KEY")?
         .parse()
-        .context("Invalid --signer-private-key (expected ed25519:base58)")?;
+        .map_err(|_| anyhow!("VAULT_PRIVATE_KEY is not a private key (expected ed25519:base58)"))?;
     let signer = InMemorySigner::from_secret_key(cli.vault_id.clone(), secret_key);
 
     let derivation_path = if cli.from_chain {
@@ -1391,28 +1493,18 @@ async fn main() -> Result<()> {
     let app_id = derive_app_id(cli.vault_id.as_str(), &derivation_path);
 
     // 5. Decrypt + verify pairing.
-    let mpc_g2 = parse_g2(&cli.mpc_public_key)?;
     let secret =
         decrypt_and_verify(response, ephemeral_private, &mpc_g2, &app_id)?;
 
     // 6. HKDF-stretch 48-byte G1 secret to 32-byte master.
     let master = zeroize::Zeroizing::new(derive_strong_key(secret)?);
 
-    // 7. Print the master in hex (this is THE secret — protect it).
-    warn_sensitive_stdout("the per-vault master (32-byte hex)");
-    println!();
+    // 7. Keep the master in its file (this is THE secret — protect it).
     println!("# === Per-vault master recovered ===");
     println!("# vault_id       = {}", cli.vault_id);
     println!("# derivation_path= {}", derivation_path);
-    println!();
-    println!("master_hex={}", hex::encode(&*master));
-    println!();
-    println!(
-        "# Now derive any wallet keypair: HMAC-SHA256(master, b\"wallet:<seed>\")"
-    );
-    println!(
-        "# E.g. NEAR address: ed25519::SigningKey::from_bytes(&hmac_output[..32])"
-    );
+    write_master_file(&cli.master_file, &master)?;
+    println!("# A wallet's keys: customer-recovery derive-wallet-key --wallet-id <id> --chain all");
 
     Ok(())
 }

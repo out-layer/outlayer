@@ -92,7 +92,8 @@
 #        preparer's key, done; its nonce naming another FUNDED key of the
 #        same agent (AGENT_SPARE_NONCE) runs on that key, and the enclave
 #        refuses it: failed, run_refused:not-the-preparer
-#   A10  a row open to everyone: the run works, the task is refused
+#   A10  a row open to everyone: the run completes, every tasks call is refused
+#        not_granted_by_name (the list as well as prepare)
 #   A12  a run that names no row: no_owner
 #   A13  a muted agent is refused; unmuted, it opens again
 #   D11  a display outside the bounds: display_invalid
@@ -1613,10 +1614,14 @@ fi
 if want A10; then
   log "A10 a row open to everyone"
   store_row "$POLICY_V1" '"AllowAll"'
+  # The row opens for the run, and the run completes. A row that names no
+  # account gives this caller no task key, so every tasks call is refused by
+  # name: listing as well as preparing.
   agent '{"operation":"tasks"}'
-  [[ "$(said .success)" == "true" ]] && pass "A10 the run works" || fail "A10 the run on an open row: error='$(said .error)' run=$RUN_OK/$RUN_ERR"
+  [[ "$RUN_OK" == "true" ]] && pass "A10 the run completes on the open row" || fail "A10 the run on an open row did not complete: run=$RUN_OK/$RUN_ERR"
+  expect_refusal "A10 listing" not_granted_by_name
   agent '{"operation":"prepare"}'
-  expect_refusal A10 not_granted_by_name
+  expect_refusal "A10 preparing" not_granted_by_name
   store_row "$POLICY_V1" "$GRANTED"
 fi
 

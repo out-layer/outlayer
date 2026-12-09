@@ -14,12 +14,11 @@
 #   digest, the EIP-191 digest and keccak256 of the unsigned typed tx must give the address of
 #   test 1, and the same signature over a changed payload must not (tests/lib/sig_verify.py).
 #
-# NOT covered here (covered elsewhere, no extra infra needed):
-#   - evm_sign / evm_sign.raw_tx capability GATING — proven by the
-#     shared-tee-helpers unit test
-#     wallet_policy.rs::evm_sign_capability_defaults_and_raw_tx_subflag.
-#     (An end-to-end gating check needs an on-chain policy, which needs a
-#     funded wallet; gated/SKIPped like the other policy tests.)
+# NOT covered here: evm_sign / evm_sign.raw_tx capability GATING under an
+# on-chain policy. It is checked live in tests/hos_custody_matrix_e2e.sh, section
+# M (default deny, allowed, raw_tx refused then signed, allowed:false), and in
+# the shared-tee-helpers unit test
+# wallet_policy.rs::evm_sign_capability_defaults_and_raw_tx_subflag.
 #
 # Prerequisites:
 #   - Coordinator running on localhost:8080
@@ -220,7 +219,7 @@ echo ""
 
 echo "4. POST /wallet/v1/evm/sign-transaction (serialized unsigned EIP-1559 tx)"
 # 0x02 ‖ rlp(chainId, nonce, maxPrio, maxFee, gas, to, value, data, accessList[])
-UNSIGNED_TX="0x02f86c0180843b9aca00851bf08eb00082520894abababababababababababababababababababab880de0b6b3a764000080c0"
+UNSIGNED_TX="0x02e80180843b9aca00851bf08eb00082520894abababababababababababababababababababab8080c0"
 # Build the body in a variable (printf) so the `{...,...}` literal can't undergo
 # bash brace/word-splitting — same safe pattern as the typed-data body above.
 TX_BODY=$(printf '{"chain":"polygon","unsigned_tx":"%s"}' "$UNSIGNED_TX")
@@ -229,13 +228,6 @@ assert_status "200" "$RESP_CODE" "POST /evm/sign-transaction (no policy ⇒ raw-
 SIG=$(echo "$RESP_BODY" | jq -r '.signature')
 assert_evm_sig "$SIG" "raw-tx signature shape"
 assert_signed_by evmtx "$EVM_ADDR" "$SIG" "$UNSIGNED_TX" "${UNSIGNED_TX%c0}c1" "raw-tx signature is the wallet's"
-echo ""
-
-# Capability gating (evm_sign disabled / raw_tx default-OFF) requires an
-# on-chain policy → a funded wallet. Logic is unit-tested in shared-tee-helpers
-# (evm_sign_capability_defaults_and_raw_tx_subflag); skip the on-chain leg here.
-TOTAL=$((TOTAL + 1)); SKIPPED=$((SKIPPED + 1))
-echo -e "  ${YELLOW}SKIP${NC} evm_sign/raw_tx gating e2e (needs a funded wallet to store a policy; logic is unit-tested)"
 echo ""
 
 # ============================================================================

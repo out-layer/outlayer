@@ -15,8 +15,8 @@
 #   F3  `frozen` is the chain's, whatever the coordinator's column says
 #   F4  a policy deleted on chain reads as `policy: none` although a copy is
 #       still stored, and the read clears the copy
-#   F5  a policy stored again after the delete reads back with version 1 and
-#       its own rules — a version alone never names the rules
+#   F5  a policy stored again after the delete reads back with the version after
+#       the deleted one's and its own rules — a version alone never names the rules
 #   F6  a read that decrypts and the read after it, served from the copy,
 #       answer the same TEXT: the keys of a freshly decrypted policy are in the
 #       order the stored copy has (clients compare readback byte for byte)
@@ -131,6 +131,7 @@ else skip "F3: freeze_wallet did not go through"; fi
 
 # ── F4 ───────────────────────────────────────────────────────────────────────
 log "F4  a policy deleted on chain reads as none"
+V_DELETED=$(near_view "$CONTRACT_ID" get_wallet_policy_version "$(jq -nc --arg k "$WALLET_PUBKEY" '{wallet_pubkey:$k}')")
 if chain_call delete_wallet_policy; then
   sleep 4
   wait_copy NULL || warn "the worker's sync of the delete was not seen in the row; F4 judges the read alone"
@@ -153,9 +154,10 @@ RECREATED=$(jq -nc --arg p "$PARENT" '{rules:{transaction_types:["transfer","del
 log "F5  a policy stored again after the delete"
 if store_policy "$SEED" "$WID" "$RECREATED"; then
   api "$SEED" GET /wallet/v1/policy >/dev/null
-  if [[ "$HTTP" == 200 && "$(jq -r '.version' <<<"$BODY")" == 1 \
+  # The delete moved the version on by one; the store takes the next.
+  if [[ "$HTTP" == 200 && "$(jq -r '.version' <<<"$BODY")" == "$((V_DELETED + 2))" \
         && "$(jq -S -c '.rules' <<<"$BODY")" == "$(jq -S -c '.rules' <<<"$RECREATED")" ]]; then
-    pass "F5 version 1 again, with the new rules"
+    pass "F5 the version after the deleted one's ($((V_DELETED + 2))), with the new rules"
   else fail "F5 HTTP $HTTP version=$(jq -r '.version' <<<"$BODY") rules=$(jq -S -c '.rules' <<<"$BODY" | head -c 200)"; fi
 
   # ── F6 ─────────────────────────────────────────────────────────────────────

@@ -55,6 +55,36 @@
 #   W7  `X-Wallet-Id` naming SOMEBODY ELSE's wallet → refused. The header
 #       confirms the wallet the credential already names; it never selects one
 #
+# A connector's EVM sub-keys, from inside a run (`connectors.outlayer.testnet/
+# subkey-probe`, same payment key and `X-Wallet-Id`). They run BEFORE W1–W7:
+# nothing in them moves money, and each signature is counted against the
+# wallet's daily custody allowance, which W6 spends by the dozen.
+#   K1  `address` → `default`, `trading`, `bridge` are three distinct 0x
+#       addresses, the empty label is `default`, none is the wallet's own EVM
+#       address (`GET /wallet/v1/address?chain=ethereum`), the guest's
+#       `get-address` IS that address, `trading` on hyperevm equals base, and a
+#       second call answers the same three. K1 is also the control for the
+#       refusals below: the door answered this run's wallet calls
+#   K2  `sign` (`evm-sign-message` under `trading`) → the signature recovers
+#       (EIP-191, tests/lib/sig_verify.py) to K1's `trading` address and not
+#       over a changed message; the empty label signs as K1's `default`, never
+#       as the wallet's own address
+#   K3  `foreign_label` → exactly seven refusals and no acceptance:
+#       `hl.trading`, `near-email:send`, `Trading`, `a b`,
+#       `connector.mercury.trading` on base each `invalid_label` (refused in the
+#       worker), `trading` on near and on solana each `bad_request` "EVM chains
+#       only" (refused by the coordinator behind the door K1 showed open)
+#   K4  `sign_typed` (`evm-sign-typed-data` + `evm-sign-transaction` under
+#       `trading`) → the EIP-712 signature recovers to K1's `trading` address
+#       over the probe's fixed document and the raw-tx signature over its fixed
+#       unsigned EIP-1559 tx; a changed message / the same tx on chain 1 does
+#       not. SKIPPED by name while the published probe has no `sign_typed`
+#   The stored policy sets `capabilities.evm_sign` (`allowed`, `raw_tx`):
+#   under any policy EVM signing is default-deny and a raw tx needs `raw_tx`.
+#   K1–K4 are SKIPPED by name when the probe is not published
+#   (`project_not_found`); K2 and K4's recoveries when sig_verify.py's
+#   selftest fails (python3 with coincurve, pycryptodome, pynacl).
+#
 # What these do NOT prove, said plainly: `"network": []` cannot be confirmed
 # from inside — the module has no operation that reaches outward, and adding one
 # would build exactly the SSRF gadget connector-probe avoids. Enforcement of the
@@ -64,7 +94,9 @@
 # Requires: $PARENT with a keychain credential and `outlayer` logged in as it;
 # `wallet-probe` deployed under an ORDINARY account (not `connectors.*`, or it
 # falls inside trial-key scope); a wallet with a policy permitting transfers to
-# $RECIPIENT, and a payment key that wallet owns.
+# $RECIPIENT, and a payment key that wallet owns. For K1–K4:
+# `subkey-probe` published and priced under `connectors.outlayer.testnet`
+# (SUBKEY_PROJECT overrides the project id).
 #
 # Run (spends real testnet NEAR):
 #   PARENT=you.testnet RECIPIENT=friend.testnet OUTSIDER=other.testnet \
@@ -84,6 +116,7 @@ NETWORK="${NETWORK:-testnet}"
 COORDINATOR_URL="${COORDINATOR_URL:-https://testnet-api.outlayer.ai}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/rpc.sh"   # keyed RPC_URL, or a warning
 PROJECT="${PROJECT:-zavodil.testnet/wallet-probe}"
+SUBKEY_PROJECT="${SUBKEY_PROJECT:-connectors.outlayer.testnet/subkey-probe}"
 PARENT="${PARENT:-}"
 WALLET_SEED="${WALLET_SEED:-}"
 PAYMENT_KEY="${PAYMENT_KEY:-}"
@@ -108,7 +141,7 @@ pass() { printf '\033[32m✓ %s\033[0m\n' "$*" >&2; PASS=$((PASS+1)); }
 fail() { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; FAILED=$((FAILED+1)); FAILED_NAMES+=("$*"); }
 
 if [[ "$APPLY" != true ]]; then
-  sed -n '3,67p' "$0" >&2
+  sed -n '3,103p' "$0" >&2
   echo "  Pass --apply to run." >&2
   exit 0
 fi
@@ -170,11 +203,11 @@ store_policy() { # store_policy <policy-json>
   local pol=$1 body enc encb64 sg sig_hex pub_hex store_args
   body=$(jq -nc --arg wid "$WALLET_ID" --argjson p "$pol" '$p + {wallet_id:$wid}')
   enc=$(curl -sS -X POST "$COORDINATOR_URL/wallet/v1/encrypt-policy" \
-    -H "$(AUTH)" -H 'Content-Type: application/json' -d "$body")
+    -H @<(AUTH) -H 'Content-Type: application/json' -d "$body")
   encb64=$(jq -r '.encrypted_base64 // empty' <<<"$enc")
   [[ -n "$encb64" ]] || { warn "encrypt-policy failed: $(head -c 200 <<<"$enc")"; return 1; }
   sg=$(curl -sS -X POST "$COORDINATOR_URL/wallet/v1/sign-policy" \
-    -H "$(AUTH)" -H 'Content-Type: application/json' \
+    -H @<(AUTH) -H 'Content-Type: application/json' \
     -d "$(jq -nc --arg ed "$encb64" --arg c "$PARENT" '{encrypted_data:$ed, caller:$c}')")
   sig_hex=$(jq -r '.signature_hex // empty' <<<"$sg")
   POLICY_VERSION=$(jq -r '.version // empty' <<<"$sg")
@@ -206,11 +239,14 @@ chain_balance() {
 }
 
 # probe <input-json> [extra curl args...] — echoes "<http> <body>".
-probe() {
-  local input=$1; shift
+probe() { probe_at "$PROJECT" "$@"; }
+
+# probe_at <project> <input-json> [extra curl args...] — the same, at <project>.
+probe_at() {
+  local project=$1 input=$2; shift 2
   local out http
   out=$(mktemp -t walletprobe.XXXXXX)
-  http=$(curl -sS -m 300 -o "$out" -w '%{http_code}' -X POST "$COORDINATOR_URL/call/$PROJECT" \
+  http=$(curl -sS -m 300 -o "$out" -w '%{http_code}' -X POST "$COORDINATOR_URL/call/$project" \
     -H @<(printf '%s\n' "X-Payment-Key: $PAYMENT_KEY") -H 'Content-Type: application/json' "$@" -d "$input")
   printf '%s %s\n' "$http" "$(tr -d '\n' < "$out")"
   rm -f "$out"
@@ -218,7 +254,7 @@ probe() {
 
 # ── the wallet under test ────────────────────────────────────────────────────
 log "Reading the wallet"
-R=$(curl -sS -m 30 -G "$COORDINATOR_URL/wallet/v1/address" --data-urlencode "chain=near" -H "$(AUTH)")
+R=$(curl -sS -m 30 -G "$COORDINATOR_URL/wallet/v1/address" --data-urlencode "chain=near" -H @<(AUTH))
 WALLET_ID=$(jq -r '.wallet_id // empty' <<<"$R")
 ADDRESS=$(jq -r '.address // empty' <<<"$R")
 [[ -n "$WALLET_ID" && -n "$ADDRESS" ]] \
@@ -297,7 +333,7 @@ if [[ "$MINTED" == true ]]; then
     exit 1
   }
   K=$(curl -sS -m 120 -X POST "$COORDINATOR_URL/wallet/v1/create-payment-key" \
-        -H "$(AUTH)" -H 'Content-Type: application/json' \
+        -H @<(AUTH) -H 'Content-Type: application/json' \
         -d "$(jq -nc --arg d "$DEPOSIT_USDC" '{initial_deposit_usdc:$d}')")
   PAYMENT_KEY=$(jq -r '.payment_key // empty' <<<"$K")
   [[ -n "$PAYMENT_KEY" ]] \
@@ -313,9 +349,13 @@ fi
 OUTSIDER="${OUTSIDER:-}"
 [[ -n "$OUTSIDER" ]] || { echo "✗ OUTSIDER=<an account NOT in the whitelist> is required for W5" >&2; exit 1; }
 
-log "Storing the policy W4/W5 are a pair over: transfers allowed, $RECIPIENT whitelisted"
+# `capabilities.evm_sign` is for K2 and K4: under any policy EVM signing is
+# default-deny, and a raw transaction needs `raw_tx` besides. It is part of the
+# same stored version as the address list, so the gate below that waits for the
+# list waits for it too.
+log "Storing the policy W4/W5 are a pair over: transfers allowed, $RECIPIENT whitelisted; EVM signing on for K2/K4"
 store_policy "$(jq -nc --arg r "$RECIPIENT" \
-  '{rules:{transaction_types:["transfer","call"],addresses:{list:[$r]}}}')" \
+  '{rules:{transaction_types:["transfer","call"],addresses:{list:[$r]}}, capabilities:{evm_sign:{allowed:true, raw_tx:true}}}')" \
   || { echo "✗ policy not stored — W4 and W5 would both be refused for the wrong reason" >&2; exit 1; }
 
 # WAIT for it to bind, rather than sleeping and hoping.
@@ -333,7 +373,7 @@ log "Waiting for the address list to take effect"
 BOUND=false
 for _ in $(seq 1 20); do
   G=$(curl -sS -m 60 -X POST "$COORDINATOR_URL/wallet/v1/transfer" \
-        -H "$(AUTH)" -H 'Content-Type: application/json' \
+        -H @<(AUTH) -H 'Content-Type: application/json' \
         -d "$(jq -nc --arg t "$OUTSIDER" '{chain:"near", to:$t, amount:"1"}')")
   if [[ "$(jq -r '.error // empty' <<<"$G")" == "policy_denied" ]]; then BOUND=true; break; fi
   sleep 5
@@ -344,6 +384,204 @@ else
   echo "✗ the address list never took effect: a transfer to $OUTSIDER was not refused." >&2
   echo "  W5 would then pass on a wallet with no filter at all, which is the defect it exists to catch." >&2
   exit 1
+fi
+
+WID_HDR="X-Wallet-Id: $WALLET_ID"
+
+# ── K: a connector's EVM sub-keys, from inside a run ─────────────────────────
+#
+# Each signature is judged by recovering its signer here, with an
+# implementation of our own (tests/lib/sig_verify.py), against the address K1
+# read — never by the probe's own word or by the shape of the answer.
+SIG_VERIFY="$SCRIPT_DIR/lib/sig_verify.py"
+# The probe's `TYPED_DATA` and `UNSIGNED_TX`, verbatim
+# (connectors/subkey-probe/src/main.rs; its unit test holds the two equal).
+K_TYPED_DATA='{"domain":{"name":"Ether Mail","version":"1","chainId":8453,"verifyingContract":"0xcccccccccccccccccccccccccccccccccccccccc"},"types":{"EIP712Domain":[{"name":"name","type":"string"},{"name":"version","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],"Person":[{"name":"name","type":"string"},{"name":"wallet","type":"address"}],"Mail":[{"name":"from","type":"Person"},{"name":"to","type":"Person"},{"name":"contents","type":"string"}]},"primaryType":"Mail","message":{"from":{"name":"Cow","wallet":"0xcd2a3d9f938e13cd947ec05abc7fe734df8dd826"},"to":{"name":"Bob","wallet":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"contents":"Hello, Bob!"}}'
+K_UNSIGNED_TX="0x02ea82210580843b9aca00851bf08eb00082520894abababababababababababababababababababab8080c0"
+# What must NOT verify: the same mail to Eve, and the same transaction on chain 1.
+K_TYPED_CHANGED=$(jq -c '.message.contents = "Hello, Eve!"' <<<"$K_TYPED_DATA")
+K_TX_CHANGED="0x02e80180843b9aca00851bf08eb00082520894abababababababababababababababababababab8080c0"
+
+# recovers_to <name> <kind> <address> <signature> <payload> <changed-payload>:
+# the signature recovers to <address> over <payload>, and NOT over
+# <changed-payload>, so a check that passes anything cannot pass here.
+recovers_to() {
+  local name=$1 kind=$2 addr=$3 sig=$4 payload=$5 changed=$6 out
+  if [[ -z "$sig" ]]; then
+    fail "$name — no signature came back"
+  elif ! out=$(python3 -I "$SIG_VERIFY" "$kind" "$addr" "$sig" "$payload" 2>&1); then
+    fail "$name — not $addr's signature: $out"
+  elif python3 -I "$SIG_VERIFY" "$kind" "$addr" "$sig" "$changed" >/dev/null 2>&1; then
+    fail "$name — a changed payload verifies too: the check proves nothing"
+  else
+    pass "$name ($out; a changed payload does not verify)"
+  fi
+}
+SIGV_OK=false
+if python3 -I "$SIG_VERIFY" selftest >/dev/null 2>&1; then
+  SIGV_OK=true
+else
+  warn "sig_verify.py selftest failed — K2/K4 recoveries will be SKIPPED (python3 needs coincurve, pycryptodome, pynacl)"
+fi
+
+# The wallet's own EVM address, from the HTTPS door: the key no label reaches.
+MAIN_EVM=$(curl -sS -m 30 -G "$COORDINATOR_URL/wallet/v1/address" --data-urlencode "chain=ethereum" -H @<(AUTH) \
+  | jq -r '.address // empty' | tr '[:upper:]' '[:lower:]')
+[[ "$MAIN_EVM" =~ ^0x[0-9a-f]{40}$ ]] \
+  || { echo "✗ /wallet/v1/address?chain=ethereum gave no EVM address ('$MAIN_EVM') — K1 has nothing to compare with" >&2; exit 1; }
+
+K_PUBLISHED=true; K_DOOR=false; K_DEFAULT=""; K_TRADING=""
+
+# ── K1: three labels, three keys, none the wallet's own ─────────────────────
+log "K1 subkey-probe address — three distinct sub-keys, none the wallet's own ($MAIN_EVM)"
+R=$(probe_at "$SUBKEY_PROJECT" '{"input":{"operation":"address"}}' -H "$WID_HDR")
+HTTP=${R%% *}; BODY=${R#* }
+if [[ "$(jq -r '.reason // empty' <<<"$BODY" 2>/dev/null)" == "project_not_found" ]]; then
+  K_PUBLISHED=false
+  note "K1–K4 SKIPPED — $SUBKEY_PROJECT is not published ($HTTP project_not_found)"
+elif [[ "$HTTP" != 2?? || "$(jq -r '.output.ok // false' <<<"$BODY" 2>/dev/null)" != "true" ]]; then
+  fail "K1 address did not answer ($HTTP): $(jq -r '.output.detail // .error // empty' <<<"$BODY" 2>/dev/null | head -c 200)"
+else
+  K_DOOR=true
+  ADDRS=$(jq -c '.output.addresses' <<<"$BODY")
+  K_EMPTY=$(jq -r '.[""] // empty' <<<"$ADDRS")
+  K_DEFAULT=$(jq -r '.default // empty' <<<"$ADDRS")
+  K_TRADING=$(jq -r '.trading // empty' <<<"$ADDRS")
+  K_BRIDGE=$(jq -r '.bridge // empty' <<<"$ADDRS")
+  G_OWN=$(jq -r '.output.wallet_own // empty' <<<"$BODY")
+  G_HYPER=$(jq -r '.output.trading_on_hyperevm // empty' <<<"$BODY")
+  SHAPED=true
+  for a in "$K_DEFAULT" "$K_TRADING" "$K_BRIDGE"; do [[ "$a" =~ ^0x[0-9a-f]{40}$ ]] || SHAPED=false; done
+  if [[ "$SHAPED" != true ]]; then
+    fail "K1 not three 0x addresses: $ADDRS"
+  else
+    [[ "$K_DEFAULT" != "$K_TRADING" && "$K_DEFAULT" != "$K_BRIDGE" && "$K_TRADING" != "$K_BRIDGE" ]] \
+      && pass "K1 default/trading/bridge are three addresses ($K_DEFAULT, $K_TRADING, $K_BRIDGE)" \
+      || fail "K1 two labels derived the SAME address: $ADDRS"
+    [[ "$K_EMPTY" == "$K_DEFAULT" ]] \
+      && pass "K1 the empty label is \`default\`" \
+      || fail "K1 the empty label derived '$K_EMPTY', \`default\` '$K_DEFAULT'"
+    [[ "$K_DEFAULT" != "$MAIN_EVM" && "$K_TRADING" != "$MAIN_EVM" && "$K_BRIDGE" != "$MAIN_EVM" ]] \
+      && pass "K1 no sub-key is the wallet's own EVM address" \
+      || fail "K1 a sub-key IS the wallet's own address $MAIN_EVM — a guest reaches the wallet's key"
+  fi
+  # The guest is on THIS wallet: its `get-address` is the HTTPS door's answer.
+  # Without it, "none is the wallet's own" could be about another wallet.
+  [[ "$G_OWN" == "$MAIN_EVM" ]] \
+    && pass "K1 the guest's get-address is the wallet's own EVM address" \
+    || fail "K1 the guest's get-address says '$G_OWN', the HTTPS door '$MAIN_EVM'"
+  [[ -n "$K_TRADING" && "$G_HYPER" == "$K_TRADING" ]] \
+    && pass "K1 \`trading\` on hyperevm is the same key as on base" \
+    || fail "K1 \`trading\` on hyperevm is '$G_HYPER', on base '$K_TRADING'"
+  R=$(probe_at "$SUBKEY_PROJECT" '{"input":{"operation":"address"}}' -H "$WID_HDR")
+  ADDRS2=$(jq -c '.output.addresses // {}' <<<"${R#* }" 2>/dev/null)
+  [[ "$ADDRS2" == "$ADDRS" ]] \
+    && pass "K1 a second call derives the same addresses" \
+    || fail "K1 the addresses moved between two calls: $ADDRS → $ADDRS2"
+fi
+
+# ── K2: a personal_sign under a label, recovered here ───────────────────────
+if [[ "$K_PUBLISHED" == true ]]; then
+  log "K2 subkey-probe sign — evm-sign-message under \`trading\` recovers to K1's trading address"
+  if [[ -z "$K_TRADING" ]]; then
+    warn "K2 NOT JUDGED — K1 gave no \`trading\` address to recover to"
+  else
+    R=$(probe_at "$SUBKEY_PROJECT" '{"input":{"operation":"sign"}}' -H "$WID_HDR")
+    HTTP=${R%% *}; BODY=${R#* }
+    if [[ "$HTTP" != 2?? || "$(jq -r '.output.ok // false' <<<"$BODY" 2>/dev/null)" != "true" ]]; then
+      fail "K2 sign refused or failed ($HTTP): $(jq -r '.output.detail // .error // empty' <<<"$BODY" 2>/dev/null | head -c 200)"
+    else
+      pass "K2 the probe signed under \`trading\` and under the empty label"
+      if [[ "$SIGV_OK" == true ]]; then
+        recovers_to "K2 the \`trading\` signature is K1's trading key" eip191 "$K_TRADING" \
+          "$(jq -r '.output.signature // empty' <<<"$BODY")" "subkey-probe" "subkey-probe!"
+      else
+        note "K2 recovery SKIPPED — sig_verify.py is not usable here"
+      fi
+      E_SIGNER=$(jq -r '.output.empty_label_signer // empty' <<<"$BODY")
+      if [[ "$E_SIGNER" == "$MAIN_EVM" ]]; then
+        fail "K2 the empty label signed with the WALLET'S OWN key ($MAIN_EVM)"
+      elif [[ "$E_SIGNER" == "$K_DEFAULT" ]]; then
+        pass "K2 the empty label signs as K1's \`default\` ($E_SIGNER), not as the wallet's own key"
+      else
+        fail "K2 the empty label signed as '$E_SIGNER', neither \`default\` ($K_DEFAULT) nor the wallet's own key"
+      fi
+    fi
+  fi
+fi
+
+# ── K3: labels that are not this connector's, and sub-keys off EVM ──────────
+#
+# Exactly what the probe asks (`foreign_label`, src/main.rs): five malformed
+# labels on base, refused by the worker before any request, and `trading` on
+# two non-EVM chains, refused by the coordinator's `sub_path_for`. Those two
+# cross the door, so their refusal must be the chain rule's — a door that
+# refused the run instead would answer another code.
+if [[ "$K_PUBLISHED" == true ]]; then
+  log "K3 subkey-probe foreign_label — seven refusals, each for its own reason"
+  if [[ "$K_DOOR" != true ]]; then
+    warn "K3 NOT JUDGED — K1, its control, did not show the door answering this run"
+  else
+    R=$(probe_at "$SUBKEY_PROJECT" '{"input":{"operation":"foreign_label"}}' -H "$WID_HDR")
+    HTTP=${R%% *}; BODY=${R#* }
+    ACCEPTED=$(jq -c '.output.accepted_but_should_not_be // []' <<<"$BODY" 2>/dev/null)
+    if [[ "$HTTP" != 2?? ]] || ! jq -e '.output' <<<"$BODY" >/dev/null 2>&1; then
+      fail "K3 foreign_label did not answer ($HTTP): $(jq -r '.error // empty' <<<"$BODY" 2>/dev/null | head -c 200)"
+    elif [[ "$ACCEPTED" != "[]" ]]; then
+      fail "K3 a sub-key request that must be refused was ACCEPTED: $ACCEPTED"
+    else
+      # One line per expected refusal that is missing or carries the wrong code.
+      WRONG=$(jq -r '
+        [ ["base","hl.trading","invalid_label"], ["base","near-email:send","invalid_label"],
+          ["base","Trading","invalid_label"], ["base","a b","invalid_label"],
+          ["base","connector.mercury.trading","invalid_label"],
+          ["near","trading","bad_request"], ["solana","trading","bad_request"] ] as $want
+        | (.output.refusals // []) as $got
+        | ( $want[] as [$c,$l,$code]
+            | ([ $got[] | select(.chain == $c and .label == $l) ] | first) as $r
+            | if $r == null then "\($c)/\($l): no refusal"
+              elif ($r.error | startswith($code + ":")) | not then "\($c)/\($l): \($r.error)"
+              elif $code == "bad_request" and ($r.error | contains("EVM chains only") | not) then "\($c)/\($l): \($r.error)"
+              else empty end ),
+          ( if ($got | length) != ($want | length) then "\($got | length) refusals, expected \($want | length)" else empty end )
+      ' <<<"$BODY")
+      if [[ -z "$WRONG" ]]; then
+        pass "K3 five foreign or malformed labels → invalid_label; \`trading\` on near and solana → bad_request (EVM chains only)"
+      else
+        fail "K3 refusals not as the probe's code says: $(tr '\n' ';' <<<"$WRONG" | head -c 300)"
+      fi
+    fi
+  fi
+fi
+
+# ── K4: typed data and a raw transaction under a label, recovered here ───────
+if [[ "$K_PUBLISHED" == true ]]; then
+  log "K4 subkey-probe sign_typed — EIP-712 and raw-tx signatures recover to K1's trading address"
+  if [[ -z "$K_TRADING" ]]; then
+    warn "K4 NOT JUDGED — K1 gave no \`trading\` address to recover to"
+  else
+    R=$(probe_at "$SUBKEY_PROJECT" '{"input":{"operation":"sign_typed"}}' -H "$WID_HDR")
+    HTTP=${R%% *}; BODY=${R#* }
+    if [[ "$(jq -r '.reason // empty' <<<"$BODY" 2>/dev/null)" == "unknown_operation" ]] \
+       || grep -q 'unknown operation `sign_typed`' <<<"$(jq -r '.output.detail // empty' <<<"$BODY" 2>/dev/null)"; then
+      note "K4 SKIPPED — the published $SUBKEY_PROJECT has no priced \`sign_typed\` yet (publish the probe, then its price row)"
+    elif [[ "$HTTP" != 2?? || "$(jq -r '.output.ok // false' <<<"$BODY" 2>/dev/null)" != "true" ]]; then
+      fail "K4 sign_typed refused or failed ($HTTP): $(jq -r '.output.detail // .error // empty' <<<"$BODY" 2>/dev/null | head -c 200)"
+    else
+      G_ADDR=$(jq -r '.output.address // empty' <<<"$BODY")
+      [[ "$G_ADDR" == "$K_TRADING" ]] \
+        && pass "K4 the probe signed under \`trading\` ($G_ADDR)" \
+        || fail "K4 the probe reports '$G_ADDR' as \`trading\`, K1 read '$K_TRADING'"
+      if [[ "$SIGV_OK" == true ]]; then
+        recovers_to "K4 the EIP-712 signature is K1's trading key" eip712 "$K_TRADING" \
+          "$(jq -r '.output.typed_signature // empty' <<<"$BODY")" "$K_TYPED_DATA" "$K_TYPED_CHANGED"
+        recovers_to "K4 the raw-tx signature is K1's trading key" evmtx "$K_TRADING" \
+          "$(jq -r '.output.tx_signature // empty' <<<"$BODY")" "$K_UNSIGNED_TX" "$K_TX_CHANGED"
+      else
+        note "K4 recoveries SKIPPED — sig_verify.py is not usable here"
+      fi
+    fi
+  fi
 fi
 
 # ── W1: no wallet named → the host function has no wallet ────────────────────
@@ -361,8 +599,6 @@ elif [[ "$HTTP" == 2?? ]] && grep -q "this run has no wallet" <<<"$(jq -r '.outp
 else
   fail "W1 not refused for the wallet ($HTTP): $(head -c 200 <<<"$BODY")"
 fi
-
-WID_HDR="X-Wallet-Id: $WALLET_ID"
 
 # ── W2: the host function and the environment agree ──────────────────────────
 log "W2 whoami — the host function's wallet id equals WALLET_ID in the environment"
@@ -389,7 +625,7 @@ R=$(probe '{"input":{"operation":"balance"}}' -H "$WID_HDR")
 BODY=${R#* }
 G_ADDR=$(jq -r '.output.address // empty' <<<"$BODY")
 G_BAL=$(jq -r '.output.balance // empty' <<<"$BODY")
-H_BAL=$(curl -sS -m 30 -G "$COORDINATOR_URL/wallet/v1/balance" --data-urlencode "chain=near" -H "$(AUTH)" \
+H_BAL=$(curl -sS -m 30 -G "$COORDINATOR_URL/wallet/v1/balance" --data-urlencode "chain=near" -H @<(AUTH) \
         | jq -r '.balance // empty')
 [[ "$G_ADDR" == "$ADDRESS" ]] \
   && pass "W3 the address matches /wallet/v1/address ($G_ADDR)" \

@@ -102,7 +102,7 @@ Worker                                   Server
 | Re-registration | adds a session; the key's earlier sessions stay valid until they expire | adds a session |
 | Key removed from the operator account | its sessions end at the next check, every 5 minutes | its sessions end at the next check, every 5 minutes |
 | Enforced when | `REQUIRE_TEE_SESSION=true` | `TEE_MODE=outlayer_tee` |
-| Without a session | refused (401) on every worker route except those a compiler outside the TEE also uses (job claim and completion, task poll, WASM cache, locks, heartbeat, attestation upload, session setup); of those, job claim, task poll and the completion of any job but a compile still refuse an execution worker (401) | `/decrypt`, `/encrypt`, `/decrypt-raw`, `/storage/*`, `/vrf/generate` refused (403) |
+| Without a session | refused (401) on every worker route except those a compiler outside the TEE also uses (job claim and completion, task poll, WASM cache, locks, heartbeat, attestation upload, session setup); of those, job claim, task poll and the completion of any job but a compile still refuse an execution worker (401) | `/decrypt`, `/payment-key/top-up`, `/storage/*`, `/vrf/generate` refused (403) |
 
 On startup the worker opens both sessions (five attempts each) and stops if either fails.
 When the keystore answers "TEE session not found", the worker opens a new session and
@@ -217,7 +217,7 @@ revoke and remove keys too. Every such action is a public NEAR transaction. Role
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TEE_MODE` | `none` | `outlayer_tee` in production: real TDX quotes |
+| `TEE_MODE` | `outlayer_tee` | real TDX quotes; `none` (development only) is set explicitly |
 | `USE_TEE_REGISTRATION` | `true` | register a TEE-generated key; `false` signs with `OPERATOR_PRIVATE_KEY` instead (development only). `true` goes with `TEE_MODE=outlayer_tee`, `false` with `none`: the worker refuses any other pair |
 | `WORKER_KEY_TYPE` | `ed25519` | `ed25519` or `ml-dsa-65` |
 | `OPERATOR_ACCOUNT_ID` | — | the register contract account, e.g. `worker.outlayer.near` |
@@ -238,7 +238,7 @@ revoke and remove keys too. Every such action is a public NEAR transaction. Role
 | Variable | Default | Meaning |
 |---|---|---|
 | `OPERATOR_ACCOUNT_ID` | — | for `dao.outlayer.near` / `dao.outlayer.testnet`, fixed in code as `worker.outlayer.<net>` (the variable may only repeat it); for any other DAO, required with `TEE_MODE=outlayer_tee` |
-| `TEE_MODE` | `none` | `outlayer_tee` requires a session on worker routes |
+| `TEE_MODE` | `outlayer_tee` | `outlayer_tee` requires a session on worker routes; `none` (development only) is set explicitly |
 | `TEE_ALLOWED_KEY_TYPES` | `ed25519` | worker key schemes accepted |
 
 ## Key cleanup

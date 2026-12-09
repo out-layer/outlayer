@@ -268,58 +268,62 @@ pub(crate) fn keys_asked(chains: &[String], sub_paths: &[String], checks: Option
 /// `derive-wallet-key`. With none of `--chain`, `--sub-path`, `--checks`: the NEAR key, as
 /// `{wallet_id, near_address, public_key, private_key}`. With any of them:
 /// `{wallet_id, keys: [{chain, sub_path?, check?, seed, address, public_key, private_key}]}`.
+///
+/// The private keys go to `keys_file` alone, a new file its user alone can read. Stdout gets
+/// the same document with every `private_key` left out, and the file's path when one was
+/// written: without `--keys-file` the command names the addresses and writes no secret.
 pub(crate) fn run(
     master_hex: &str,
     wallet_id: &str,
     chains: &[String],
     sub_paths: &[String],
     checks: Option<u64>,
+    keys_file: Option<&std::path::Path>,
 ) -> Result<()> {
     validate_wallet_id(wallet_id)?;
+    if let Some(path) = keys_file {
+        crate::file_is_new("--keys-file", path)?;
+    }
     let master = parse_master(master_hex)?;
-    let mut out = std::io::stdout().lock();
 
-    if chains.is_empty() && sub_paths.is_empty() && checks.is_none() {
+    let document = if chains.is_empty() && sub_paths.is_empty() && checks.is_none() {
         let near = derive(&master, wallet_id, &Key::Wallet(Chain::Near))?;
-        #[derive(Serialize)]
-        struct Near<'a> {
-            wallet_id: &'a str,
-            near_address: &'a str,
-            public_key: &'a str,
-            private_key: &'a str,
+        serde_json::json!({
+            "wallet_id": wallet_id,
+            "near_address": near.address,
+            "public_key": near.public_key,
+            "private_key": near.private_key.as_str(),
+        })
+    } else {
+        let keys = keys_asked(chains, sub_paths, checks)?;
+        if keys.is_empty() {
+            bail!("--checks 0 asks for no key");
         }
-        crate::warn_sensitive_stdout(&format!("the wallet ({}) private key", near.address));
-        serde_json::to_writer_pretty(
-            &mut out,
-            &Near {
-                wallet_id,
-                near_address: &near.address,
-                public_key: &near.public_key,
-                private_key: near.private_key.as_str(),
-            },
-        )?;
-        writeln!(out)?;
-        return Ok(());
-    }
+        let derived = keys.iter().map(|k| derive(&master, wallet_id, k)).collect::<Result<Vec<_>>>()?;
+        serde_json::json!({ "wallet_id": wallet_id, "keys": serde_json::to_value(&derived)? })
+    };
 
-    let keys = keys_asked(chains, sub_paths, checks)?;
-    if keys.is_empty() {
-        bail!("--checks 0 asks for no key");
+    let mut shown = without_private_keys(&document);
+    if let Some(path) = keys_file {
+        let text = Zeroizing::new(format!("{}\n", serde_json::to_string_pretty(&document)?));
+        let written = crate::write_private_file("--keys-file", path, text.as_bytes())?;
+        shown["keys_file"] = serde_json::json!(written);
     }
-    let derived = keys.iter().map(|k| derive(&master, wallet_id, k)).collect::<Result<Vec<_>>>()?;
-    #[derive(Serialize)]
-    struct All<'a> {
-        wallet_id: &'a str,
-        keys: &'a [Derived],
-    }
-    crate::warn_sensitive_stdout(&format!(
-        "{} private key{} of wallet {wallet_id}",
-        derived.len(),
-        if derived.len() == 1 { "" } else { "s" }
-    ));
-    serde_json::to_writer_pretty(&mut out, &All { wallet_id, keys: &derived })?;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, &shown)?;
     writeln!(out)?;
     Ok(())
+}
+
+/// `document` with every `private_key` field left out, at any depth.
+fn without_private_keys(document: &serde_json::Value) -> serde_json::Value {
+    match document {
+        serde_json::Value::Object(fields) => serde_json::Value::Object(
+            fields.iter().filter(|(name, _)| *name != "private_key").map(|(n, v)| (n.clone(), without_private_keys(v))).collect(),
+        ),
+        serde_json::Value::Array(items) => serde_json::Value::Array(items.iter().map(without_private_keys).collect()),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +346,27 @@ mod tests {
 
     fn get(key: Key) -> Derived {
         derive(&MASTER, WALLET, &key).unwrap()
+    }
+
+    /// What goes to stdout holds no private key at any depth; the rest is unchanged.
+    #[test]
+    fn what_is_shown_holds_no_private_key() {
+        let derived = [get(Key::Wallet(Chain::Near)), get(Key::Wallet(Chain::Evm))];
+        let document = serde_json::json!({
+            "wallet_id": WALLET,
+            "private_key": "top",
+            "keys": serde_json::to_value(&derived[..]).unwrap(),
+        });
+        assert!(document.to_string().contains(derived[0].private_key.as_str()));
+        let shown = without_private_keys(&document);
+        let text = shown.to_string();
+        assert!(!text.contains("private_key"), "{text}");
+        for key in &derived {
+            assert!(!text.contains(key.private_key.as_str()));
+            assert!(text.contains(&key.address));
+        }
+        assert_eq!(shown["wallet_id"], WALLET);
+        assert_eq!(shown["keys"].as_array().unwrap().len(), 2);
     }
 
     #[test]

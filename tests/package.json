@@ -1,0 +1,12 @@
+{
+  "name": "outlayer-tests",
+  "private": true,
+  "description": "Dependencies of the live suites' helper scripts (tests/lib/*.mjs).",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.7.1"
+  }
+}

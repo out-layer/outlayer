@@ -39,7 +39,7 @@ RETRY_AFTER=""
 transfer_h() {
   local out hdr; out=$(mktemp -t cl.XXXXXX); hdr=$(mktemp -t clh.XXXXXX); throttle
   HTTP=$(curl -sS -o "$out" -D "$hdr" -w '%{http_code}' -X POST "$COORDINATOR_URL/wallet/v1/transfer" --max-time 60 \
-    -H "$(AUTH_FOR "$SEED")" -H 'Content-Type: application/json' \
+    -H @<(AUTH_FOR "$SEED") -H 'Content-Type: application/json' \
     --data-binary "$(jq -nc --arg to "$PARENT" '{chain:"near", to:$to, amount:"1000000000000000000"}')" 2>/dev/null)
   BODY=$(tr -d '\n' < "$out")
   RETRY_AFTER=$(awk 'tolower($1)=="retry-after:"{gsub("\r","",$2); print $2}' "$hdr")
@@ -110,6 +110,17 @@ else
   if [[ ! "$PRICE" =~ ^[0-9]+$ ]] || (( PRICE == 0 )); then
     fail "L3 purchase-info names no price (HTTP $HTTP): $(msg_of)"
   elif FUND_USDC_MINIMAL="$PRICE" DEPOSIT_USDC="$(awk -v p="$PRICE" 'BEGIN{printf "%.6f", p/1000000}')" buy_payment_key "$SUB_KEY" "$ADDR"; then
+    # The key exists at once; its deposit is credited when the top-up settles
+    # on chain, seconds later. The purchase waits for the money, not the key.
+    PK_OWNER=${PAID_KEY%%:*}; PK_REST=${PAID_KEY#*:}; PK_NONCE=${PK_REST%%:*}
+    AVAILABLE=0
+    for _ in $(seq 1 30); do
+      api - GET "/public/payment-keys/$PK_OWNER/$PK_NONCE/balance" >/dev/null
+      AVAILABLE=$(jq -r '.available // "0"' <<<"$BODY")
+      [[ "$AVAILABLE" =~ ^[0-9]+$ ]] && (( AVAILABLE >= PRICE )) && break
+      sleep 2
+    done
+    note "L3 the key's available balance: $AVAILABLE (price $PRICE)"
     api_pk "$PAID_KEY" POST /subscription/purchase "$(jq -nc --arg a "$PRICE" '{amount_usd:$a}')"
     BOUGHT=$(jq -r '.allowance_purchased_usd // "0"' <<<"$BODY")
     if [[ "$HTTP" == 200 && "$BOUGHT" =~ ^[0-9]+$ ]] && (( BOUGHT > 0 )); then

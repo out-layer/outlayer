@@ -4,7 +4,7 @@
 //! An owner registered in the keystore DAO has a master per GENERATION. The keystore stored
 //! an ESCROW of it in the DAO contract: the master sealed under the key MPC derives for the
 //! owner path `owner:{account}:{generation}` with the DAO as predecessor. `claim` asks the
-//! DAO for that key after the exit window, opens the escrow and prints the master.
+//! DAO for that key after the exit window, opens the escrow and writes the master to a file.
 //!
 //! The crypto is the keystore's, byte for byte (`keystore-worker/src/crypto.rs`,
 //! `seal_owner_escrow`); the test at the bottom holds this file to the keystore's vector.
@@ -81,27 +81,22 @@ enum Command {
         #[command(flatten)]
         chain: Chain,
     },
-    /// Start an exit from the current generation. Attaches the DAO's exit fee.
+    /// Start an exit from the current generation. Attaches the DAO's exit fee. The owner's
+    /// full-access private key, `ed25519:<base58>`, is read from `OWNER_PRIVATE_KEY`, here
+    /// and in `cancel` and `claim`.
     Initiate {
         #[command(flatten)]
         chain: Chain,
-        /// The owner's full-access private key, `ed25519:<base58>`.
-        #[arg(long, env = "OWNER_PRIVATE_KEY", hide_env_values = true)]
-        signer_private_key: String,
     },
     /// Drop the pending exit, or the pending change of approvers.
     Cancel {
         #[command(flatten)]
         chain: Chain,
-        #[arg(long, env = "OWNER_PRIVATE_KEY", hide_env_values = true)]
-        signer_private_key: String,
     },
-    /// Claim the escrow key after the exit window, open the escrow, print the master.
+    /// Claim the escrow key after the exit window, open the escrow, write the master to its file.
     Claim {
         #[command(flatten)]
         chain: Chain,
-        #[arg(long, env = "OWNER_PRIVATE_KEY", hide_env_values = true)]
-        signer_private_key: String,
         /// MPC's `bls12381g2:<base58>` key for CKD domain 2.
         #[arg(long, env = "MPC_PUBLIC_KEY")]
         mpc_public_key: String,
@@ -111,12 +106,18 @@ enum Command {
         /// An existing file is never overwritten.
         #[arg(long)]
         claim_file: std::path::PathBuf,
+        /// Where the master is written, in hex: a new file, readable by its user alone.
+        #[arg(long)]
+        master_file: std::path::PathBuf,
     },
     /// Open the escrow from a claim file: reads the claim's result from the chain by its
     /// transaction hash. Works after a claim whose own run was cut short.
     Open {
         #[arg(long)]
         claim_file: std::path::PathBuf,
+        /// Where the master is written, in hex: a new file, readable by its user alone.
+        #[arg(long)]
+        master_file: std::path::PathBuf,
         #[arg(long, env = "MPC_PUBLIC_KEY")]
         mpc_public_key: String,
         #[arg(long, env = "RPC_URL", hide_env_values = true, default_value = "https://rpc.testnet.fastnear.com")]
@@ -129,9 +130,6 @@ enum Command {
         chain: Chain,
         #[arg(long)]
         generation: u64,
-        /// The generation's master, 32 bytes hex.
-        #[arg(long, env = "CUSTOMER_RECOVERY_MASTER", hide_env_values = true)]
-        master: String,
         /// Stop after this many seeds whatever is found.
         #[arg(long, default_value = "1000")]
         max: u32,
@@ -240,8 +238,10 @@ async fn view(client: &JsonRpcClient, contract: &AccountId, method: &str, args: 
     }
 }
 
-fn signer_of(owner: &AccountId, private_key: &str) -> Result<InMemorySigner> {
-    let secret_key = SecretKey::from_str(private_key).context("the private key must be ed25519:<base58>")?;
+/// The owner's signer, from `OWNER_PRIVATE_KEY`: a full-access key of the owner account.
+fn signer_of(owner: &AccountId) -> Result<InMemorySigner> {
+    let private_key = super::private_key_from_env("owner-exit", "OWNER_PRIVATE_KEY")?;
+    let secret_key = SecretKey::from_str(&private_key).map_err(|_| anyhow!("OWNER_PRIVATE_KEY must be ed25519:<base58>"))?;
     Ok(InMemorySigner::from_secret_key(owner.clone(), secret_key))
 }
 
@@ -429,9 +429,13 @@ fn write_claim_file(path: &std::path::Path, file: &ClaimFile) -> Result<()> {
         ),
         _ => anyhow!("{} could not be written: {e}", path.display()),
     })?;
-    f.write_all(serde_json::to_string_pretty(file)?.as_bytes())?;
-    f.sync_all()?;
-    Ok(())
+    let text = Zeroizing::new(serde_json::to_string_pretty(file)?);
+    // A write that fails leaves no file: a partial one would read as the key of an earlier claim.
+    f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).or_else(|error| {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        Err(error).with_context(|| format!("writing {}", path.display()))
+    })
 }
 
 fn read_claim_file(path: &std::path::Path) -> Result<ClaimFile> {
@@ -440,8 +444,14 @@ fn read_claim_file(path: &std::path::Path) -> Result<ClaimFile> {
 }
 
 /// Open the escrow a claim file names: read its transaction's result from the chain, decrypt
-/// MPC's answer with the file's one-time key, open the escrow, print the master.
-async fn open_claim(client: &JsonRpcClient, mpc_public_key: &str, path: &std::path::Path, wait: std::time::Duration) -> Result<()> {
+/// MPC's answer with the file's one-time key, open the escrow, write the master to its file.
+async fn open_claim(
+    client: &JsonRpcClient,
+    mpc_public_key: &str,
+    path: &std::path::Path,
+    master_file: &std::path::Path,
+    wait: std::time::Duration,
+) -> Result<()> {
     let file = read_claim_file(path)?;
     let key_bytes: [u8; 32] = hex::decode(&file.one_time_key_hex)
         .ok()
@@ -516,8 +526,7 @@ async fn open_claim(client: &JsonRpcClient, mpc_public_key: &str, path: &std::pa
         ),
     };
     let master = master_from_answer(client, mpc_public_key, &file.owner, &dao, file.generation, one_time_key, answer).await?;
-    print_master(&file.owner, file.generation, &master);
-    Ok(())
+    keep_master(&file.owner, file.generation, &master, master_file)
 }
 
 /// From MPC's answer and the one-time key to the master, checked against the escrow on chain.
@@ -550,18 +559,15 @@ async fn master_from_answer(
     Ok(master)
 }
 
-fn print_master(owner: &str, generation: u64, master: &[u8; 32]) {
-    super::warn_sensitive_stdout("the owner's master (32-byte hex)");
-    println!();
+fn keep_master(owner: &str, generation: u64, master: &[u8; 32], master_file: &std::path::Path) -> Result<()> {
     println!("# === Owner master recovered ===");
     println!("# owner      = {owner}");
     println!("# generation = {generation}");
     println!("# scope      = {}", owner_path(owner, generation));
-    println!();
-    println!("master_hex={}", hex::encode(master));
-    println!();
+    super::write_master_file(master_file, master)?;
     println!("# A wallet's id: customer-recovery compute-wallet-id --account-id {owner} --seed <seed> --vault-id {}", owner_path(owner, generation));
-    println!("# Its keys:      customer-recovery derive-wallet-key --master <master_hex> --wallet-id <id> --chain all");
+    println!("# Its keys:      customer-recovery derive-wallet-key --wallet-id <id> --chain all");
+    Ok(())
 }
 
 pub(super) async fn run(args: &[String]) -> Result<()> {
@@ -576,7 +582,7 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&record)?);
         }
-        Command::Initiate { chain, signer_private_key } => {
+        Command::Initiate { chain } => {
             require_https(&chain.rpc_url, "--rpc-url")?;
             let client = rpc_client(&chain.rpc_url)?;
             let config = view(&client, &chain.dao, "get_config", serde_json::json!({})).await?;
@@ -597,20 +603,24 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
                 );
             }
             eprintln!("# attaching the exit fee of {fee} yoctoNEAR, which {} keeps", chain.dao);
-            let signer = signer_of(&chain.owner, &signer_private_key)?;
+            let signer = signer_of(&chain.owner)?;
             call(&client, &signer, &chain.dao, "initiate_exit", serde_json::json!({}), PLAIN_GAS, fee).await?;
             let record = view(&client, &chain.dao, "get_exit_owner", serde_json::json!({ "account": chain.owner })).await?;
             println!("{}", serde_json::to_string_pretty(&record["pending"])?);
         }
-        Command::Cancel { chain, signer_private_key } => {
+        Command::Cancel { chain } => {
             require_https(&chain.rpc_url, "--rpc-url")?;
             let client = rpc_client(&chain.rpc_url)?;
-            let signer = signer_of(&chain.owner, &signer_private_key)?;
+            let signer = signer_of(&chain.owner)?;
             call(&client, &signer, &chain.dao, "cancel_exit", serde_json::json!({}), PLAIN_GAS, 1).await?;
             println!("cancelled");
         }
-        Command::Claim { chain, signer_private_key, mpc_public_key, claim_file } => {
+        Command::Claim { chain, mpc_public_key, claim_file, master_file } => {
             require_https(&chain.rpc_url, "--rpc-url")?;
+            super::master_file_is_new(&master_file)?;
+            if master_file == claim_file {
+                bail!("--master-file and --claim-file are one path: each is a file of its own");
+            }
             parse_g2(&mpc_public_key)?;
             let client = rpc_client(&chain.rpc_url)?;
             let record = view(&client, &chain.dao, "get_exit_owner", serde_json::json!({ "account": chain.owner })).await?;
@@ -624,7 +634,7 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
                 "bls12381g1:{}",
                 bs58::encode((G1Projective::generator() * one_time_key).to_compressed()).into_string()
             );
-            let signer = signer_of(&chain.owner, &signer_private_key)?;
+            let signer = signer_of(&chain.owner)?;
             let signed = sign_call(
                 &client,
                 &signer,
@@ -652,18 +662,20 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
             if let Err(e) = client.call(methods::broadcast_tx_async::RpcBroadcastTxAsyncRequest { signed_transaction: signed }).await {
                 eprintln!("# the send was not confirmed ({}); reading the chain for the transaction", rpc_why(&e));
             }
-            open_claim(&client, &mpc_public_key, &claim_file, CLAIM_RESULT_WAIT).await?;
+            open_claim(&client, &mpc_public_key, &claim_file, &master_file, CLAIM_RESULT_WAIT).await?;
         }
-        Command::Open { claim_file, mpc_public_key, rpc_url } => {
+        Command::Open { claim_file, master_file, mpc_public_key, rpc_url } => {
             require_https(&rpc_url, "--rpc-url")?;
+            super::master_file_is_new(&master_file)?;
             let client = rpc_client(&rpc_url)?;
-            open_claim(&client, &mpc_public_key, &claim_file, std::time::Duration::ZERO).await?;
+            open_claim(&client, &mpc_public_key, &claim_file, &master_file, std::time::Duration::ZERO).await?;
         }
-        Command::Wallets { chain, generation, master, max } => {
+        Command::Wallets { chain, generation, max } => {
             require_https(&chain.rpc_url, "--rpc-url")?;
-            let master = Zeroizing::new(hex::decode(master.trim()).context("--master must be hex")?);
+            let master = super::master_from_env("owner-exit wallets")?;
+            let master = Zeroizing::new(hex::decode(master.trim()).map_err(|_| anyhow!("CUSTOMER_RECOVERY_MASTER must be hex"))?);
             if master.len() != 32 {
-                bail!("--master must decode to 32 bytes, got {}", master.len());
+                bail!("CUSTOMER_RECOVERY_MASTER must decode to 32 bytes, got {}", master.len());
             }
             let client = rpc_client(&chain.rpc_url)?;
             let scope = owner_path(chain.owner.as_str(), generation);

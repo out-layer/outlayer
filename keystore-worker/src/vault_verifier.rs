@@ -3,12 +3,12 @@
 //! `mark_vault_verified` on chain.
 //!
 //! **Why this duplicates `wasi-examples/vault-checker/src/verify.rs`**:
-//! the vault-checker WASI agent runs the same checks first and is the
+//! the vault-checker WASI agent runs checks 1–5 first and is the
 //! agent the customer pays to verify. But `mark_vault_verified` lands
 //! on chain via the keystore-worker's approved access key — so a bug
 //! in vault-checker that let a malicious vault through would let the
 //! worker mark it verified, locking in the lie. Defense-in-depth:
-//! the worker re-runs the SAME checks before signing the tx.
+//! the worker runs them again, and two of its own, before signing the tx.
 //!
 //! These two implementations are intentionally INDEPENDENT (not a
 //! shared crate). Different parsing approaches (typed NEAR primitives
@@ -16,7 +16,7 @@
 //! bug hiding in shared code. The trade-off — ~150 lines of duplicated
 //! validation — is acceptable for custody-grade defense in depth.
 //!
-//! Checks (in order, short-circuit on first failure):
+//! Checks (short-circuit on first failure):
 //!
 //! 1. `keystore_dao.is_vault_banned(vault_id)` → fast deny.
 //! 2. `view_account(vault_id)` → extract `code_hash`.
@@ -38,6 +38,7 @@
 //! 7. `get_state()` is a state the vault's own `new()` accepts: `parent` is
 //!    the account the vault is a direct sub-account of, the exit window is
 //!    within the contract's bounds and no lowering of it is pending.
+//!    The keystore alone runs this one too.
 //!
 //! Checks 2, 4, 5, 6 and 7 read the vault account at ONE final block: the
 //! code hash, the key list and `get_state` are one state of the account.
@@ -66,7 +67,7 @@ pub enum VerifyError {
     /// Any party holding that key can subvert the vault's security.
     FullAccessKeyPresent,
     /// A function-call key was found whose receiver / method-list does
-    /// not match `(mpc_contract, [request_app_private_key])`.
+    /// not match `(the vault, [request_master])`.
     FunctionCallKeyMisconfigured {
         receiver: String,
         methods: Vec<String>,
@@ -150,7 +151,7 @@ impl std::fmt::Display for VerifyError {
             ),
             VerifyError::VaultStateOutOfBounds(what) => write!(
                 f,
-                "vault state is outside what the vault's `new` accepts: {what}; deploy a new vault"
+                "vault state is outside what the vault's `new` accepts: {what}"
             ),
             VerifyError::TeeKeyMismatch { field, expected, found } => write!(
                 f,
@@ -175,7 +176,6 @@ pub async fn verify_vault_for_signing(
     mpc_contract: &AccountId,
     vault_id: &AccountId,
     expected_tee_key: &near_crypto::PublicKey,
-    mainnet: bool,
 ) -> Result<(), VerifyError> {
     // 0. Banned check — fast deny.
     let is_banned = view_call_bool(
@@ -192,7 +192,7 @@ pub async fn verify_vault_for_signing(
     // 1. Account → code_hash.
     //    Read at a final block; every later read of the vault is pinned to it.
     let (code_hash, block_hash) = near_client
-        .view_account_code_hash(vault_id)
+        .view_account_code_hash_at_final(vault_id)
         .await
         .map_err(VerifyError::AccountNotFound)?;
     let code_hash = code_hash.ok_or(VerifyError::CodeHashMissing)?;
@@ -270,7 +270,7 @@ pub async fn verify_vault_for_signing(
         return Err(VerifyError::VaultRecoveryInProgress);
     }
 
-    check_state_bounds(vault_id, &parsed, mainnet)?;
+    check_state_bounds(vault_id, &parsed, keystore_dao)?;
 
     // 4. Both places that name the TEE key name the keystore's own.
     check_tee_key(
@@ -358,34 +358,39 @@ fn check_function_call_key(
     }
 }
 
-/// The shortest exit window the vault contract accepts: a day on mainnet, a
-/// minute in the build test networks run.
-fn min_exit_window_secs(mainnet: bool) -> u64 {
-    if mainnet { 24 * 60 * 60 } else { 60 }
+/// The DAO whose vaults may run the vault build with test windows.
+const TEST_WINDOWS_DAO: &str = "dao.outlayer.testnet";
+
+/// The shortest exit window the vault contract accepts: a day, and a minute
+/// in the build with test windows. Which one holds is read from the DAO the
+/// keystore is registered with — the master it holds is that DAO's — and
+/// from nothing an operator sets.
+fn min_exit_window_secs(keystore_dao: &AccountId) -> u64 {
+    if keystore_dao.as_str() == TEST_WINDOWS_DAO { 60 } else { 24 * 60 * 60 }
 }
 
 /// The longest exit window the vault contract accepts.
 const MAX_EXIT_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// The state holds what the vault's `new()` would have accepted.
-fn check_state_bounds(vault_id: &AccountId, state: &ParsedVaultState, mainnet: bool) -> Result<(), VerifyError> {
+fn check_state_bounds(vault_id: &AccountId, state: &ParsedVaultState, keystore_dao: &AccountId) -> Result<(), VerifyError> {
     let namespace_parent = vault_id.as_str().split_once('.').map(|(_, parent)| parent);
     if namespace_parent != Some(state.parent.as_str()) {
         return Err(VerifyError::VaultStateOutOfBounds(format!(
-            "parent is {}, and the vault is not its direct sub-account",
+            "parent is {}, and the vault is not its direct sub-account; deploy a new vault",
             state.parent
         )));
     }
-    let min = min_exit_window_secs(mainnet);
+    let min = min_exit_window_secs(keystore_dao);
     if state.exit_window_secs < min || state.exit_window_secs > MAX_EXIT_WINDOW_SECS {
         return Err(VerifyError::VaultStateOutOfBounds(format!(
-            "the exit window is {} s, outside {min}..={MAX_EXIT_WINDOW_SECS}",
+            "the exit window is {} s, outside {min}..={MAX_EXIT_WINDOW_SECS}; deploy a new vault",
             state.exit_window_secs
         )));
     }
     if state.pending_exit_window {
         return Err(VerifyError::VaultStateOutOfBounds(
-            "a lowering of the exit window is pending".to_string(),
+            "a lowering of the exit window is pending; verify once it is in force".to_string(),
         ));
     }
     Ok(())
@@ -417,12 +422,9 @@ fn check_tee_key(
 
 /// Parsed view of `vault.get_state()`.
 ///
-/// `parent` is informational — the verifier has no ground-truth for
-/// what the customer's parent account "should" be, so it is NEVER
-/// gated on. It is parsed and surfaced purely so that incident-triage
-/// log lines (`tracing::warn!` calls in `verify_vault_for_signing`
-/// and the `/sign-vault-verification` handler) can identify *whose*
-/// vault failed verification without a separate RPC round-trip.
+/// `parent` must be the account the vault is a direct sub-account of
+/// ([`check_state_bounds`]); it also names, in the log, whose vault a
+/// verification was for.
 #[derive(Debug)]
 struct ParsedVaultState {
     parent: String,
@@ -542,6 +544,13 @@ mod tests {
     /// A chain with one well-formed vault whose access key is `key_on_account`,
     /// recording the params of every `query`.
     async fn chain(key_on_account: &'static str) -> (NearClient, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        chain_with(key_on_account, 86400).await
+    }
+
+    async fn chain_with(
+        key_on_account: &'static str,
+        exit_window_secs: u64,
+    ) -> (NearClient, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
         let app = axum::Router::new().route(
@@ -571,7 +580,11 @@ mod tests {
                                                  "method_names": ["request_master"]}}}}]}),
                         ("call_function", Some("is_vault_banned")) => call(json!(false)),
                         ("call_function", Some("is_vault_code_approved")) => call(json!(true)),
-                        ("call_function", Some("get_state")) => call(full_state(false, false)),
+                        ("call_function", Some("get_state")) => {
+                            let mut state = full_state(false, false);
+                            state["unilateral_exit_window_secs"] = json!(exit_window_secs);
+                            call(state)
+                        }
                         other => panic!("unexpected query {other:?}"),
                     };
                     axum::Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
@@ -590,7 +603,7 @@ mod tests {
     #[tokio::test]
     async fn the_vault_is_read_at_one_final_block() {
         let (client, seen) = chain(TEE_KEY).await;
-        verify_vault_for_signing(&client, &dao(), &mpc(), &vault(), &TEE_KEY.parse().unwrap(), false)
+        verify_vault_for_signing(&client, &dao(), &mpc(), &vault(), &TEE_KEY.parse().unwrap())
             .await
             .expect("a well-formed vault passes");
 
@@ -606,24 +619,39 @@ mod tests {
         assert_eq!(of("call_function", Some("get_state"))["block_id"], PINNED_BLOCK);
     }
 
+    /// The bounds are held on the way to `mark_vault_verified`, not only in their own function.
+    #[tokio::test]
+    async fn a_vault_with_a_short_exit_window_is_not_verified() {
+        let (client, _) = chain_with(TEE_KEY, 60).await;
+        let err = verify_vault_for_signing(&client, &dao(), &mpc(), &vault(), &TEE_KEY.parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, VerifyError::VaultStateOutOfBounds(what) if what.contains("exit window")), "{err}");
+    }
+
     /// A vault under a key that is not the keystore's is refused, whatever its state names.
     #[tokio::test]
     async fn a_vault_under_another_key_is_not_verified() {
         let (client, _) = chain(OTHER_KEY).await;
-        let err = verify_vault_for_signing(&client, &dao(), &mpc(), &vault(), &TEE_KEY.parse().unwrap(), false)
+        let err = verify_vault_for_signing(&client, &dao(), &mpc(), &vault(), &TEE_KEY.parse().unwrap())
             .await
             .unwrap_err();
         assert!(matches!(err, VerifyError::TeeKeyMismatch { field: "access key", .. }), "{err}");
     }
 
-    fn bounds_on(mainnet: bool, vault: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Result<(), VerifyError> {
+    fn bounds_on(dao: &str, vault: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Result<(), VerifyError> {
         let mut state = full_state(false, false);
         edit(&mut state);
-        check_state_bounds(&AccountId::from_str(vault).unwrap(), &parse_vault_state(&state).unwrap(), mainnet)
+        check_state_bounds(
+            &AccountId::from_str(vault).unwrap(),
+            &parse_vault_state(&state).unwrap(),
+            &AccountId::from_str(dao).unwrap(),
+        )
     }
 
+    /// Under the DAO whose vaults may run the build with test windows.
     fn bounds_of(vault: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Result<(), VerifyError> {
-        bounds_on(false, vault, edit)
+        bounds_on(TEST_WINDOWS_DAO, vault, edit)
     }
 
     #[test]
@@ -634,23 +662,27 @@ mod tests {
 
     #[test]
     fn an_exit_window_outside_the_contracts_bounds_is_refused() {
-        for secs in [0u64, 59, 30 * 24 * 60 * 60 + 1] {
+        const MONTH: u64 = 30 * 24 * 60 * 60;
+        for secs in [0u64, 59, MONTH + 1] {
             let err = bounds_of("vault.alice.testnet", |s| s["unilateral_exit_window_secs"] = json!(secs)).unwrap_err();
-            assert!(matches!(err, VerifyError::VaultStateOutOfBounds(_)), "{secs}: {err}");
+            assert!(matches!(&err, VerifyError::VaultStateOutOfBounds(what) if what.contains("exit window")), "{secs}: {err}");
         }
-        // On mainnet no vault takes a window under a day, whatever its account is named.
-        for (vault, parent) in [("vault.alice.near", "alice.near"), ("vault.alice.tg", "alice.tg")] {
-            let short = |s: &mut serde_json::Value| {
-                s["parent"] = json!(parent);
-                s["unilateral_exit_window_secs"] = json!(24 * 60 * 60 - 1);
-            };
-            let err = bounds_on(true, vault, short).unwrap_err();
-            assert!(matches!(err, VerifyError::VaultStateOutOfBounds(_)), "{vault}: {err}");
-            assert!(bounds_on(true, vault, |s| {
-                s["parent"] = json!(parent);
-                s["unilateral_exit_window_secs"] = json!(24 * 60 * 60);
-            })
-            .is_ok());
+        assert!(bounds_of("vault.alice.testnet", |s| s["unilateral_exit_window_secs"] = json!(MONTH)).is_ok());
+
+        // Under every other DAO no vault takes a window under a day, whatever
+        // its account is named and whatever network the DAO's name suggests.
+        for dao in ["dao.outlayer.near", "keystore-dao.testnet", "dao.outlayer.testnet.near"] {
+            for (vault, parent) in [("vault.alice.near", "alice.near"), ("vault.alice.tg", "alice.tg")] {
+                let window = |secs: u64| {
+                    move |s: &mut serde_json::Value| {
+                        s["parent"] = json!(parent);
+                        s["unilateral_exit_window_secs"] = json!(secs);
+                    }
+                };
+                let err = bounds_on(dao, vault, window(24 * 60 * 60 - 1)).unwrap_err();
+                assert!(matches!(&err, VerifyError::VaultStateOutOfBounds(what) if what.contains("exit window")), "{dao} {vault}: {err}");
+                assert!(bounds_on(dao, vault, window(24 * 60 * 60)).is_ok(), "{dao} {vault}");
+            }
         }
     }
 

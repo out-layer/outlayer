@@ -35,12 +35,13 @@ near-cli's config); do not run past its `⚠ no FastNEAR API key` warning.
 Registers via `POST /register` and exercises the wallet methods with the
 `wk_` key.
 
-### Mode 2 — wallet with a policy (`wallet_mode2_policy.sh`, default `localhost:8080`)
+### Mode 2 — wallet with an approver (`wallet_mode2_policy.sh`, default `localhost:8080`)
 
 Registers a wallet and an approver, encrypts a policy (limits, whitelist,
-approval threshold) and tests enforcement and the multisig approval flow.
-Cases that need the policy stored on chain report SKIP when it is not: a
-wallet with no policy has no limits.
+approval threshold) and checks that the wallet's routes answer: policy status,
+dry-run, withdraw, request status, pending approvals, audit. It stores no
+policy on chain, so it tests no enforcement: that is the live suites'
+(`policy_*_e2e.sh`, `approval_votes_e2e.sh`, `policy_lock_e2e.sh`).
 
 ### Intents withdraw (`wallet_intents_e2e.sh`, mainnet, manual funding)
 

@@ -708,13 +708,15 @@ encrypted = wallet_request_by_seed(seed, "POST", "/wallet/v1/encrypt-policy", js
 signed = wallet_request_by_seed(seed, "POST", "/wallet/v1/sign-policy", json={
     "encrypted_data": encrypted["encrypted_base64"],
     "caller": "you.near",
-}).json()                                # { signature_hex, public_key_hex }
+}).json()                                # { signature_hex, public_key_hex, version, locked, valid_until, unfreeze }
 
 # 4. you.near calls store_wallet_policy on outlayer.near with a storage deposit
 #    (estimate_wallet_policy_cost gives the amount):
 #      { "wallet_pubkey": encrypted["wallet_pubkey"],
 #        "encrypted_data": encrypted["encrypted_base64"],
-#        "wallet_signature": signed["signature_hex"] }
+#        "wallet_signature": signed["signature_hex"],
+#        "version": signed["version"], "locked": signed["locked"],
+#        "valid_until": signed["valid_until"], "unfreeze": signed["unfreeze"] }
 #    you.near becomes the policy's controller: only it can update, freeze or delete it.
 
 # 5. Hand the wk_ key to the sub-agent

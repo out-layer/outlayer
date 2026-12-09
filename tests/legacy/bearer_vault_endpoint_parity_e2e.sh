@@ -106,8 +106,8 @@ build_bearer_near() {
   # acct privkey seed vault_or_empty
   local acct=$1 privkey=$2 seed=$3 vault=$4 ts
   ts=$(date +%s)
-  "$RECOVERY_BIN" sign-bearer-near \
-    --private-key "$privkey" --account-id "$acct" --seed "$seed" \
+  CUSTOMER_RECOVERY_PRIVATE_KEY="$privkey" "$RECOVERY_BIN" sign-bearer-near \
+    --account-id "$acct" --seed "$seed" \
     --timestamp "$ts" \
     ${vault:+--vault-id "$vault"} 2>/dev/null
 }

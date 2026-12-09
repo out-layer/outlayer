@@ -559,6 +559,7 @@ pub async fn execute(
                 &vrf_cfg.keystore_url,
                 &vrf_cfg.keystore_auth_token,
                 vrf_cfg.tee_session_id.clone(),
+                vrf_cfg.job_ticket.clone(),
             ))
         } else {
             anyhow::bail!(
