@@ -8,6 +8,13 @@ sealed. Both are new functions of `outlayer:encryption-keys@0.1.0`; a module
 that calls them runs only on workers that serve them. Modules that do not call
 them are unchanged.
 
+`env::secrets_rows`, `env::secrets_owner` and `env::secrets_profile`: which
+secret rows the call named and the keystore opened, whose each one is, and the
+variable names it supplied (never a value); they read the environment.
+`Task::owner` opens a task for the owner of another row the run named instead
+of the first row's owner, through `open-for`, a new function of the tasks
+interface: a module that calls it runs only on workers that serve it.
+
 ## 0.2.1
 
 **Rebuild required if your module was built on 0.2.0 and uses storage.**
