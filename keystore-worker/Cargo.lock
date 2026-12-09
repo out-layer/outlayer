@@ -1557,7 +1557,7 @@ dependencies = [
 [[package]]
 name = "custody-core"
 version = "0.1.0"
-source = "git+https://github.com/out-layer/shared-tee-helpers?branch=onchain-custody#9d4780a998d55a9e42f61617a77fae8f788ffee2"
+source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#c807739ac2052af154a90ff08f59061f283f34a2"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -4799,7 +4799,7 @@ dependencies = [
 [[package]]
 name = "shared-tee-helpers"
 version = "0.1.0"
-source = "git+https://github.com/out-layer/shared-tee-helpers?branch=onchain-custody#9d4780a998d55a9e42f61617a77fae8f788ffee2"
+source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#c807739ac2052af154a90ff08f59061f283f34a2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5093,7 +5093,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
