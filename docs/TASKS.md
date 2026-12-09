@@ -494,8 +494,12 @@ and no list, and the session of a device that a later sign-in retired is 401
 
 What waits for approval on a wallet is listed two ways: to the wallet's own
 key (`GET /wallet/v1/pending_approvals`, `Authorization: Bearer wk_…`, its own
-wallet only), and inside an owner's session to the owner of the wallet's
-policy (`GET /wallet/v1/pending_approvals_by_pubkey`). One approval is told by
+wallet only, each row naming the policy that decides it as `policy_of`), and
+inside an owner's session to the owner of a policy entry
+(`GET /wallet/v1/pending_approvals_by_pubkey`): asked by the wallet's own key
+it lists what the agent's policy decides, asked by the key of the wallet
+contract's policy what that policy decides, and each row carries the key
+(`wallet_pubkey`) and the policy (`policy_of`). One approval is told by
 its id to whoever holds it (`GET /wallet/v1/approval/{id}`).
 
 ### Events

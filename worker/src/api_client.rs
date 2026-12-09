@@ -2277,9 +2277,10 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Relay a wallet's whole state — its policy and its freeze — as the chain held it at
-    /// `block`. The coordinator keeps the block of the last state it applied per wallet and
-    /// skips an older one, so a relay that arrives late does not put back what a newer one
+    /// Relay that a wallet's state — its policy and its freeze — changed on chain at
+    /// `block`, the block of the event. The coordinator reads the state from the chain
+    /// itself, at a block not below this one, and keeps the block of the last state it
+    /// applied per wallet, so a relay that arrives late does not put back what a newer one
     /// replaced. A status that is the coordinator's answer is a [`TerminalRelay`].
     pub async fn notify_wallet_policy_updated(
         &self,
@@ -2349,8 +2350,9 @@ impl ApiClient {
         Ok(body.code_hashes.into_iter().map(|r| r.code_hash).collect())
     }
 
-    /// Relay that the chain held no policy for the wallet at `block`. A status that is the
-    /// coordinator's answer is a [`TerminalRelay`].
+    /// Relay that the wallet's policy was found deleted, by an event at `block`: the bound the
+    /// coordinator holds its own read of the chain to. A status that is the coordinator's
+    /// answer is a [`TerminalRelay`].
     pub async fn notify_wallet_policy_deleted(
         &self,
         wallet_pubkey: &str,

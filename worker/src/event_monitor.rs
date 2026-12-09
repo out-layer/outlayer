@@ -1757,10 +1757,13 @@ impl EventMonitor {
     }
 
     /// Relay the wallet's policy and freeze as the chain holds them at `at`
-    /// — the whole state, stamped with the block it was read at; a block the
-    /// node does not serve is read at the final block instead. No policy on
-    /// chain is a deletion. A block below `not_before`, the event's own, does
-    /// not hold what the event changed and is no answer. `Err` is a failure a
+    /// — the whole state; a block the node does not serve is read at the
+    /// final block instead. No policy on chain is a deletion. A block below
+    /// `not_before`, the event's own, does not hold what the event changed and
+    /// is no answer. The relay carries `not_before`: the coordinator reads the
+    /// chain itself and holds its own read to that block, so a node of its own
+    /// that is behind the change is refused, and one that is past it is taken
+    /// however far this worker's node has moved on since. `Err` is a failure a
     /// later delivery can get past, or the coordinator's refusal
     /// ([`crate::api_client::TerminalRelay`]).
     async fn relay_wallet_state(&self, wallet_pubkey: &str, event_owner: &str, at: &BlockReference, not_before: u64) -> Result<()> {
@@ -1779,8 +1782,8 @@ impl EventMonitor {
             anyhow::bail!("the RPC answered at block {}, behind block {}", at, not_before);
         }
         if policy.is_null() {
-            info!("🔁 Wallet {}: no policy at block {}; relaying the deletion", wallet_pubkey, at);
-            return self.api_client.notify_wallet_policy_deleted(wallet_pubkey, event_owner, at).await;
+            info!("🔁 Wallet {}: no policy at block {}; relaying the deletion of block {}", wallet_pubkey, at, not_before);
+            return self.api_client.notify_wallet_policy_deleted(wallet_pubkey, event_owner, not_before).await;
         }
         let owner = policy.get("owner").and_then(Value::as_str).context("get_wallet_policy: no owner")?;
         let encrypted_data = policy
@@ -1788,9 +1791,9 @@ impl EventMonitor {
             .and_then(Value::as_str)
             .context("get_wallet_policy: no encrypted_data")?;
         let frozen = policy.get("frozen").and_then(Value::as_bool).context("get_wallet_policy: no frozen")?;
-        info!("🔁 Wallet {}: relaying the policy at block {} (frozen={})", wallet_pubkey, at, frozen);
+        info!("🔁 Wallet {}: relaying the change of block {}, read at block {} (frozen={})", wallet_pubkey, not_before, at, frozen);
         self.api_client
-            .notify_wallet_policy_updated(wallet_pubkey, owner, encrypted_data, frozen, at)
+            .notify_wallet_policy_updated(wallet_pubkey, owner, encrypted_data, frozen, not_before)
             .await
     }
 
