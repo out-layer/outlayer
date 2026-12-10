@@ -35,7 +35,7 @@ dashboard host `app.outlayer.ai` serves no API.
 | `Authorization: Bearer wk_...` or `Bearer near:...` | All wallet endpoints, `POST /trial-key`, `GET /calls/{id}` | Wallet API key, or a deterministic wallet's NEAR signature. It runs the wallet and does not pay: on `/call` alone it is refused as `401 wk_is_not_a_payer` |
 | `x-agent-account`, `x-agent-timestamp`, `x-agent-nonce`, `x-agent-signature` | `/wallet/contract/v1/*` | The agent's own ML-DSA-65 key, one of the pair in its wallet contract: each request is signed by it, and `x-agent-signature` is 3309 bytes in base64 with padding (4412 characters). No API key on these routes |
 | `X-Wallet-Id` | `/call` to a connector that acts on the wallet | The paying key's own wallet (`wallet_id` from `GET /wallet/v1/address`); without it the run has no wallet |
-| _(none)_ | `/register`, public read endpoints | No auth |
+| _(none)_ | `/register`, `/wallet/v1/exit-link`, `/wallet/v1/webhook-keys`, public read endpoints | No auth |
 
 > Only `X-Payment-Key` or `Authorization: Bearer wk_...` / `near:...` are
 > accepted for authenticated calls. There is no `X-API-Key` header.
@@ -62,28 +62,36 @@ for a trial or other granted key).
 ## Agent Custody Wallet API
 
 Per-agent wallets whose keys are derived inside the keystore TEE from a master
-secret issued by the NEAR MPC network. All endpoints except `/register` require
+secret issued by the NEAR MPC network. All endpoints except `/register`,
+`/wallet/v1/exit-link` and `/wallet/v1/webhook-keys` require
 `Authorization: Bearer wk_...` (or `Bearer near:...`).
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/register` | Register a wallet, get API key and the trial offer (no auth) |
+| POST | `/wallet/v1/exit-link` | A wallet whose owner can leave through the keystore DAO: the API key and a link for the user to finish it (no auth) — [docs/OWNER_EXIT.md](docs/OWNER_EXIT.md) |
+| GET | `/wallet/v1/webhook-keys` | The Ed25519 public keys a webhook's `X-Webhook-Signature-Ed25519` is verified under (no auth) |
 | GET | `/wallet/v1/balance` | Balance (NEAR or FT), per chain |
 | GET | `/wallet/v1/address` | Address for any supported chain |
 | GET | `/wallet/v1/tokens` | List supported tokens |
 | POST | `/wallet/v1/transfer` | Transfer NEAR / FT |
 | POST | `/wallet/v1/call` | Call a NEAR smart contract |
+| POST | `/wallet/v1/storage-deposit` | Register storage on a token contract, paid in NEAR from the wallet's account |
 | POST | `/wallet/v1/sign-message` | NEP-413 message signing |
 | POST | `/wallet/v1/auth-sign` | OutLayer NEAR-key auth signature (`{purpose, seed, vault_id?}`) |
 | POST | `/wallet/v1/evm/sign-message` · `/evm/sign-transaction` · `/evm/sign-typed-data` | EVM signing |
 | POST | `/wallet/v1/solana/sign-message` · `/solana/sign-transaction` | Solana signing |
 | POST | `/wallet/v1/intents/deposit` | Deposit FT into Intents balance · **mainnet only** |
 | POST | `/wallet/v1/intents/withdraw` | Withdrawal — same-chain (native NEAR / NEP-141) or cross-chain (gasless); `/dry-run` available · **mainnet only** |
+| POST | `/wallet/v1/intents/storage-deposit` | Register storage on a token contract, paid in Intents wNEAR (gasless) · **mainnet only** |
 | POST | `/wallet/v1/intents/transfer` | Transfer inside Intents · **mainnet only** |
 | POST | `/wallet/v1/intents/swap` | Swap tokens via Intents; `/swap/quote` for a quote · **mainnet only** |
 | POST | `/wallet/v1/intents/deposit/cross-chain` | Cross-chain deposit via 1Click (alias `/wallet/v1/deposit-intent`); `/cross-chain/status` + `/cross-chain/list` available · **mainnet only** |
 | POST/GET | `/wallet/v1/limit-orders` | Create / list limit orders (via 1Click); `/{id}`, `/{id}/cancel`, `/cancel-all` |
 | POST | `/wallet/v1/create-payment-key` | A key with money on it — no call limit (USDC or NEAR deposit). The answer comes once the deposit's transaction is sent (`top_up_tx`); the key can spend the deposit once that top-up is final on chain and credited, usually within 15 s. Until then a call answers `402` with `available=0`: poll `GET /payment-keys/balance` |
+| GET | `/wallet/v1/subscription/purchase-info` | What a subscription costs and where the money has to land first |
+| GET/POST | `/wallet/v1/agent-secret/pubkey` · `/agent-secret` · `/agent-secret/prepare` · `/agent-secret/delete/prepare` | A secret an owner leaves for the agent, read by a connector the agent calls with `x-use-owner-secret: true`: the key to encrypt it to; store it, paid by the wallet; or the keystore-signed call to store or remove it, for the person who sends and pays |
+| GET/PUT/DELETE/POST | `/wallet/v1/binding` · `/binding/setup` · `/binding/balance` · `/binding/transfer` | Agent Connect: bind the wallet to an account it acts as, and that account's balance and transfers — [Binding API](https://app.outlayer.ai/docs/binding-api) |
 | GET | `/wallet/v1/policy` | One of the wallet's policies, `?of=agent` (absent) or `?of=wallet_contract`: the answer names it (`policy_of`), the key it is stored under (`wallet_pubkey`) and that policy's own usage. `of=wallet_contract` for a wallet with no wallet contract is `400 bad_request`. Also under the owner's session (`Bearer os_…`) with `X-Wallet-Id`, as `encrypt-policy`, `sign-policy`, `open-policy` and the status of a policy write are |
 | GET | `/wallet/v1/owner/wallets` | The wallets the signed-in owner holds (owner's session), with their wallet contracts and generations; for a wallet with a wallet contract, the key its policy is stored under (`contract_policy_pubkey`: null for a wallet with no wallet contract, or when it could not be read this time — ask again) and whether OutLayer holds that policy (`contract_policy`: null for a wallet with no wallet contract) |
 | POST | `/wallet/v1/sign-policy` · `/encrypt-policy` | Prepare a policy for storing on chain (spend limits, allowlists). `policy_of` names which of the wallet's policies (`agent`, the default, or `wallet_contract`, which is `400` for a wallet with no wallet contract); the answer names it back. `encrypt-policy` answers the ciphertext with its plaintext and the keystore's signed statement over the two, for the owner to verify before signing |
@@ -139,6 +147,11 @@ The model, the setup and every refusal: [docs/ON_CHAIN_CUSTODY.md](docs/ON_CHAIN
 `/wallet/v1/payment-check/{create,batch-create,claim,reclaim,peek,status,list}`
 — see [docs/PAYMENT_CHECKS.md](docs/PAYMENT_CHECKS.md).
 
+### Owner's inbox
+
+`/inbox/*` — the tasks an agent opens for its owner, read and answered inside
+the owner's session — see [docs/TASKS.md](docs/TASKS.md).
+
 ## Public (read-only, no auth)
 
 | Method | Endpoint | Description |
@@ -147,8 +160,10 @@ The model, the setup and every refusal: [docs/ON_CHAIN_CUSTODY.md](docs/ON_CHAIN
 | GET | `/public/pricing` | Current pricing |
 | GET | `/public/stats` · `/public/workers` | Network stats / live workers |
 | GET | `/public/connectors` · `/public/connectors/{id}/describe` | Connector catalogue / one connector's operations |
-| GET / POST | `/public/storage/get` · `/public/storage/batch` | Read public (unencrypted) project storage |
-| GET | `/public/payment-keys/{owner}/{nonce}/balance` · `/usage` | Payment key balance / usage |
+| GET | `/public/storage/get` | One key of a project's public (unencrypted) storage |
+| POST | `/public/storage/batch` | Several keys of a project's public (unencrypted) storage |
+| GET | `/public/payment-keys/{owner}/{nonce}/balance` | Payment key balance |
+| GET | `/public/payment-keys/{owner}/{nonce}/usage` | Payment key usage |
 | GET | `/public/project-earnings/{owner}` · `/public/users/{account}/earnings` | Earnings (read) |
 | GET | `/attestations/by-call/{call_id}` · `/by-tx/{tx_hash}` · `/by-request/{request_id}` | Attestation record of one execution |
 | GET | `/public/collateral` | Intel TDX collateral for verifying an attestation |
