@@ -1800,8 +1800,8 @@ async fn decrypt_secret_row(
         .get_secret_with_vault(accessor_json, row.profile, row.owner)
         .await
         .map_err(|e| {
-            tracing::error!(task_id = %task_id_str, error = %e, "Failed to read secrets from contract");
-            ApiError::InternalError(format!("Failed to read secrets from contract: {}", e))
+            tracing::error!(task_id = %task_id_str, error = %format!("{e:#}"), "Failed to read secrets from contract");
+            ApiError::InternalError(format!("Failed to read secrets from contract: {e:#}"))
         })?;
     let vault_id_str = combined.vault_id;
 
@@ -2515,7 +2515,7 @@ async fn payment_key_top_up_handler(
         )
         .await
         .map_err(|e| {
-            tracing::warn!(error = %e, "Failed to read a payment key's row from the contract");
+            tracing::warn!(error = %format!("{e:#}"), "Failed to read a payment key's row from the contract");
             ApiError::Unavailable("could not read the payment key from the contract right now; try again shortly".to_string())
         })?;
     let sealed = row
@@ -2915,7 +2915,7 @@ async fn update_user_secrets_handler(
                 tracing::warn!(
                     owner = %req.owner,
                     public_key = %crate::near::key_for_display(&req.public_key),
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "❌ Access key ownership verification failed"
                 );
                 // The chain said the key is not the owner's: 403, final. An
@@ -2991,8 +2991,8 @@ async fn update_user_secrets_handler(
         .get_secret_with_vault(accessor_json_for_lookup, &req.profile, &req.owner)
         .await
         .map_err(|e| {
-            tracing::warn!(error = %e, "Failed to fetch secrets from contract");
-            ApiError::InternalError(format!("Failed to fetch secrets: {}", e))
+            tracing::warn!(error = %format!("{e:#}"), "Failed to fetch secrets from contract");
+            ApiError::InternalError(format!("Failed to fetch secrets: {e:#}"))
         })?;
     let secret_profile = combined.profile;
     let on_chain_vault_id_str = combined.vault_id;

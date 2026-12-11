@@ -298,7 +298,7 @@ async fn perform_tee_registration(config: &Config) -> Result<TeeRegistrationResu
             .await
             .unwrap_or_else(|e| {
                 // An RPC failure must not become a silent refusal to register: the chain decides.
-                tracing::warn!(error = %e, "Could not check the build against the DAO; submitting anyway");
+                tracing::warn!(error = %format!("{e:#}"), "Could not check the build against the DAO; submitting anyway");
                 true
             });
         if !approved {

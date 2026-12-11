@@ -1312,7 +1312,7 @@ pub(super) async fn sign_vault_verification_handler(
         )
         .await
         .map_err(|e| {
-            ApiError::InternalError(format!("is_vault_verified view-call failed: {e}"))
+            ApiError::InternalError(format!("is_vault_verified view-call failed: {e:#}"))
         })?;
     if is_verified.as_bool() == Some(true) {
         tracing::info!(
@@ -1378,7 +1378,7 @@ pub(super) async fn sign_vault_verification_handler(
     .map_err(|e| {
         tracing::error!(
             vault_id = %vault_id,
-            error = %e,
+            error = %format!("{e:#}"),
             "mark_vault_verified tx submission failed"
         );
         // A vault that gets banned between vault-checker's own
