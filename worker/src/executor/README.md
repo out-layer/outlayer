@@ -43,7 +43,10 @@ executor/
 - **Files**: no directory is preopened while `sandbox::GUEST_FILES_ALLOWED` is
   false; every file call answers an error
 - **Network**: no raw sockets (TCP, UDP and name lookup denied); outbound HTTP
-  only through `wasi:http`, the outbound allowlist and the egress audit
+  only through `wasi:http`, the outbound allowlist and the egress audit. The
+  bytes of all the request bodies of one run together are held to its memory
+  limit (`guest_http::BudgetedBody`): they wait in the worker, outside the
+  guest's memory, and a write past the limit fails
 - **Store** (`wasi_p2::STORE_LIMITS`): at most two linear memories, each held
   to the run's memory limit; 16 tables of 20,000 elements; 16,384 host objects
   alive at once; a growth past a limit is refused (`memory.grow` returns -1),

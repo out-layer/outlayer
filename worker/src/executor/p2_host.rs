@@ -25,10 +25,11 @@
 //! missing.
 
 use defuse_outlayer_vm_runner::{CancelToken, State};
-use wasmtime::component::{Linker, ResourceTable};
+use wasmtime::component::{Linker, Resource, ResourceTable};
 use wasmtime_wasi::cli::{WasiCli, WasiCliCtx, WasiCliCtxView};
 use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemCtx, WasiFilesystemCtxView};
 use wasmtime_wasi::sockets::{WasiSockets, WasiSocketsCtx, WasiSocketsCtxView};
+use wasmtime_wasi_http::p2::body::HostOutgoingBody;
 use wasmtime_wasi_http::{WasiHttp, WasiHttpCtx, WasiHttpCtxView};
 
 use super::guest_clock::{GuestClock, HasGuestClock};
@@ -100,6 +101,9 @@ fn sockets(state: &mut State) -> WasiSocketsCtxView<'_> {
     WasiSocketsCtxView { ctx: &mut run.sockets, table }
 }
 
+/// The `wasi:http/types` instance as `wasmtime-wasi-http` links it.
+const HTTP_TYPES: &str = "wasi:http/types@0.2.12";
+
 /// Links what the worker adds to the runtime; see the module docs.
 pub(crate) fn link_imports(linker: &mut Linker<State>) -> anyhow::Result<()> {
     use wasmtime_wasi::p2::bindings::{cli::environment, clocks::monotonic_clock, filesystem as fs, sockets as net};
@@ -112,6 +116,24 @@ pub(crate) fn link_imports(linker: &mut Linker<State>) -> anyhow::Result<()> {
     monotonic_clock::add_to_linker::<State, HasGuestClock>(linker, clock)?;
     wasi_http::outgoing_handler::add_to_linker::<State, WasiHttp>(linker, http)?;
     wasi_http::types::add_to_linker::<State, WasiHttp>(linker, &LinkOptions::default().into(), http)?;
+    // A request body's stream, held to the run's request-body bytes
+    // (`guest_http::BudgetedBody`): the one function of `wasi:http/types`
+    // defined again, under the name the bindings above gave it.
+    linker.instance(HTTP_TYPES)?.func_wrap(
+        "[method]outgoing-body.write",
+        |mut store: wasmtime::StoreContextMut<'_, State>, (body,): (Resource<HostOutgoingBody>,)| {
+            use wasi_http::types::HostOutgoingBody as _;
+            let (run, table) = run_and_table(store.data_mut());
+            let mut view = WasiHttpCtxView { ctx: &mut run.http, table, hooks: &mut run.hooks };
+            let stream = view.write(body)?;
+            if let Ok(stream) = &stream {
+                let slot = table.get_mut(stream)?;
+                let inner = std::mem::replace(slot, Box::new(wasmtime_wasi::p2::pipe::ClosedOutputStream));
+                *slot = run.hooks.budgeted(inner);
+            }
+            Ok((stream,))
+        },
+    )?;
 
     // Beside them.
     fs::types::add_to_linker::<State, WasiFilesystem>(linker, filesystem)?;
@@ -134,4 +156,29 @@ pub(crate) fn link_imports(linker: &mut Linker<State>) -> anyhow::Result<()> {
     add_encryption_keys_to_linker(linker, |s| run(s).encryption_keys.as_mut().expect(UNREACHABLE))?;
     add_tasks_to_linker(linker, |s| run(s).tasks.as_mut().expect(UNREACHABLE))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `HTTP_TYPES` is the name `wasmtime-wasi-http` links `wasi:http/types`
+    /// under: with shadowing off, defining the body's `write` there a second
+    /// time is refused. Under any other name it would be accepted, and the
+    /// budgeted stream would never be reached.
+    #[test]
+    fn the_body_stream_is_defined_over_the_bindings_own() {
+        use wasmtime_wasi_http::p2::bindings::{LinkOptions, http as wasi_http};
+        use wasmtime_wasi_io::streams::DynOutputStream;
+
+        let mut linker = Linker::<State>::new(super::super::wasi_p2::runtime().engine());
+        wasi_http::types::add_to_linker::<State, WasiHttp>(&mut linker, &LinkOptions::default().into(), http).unwrap();
+        let again = linker.instance(HTTP_TYPES).unwrap().func_wrap(
+            "[method]outgoing-body.write",
+            |_: wasmtime::StoreContextMut<'_, State>, _: (Resource<HostOutgoingBody>,)| -> wasmtime::Result<(Result<Resource<DynOutputStream>, ()>,)> {
+                unreachable!()
+            },
+        );
+        assert!(again.is_err());
+    }
 }

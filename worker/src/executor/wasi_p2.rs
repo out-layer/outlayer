@@ -342,7 +342,9 @@ pub async fn execute(
     let timeout_secs = limits.max_execution_seconds.max(5);
     let time_limit = std::time::Duration::from_secs(timeout_secs);
     let (stop, cancel) = RunStop::new();
-    let hooks = GuestHttp::new(network_policy, egress_log, std::time::Instant::now() + time_limit, stop.clone(), cancel.clone());
+    let memory_limit = limits.max_memory_mb as usize * 1024 * 1024;
+    // The run's request bodies together are held to its memory limit.
+    let hooks = GuestHttp::new(network_policy, egress_log, std::time::Instant::now() + time_limit, stop.clone(), cancel.clone(), memory_limit);
     let http_timeouts = hooks.timeouts();
 
     // No raw sockets, ever: the guest's only way to the network is
@@ -401,7 +403,7 @@ pub async fn execute(
     };
     let options = ExecuteOptions {
         ext: Some(Box::new(run)),
-        memory_limit: Some(limits.max_memory_mb as usize * 1024 * 1024),
+        memory_limit: Some(memory_limit),
     };
 
     // The run's time limit: at the deadline the run is cancelled — wasm traps

@@ -21,7 +21,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -29,6 +29,8 @@ use defuse_outlayer_vm_runner::CancelToken;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, SizeHint};
 use wasmtime_wasi_http::{Error, RequestOptions, WasiBody, WasiHttpHooks};
+use wasmtime_wasi_io::poll::Pollable;
+use wasmtime_wasi_io::streams::{DynOutputStream, OutputStream, StreamError, StreamResult};
 
 use super::pinned_http::{self, Sent};
 use super::run_stop::{RunStop, StopReason};
@@ -47,6 +49,7 @@ pub(crate) struct GuestHttp {
     counted: Arc<Counted>,
     stop: RunStop,
     cancel: CancelToken,
+    request_body_bytes: Arc<AtomicUsize>,
 }
 
 impl GuestHttp {
@@ -56,6 +59,7 @@ impl GuestHttp {
         run_deadline: std::time::Instant,
         stop: RunStop,
         cancel: CancelToken,
+        request_body_bytes: usize,
     ) -> Self {
         Self {
             network_policy,
@@ -65,7 +69,14 @@ impl GuestHttp {
             counted: Arc::new(Counted::default()),
             stop,
             cancel,
+            request_body_bytes: Arc::new(AtomicUsize::new(request_body_bytes)),
         }
+    }
+
+    /// `stream`, a request body's, held to what is left of the run's
+    /// request-body bytes.
+    pub(crate) fn budgeted(&self, stream: DynOutputStream) -> DynOutputStream {
+        Box::new(BudgetedBody { inner: stream, left: self.request_body_bytes.clone() })
     }
 
     /// How many of the run's requests timed out.
@@ -208,6 +219,56 @@ impl WasiHttpHooks for GuestHttp {
     }
 }
 
+/// A request body's stream that takes no more bytes than the run has left.
+///
+/// A body's bytes wait in the worker, outside the guest's memory, until the
+/// request is sent and the far side reads them. So the bytes of all the
+/// request bodies of one run together are held to the run's memory limit, and
+/// a write past it fails: what a run can make the worker hold for its bodies
+/// is bounded by the number it runs under.
+struct BudgetedBody {
+    inner: DynOutputStream,
+    left: Arc<AtomicUsize>,
+}
+
+/// The error of a write past the run's request-body bytes.
+fn over_the_body_limit() -> StreamError {
+    StreamError::LastOperationFailed(wasmtime::format_err!(
+        "the run's HTTP request bodies exceed its memory limit"
+    ))
+}
+
+#[async_trait::async_trait]
+impl Pollable for BudgetedBody {
+    async fn ready(&mut self) {
+        self.inner.ready().await;
+    }
+}
+
+#[async_trait::async_trait]
+impl OutputStream for BudgetedBody {
+    fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
+        let taken = self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes.len()));
+        if taken.is_err() {
+            return Err(over_the_body_limit());
+        }
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> StreamResult<()> {
+        self.inner.flush()
+    }
+
+    fn check_write(&mut self) -> StreamResult<usize> {
+        let permitted = self.inner.check_write()?;
+        let left = self.left.load(Ordering::Relaxed);
+        if permitted > 0 && left == 0 {
+            return Err(over_the_body_limit());
+        }
+        Ok(permitted.min(left))
+    }
+}
+
 /// A response body that ends with an error once the run is cancelled, so a
 /// guest reading a slow body never holds the run past its end.
 struct UntilCancelled {
@@ -325,7 +386,7 @@ mod hook_tests {
         let (stop, cancel) = RunStop::new();
         let log = Arc::new(Mutex::new(Vec::new()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        (GuestHttp::new(policy, log.clone(), deadline, stop.clone(), cancel), log, stop)
+        (GuestHttp::new(policy, log.clone(), deadline, stop.clone(), cancel, usize::MAX), log, stop)
     }
 
     async fn send(hooks: &mut GuestHttp, uri: &str) -> Error {
@@ -386,5 +447,31 @@ mod hook_tests {
         hooks.timeouts.store(HTTP_TIMEOUT_ABORT_THRESHOLD, Ordering::Relaxed);
         let error = send(&mut hooks, "https://example.com/").await;
         assert!(message(&error).contains("HTTP requests exceeded their timeout"), "{error:?}");
+    }
+
+    /// A run's request bodies take its bytes and no more: writes share one
+    /// count across bodies, and the write past it fails without reaching the
+    /// body.
+    #[test]
+    fn request_bodies_are_held_to_the_runs_bytes() {
+        let (hooks, _, _) = {
+            let (stop, cancel) = RunStop::new();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            (GuestHttp::new(NetworkPolicy::Unrestricted, log.clone(), deadline, stop.clone(), cancel, 10), log, stop)
+        };
+        let first = wasmtime_wasi::p2::pipe::MemoryOutputPipe::new(1024);
+        let second = wasmtime_wasi::p2::pipe::MemoryOutputPipe::new(1024);
+        let mut a = hooks.budgeted(Box::new(first.clone()));
+        let mut b = hooks.budgeted(Box::new(second.clone()));
+
+        assert_eq!(a.check_write().unwrap(), 10);
+        a.write(Bytes::from_static(b"123456")).unwrap();
+        assert_eq!(b.check_write().unwrap(), 4, "what the first body took is gone for the second");
+        assert!(b.write(Bytes::from_static(b"12345")).is_err(), "one byte past the run's count");
+        assert!(second.contents().is_empty(), "a refused write reaches nothing");
+        b.write(Bytes::from_static(b"1234")).unwrap();
+        assert!(a.check_write().is_err(), "nothing is left");
+        assert_eq!(first.contents().len() + second.contents().len(), 10);
     }
 }
