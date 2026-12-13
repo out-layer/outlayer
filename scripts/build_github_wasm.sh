@@ -18,14 +18,13 @@
 #
 # Usage:
 #   scripts/build_github_wasm.sh --repo https://github.com/you/proj --commit main
-#   scripts/build_github_wasm.sh --dir ./my-project --target wasm32-wasip2
+#   scripts/build_github_wasm.sh --dir ./my-project
 #   scripts/build_github_wasm.sh --repo … --commit … --twice   # check it reproduces
 #
 # Options:
 #   --repo URL        git repository to clone (with --commit)
 #   --commit REF      branch, tag or commit to build
 #   --dir PATH        build a local directory instead of cloning
-#   --target TRIPLE   wasm32-wasip1 (default) or wasm32-wasip2
 #   --image REF       compiler image; defaults to the digest below. Pin an
 #                     override by digest too — a floating tag lets a registry
 #                     push change the toolchain under you.
@@ -45,8 +44,7 @@ set -euo pipefail
 # outlayer/wasmedge-compiler:rust1.97-wasi25-b120, amd64
 # (docker/Dockerfile.wasmedge-compiler). Every input that
 # decides the bytes is fixed in it: the rust base by digest, wasm-tools and
-# cargo-component by version, and binaryen — whose wasm-opt rewrites every
-# wasip1 module — by exact package.
+# cargo-component by version.
 #
 # amd64 is named, not merely preferred: the architecture changes the bytes.
 # out-layer/env-test-example at 74fb4db6 compiled to f4712d4f… on amd64 and to
@@ -54,7 +52,7 @@ set -euo pipefail
 # hash worked out against an arm64 variant is one no amd64 rebuild reproduces.
 DEFAULT_IMAGE="outlayer/wasmedge-compiler@sha256:d9eb7bd9bab6c46b77f309ec33e94ca112883268a848dd1929289fade799cd27"
 
-REPO=""; COMMIT=""; DIR=""; TARGET="wasm32-wasip1"
+REPO=""; COMMIT=""; DIR=""; TARGET="wasm32-wasip2"
 IMAGE="${OUTLAYER_COMPILER_IMAGE:-$DEFAULT_IMAGE}"
 TWICE=0; KEEP=0
 
@@ -63,7 +61,6 @@ while [ $# -gt 0 ]; do
     --repo)   REPO="${2:?--repo needs a URL}"; shift 2 ;;
     --commit) COMMIT="${2:?--commit needs a ref}"; shift 2 ;;
     --dir)    DIR="${2:?--dir needs a path}"; shift 2 ;;
-    --target) TARGET="${2:?--target needs a triple}"; shift 2 ;;
     --image)  IMAGE="${2:?--image needs a reference}"; shift 2 ;;
     --twice)  TWICE=1; shift ;;
     --keep)   KEEP=1; shift ;;
@@ -71,11 +68,6 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
-
-case "$TARGET" in
-  wasm32-wasip1|wasm32-wasip2|wasm32-wasi) ;;
-  *) echo "unsupported target: $TARGET (use wasm32-wasip1 or wasm32-wasip2)" >&2; exit 2 ;;
-esac
 
 if [ -n "$DIR" ]; then
   [ -n "$REPO$COMMIT" ] && { echo "--dir cannot be combined with --repo/--commit" >&2; exit 2; }
@@ -107,7 +99,7 @@ if [ "$ARCH" != "amd64" ]; then
 fi
 
 # The recipe, run inside the container. It mirrors
-# worker/src/compiler/wasm32_wasip1.rs and wasm32_wasip2.rs: the sources at
+# worker/src/compiler/wasm32_wasip2.rs: the sources at
 # /workspace/repo, the image's own CARGO_HOME, --locked when the project pinned
 # its dependencies, the first wasm by name when a project builds several, and
 # the same post-processing — which is part of the bytes, not a detail.
@@ -117,9 +109,6 @@ cd /workspace
 if [ -f /usr/local/cargo/env ]; then . /usr/local/cargo/env; fi
 
 TARGET_TO_ADD="$BUILD_TARGET"
-if [ "$BUILD_TARGET" = "wasm32-wasi" ] && rustup target list | grep -q wasm32-wasip1; then
-  TARGET_TO_ADD="wasm32-wasip1"
-fi
 rustup target add "$TARGET_TO_ADD" >/dev/null 2>&1
 
 if [ -n "${SRC_REPO:-}" ]; then
@@ -152,23 +141,16 @@ cp "$WASM" /workspace/output/output.wasm
 
 # Post-processing is part of the bytes. A build that skipped it is a different
 # binary with a different hash, so a missing tool is an error, never a skip.
-if [ "$TARGET_TO_ADD" = "wasm32-wasip2" ]; then
-  command -v wasm-tools >/dev/null || { echo "wasm-tools missing from the compiler image" >&2; exit 1; }
-  wasm-tools strip --delete '^(\.debug_.*|producers|target_features|linking|reloc\..*|sourceMappingURL|external_debug_info|component-name)$' /workspace/output/output.wasm -o /workspace/output/stripped.wasm
-  mv /workspace/output/stripped.wasm /workspace/output/output.wasm
-  # What is left after the strip, by section name. Only what this platform
-  # expects may remain — `name`, `component-type*` and `dylink.0`, which
-  # wasm-tools keeps by design, and `outlayer.manifest` — so a section the
-  # delete list does not name fails the build with its name rather than
-  # shipping in the bytes.
-  STRAY=$(wasm-tools objdump /workspace/output/output.wasm | sed -n "s/^ *custom \"\([^\"]*\)\".*/\1/p" | sort -u | grep -v -E "^(name|component-type.*|dylink\.0|outlayer\.manifest)$" || true)
-  [ -z "$STRAY" ] || { echo "ERROR: custom sections survived the strip: $STRAY"; exit 1; }
-else
-  command -v wasm-opt >/dev/null || { echo "wasm-opt missing from the compiler image" >&2; exit 1; }
-  wasm-opt -Oz --strip-dwarf --strip-producers --enable-sign-ext --enable-bulk-memory \
-    /workspace/output/output.wasm -o /workspace/output/opt.wasm
-  mv /workspace/output/opt.wasm /workspace/output/output.wasm
-fi
+command -v wasm-tools >/dev/null || { echo "wasm-tools missing from the compiler image" >&2; exit 1; }
+wasm-tools strip --delete '^(\.debug_.*|producers|target_features|linking|reloc\..*|sourceMappingURL|external_debug_info|component-name)$' /workspace/output/output.wasm -o /workspace/output/stripped.wasm
+mv /workspace/output/stripped.wasm /workspace/output/output.wasm
+# What is left after the strip, by section name. Only what this platform
+# expects may remain — `name`, `component-type*` and `dylink.0`, which
+# wasm-tools keeps by design, and `outlayer.manifest` — so a section the
+# delete list does not name fails the build with its name rather than
+# shipping in the bytes.
+STRAY=$(wasm-tools objdump /workspace/output/output.wasm | sed -n "s/^ *custom \"\([^\"]*\)\".*/\1/p" | sort -u | grep -v -E "^(name|component-type.*|dylink\.0|outlayer\.manifest)$" || true)
+[ -z "$STRAY" ] || { echo "ERROR: custom sections survived the strip: $STRAY"; exit 1; }
 
 cp /workspace/output/output.wasm /outlayer/out/module.wasm
 sha256sum /workspace/output/output.wasm | cut -d' ' -f1

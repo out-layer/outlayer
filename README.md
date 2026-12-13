@@ -100,7 +100,7 @@ A signature costs one round trip to the keystore and one free view call. MPC is 
 
 ### Any WASI program, with the same primitives
 
-- **Publish and run.** Write a WASI program (Rust SDK, WASI P1 and P2), publish the `.wasm` named by its sha256, call it. No infrastructure to run.
+- **Publish and run.** Write a WASI P2 component (Rust SDK, `wasm32-wasip2`), publish the `.wasm` named by its sha256, call it. No infrastructure to run.
 - **Host interfaces.** The custody wallet; encrypted secrets; persistent storage; verifiable randomness; NEAR RPC; outbound HTTP; tasks for the owner.
 - **Keys of its own.** A program declares signing keys and encryption keys in its manifest. The keystore derives them per project or per exact build, and the program uses them without ever seeing them. With a signing key (ed25519 or secp256k1) it signs its own output, so anyone can check that this program produced it. With an encryption key it seals data that only the same program can open, so an application's records stay encrypted outside the enclave.
 - **The policy travels with the wallet.** An agent calls a program with its wallet attached. When the program transfers, swaps or signs, the request is held to the owner's policy like any API call.

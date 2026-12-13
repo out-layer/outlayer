@@ -54,7 +54,7 @@ async fn test_executor_with_invalid_wasm() {
     let exec_result = result.unwrap();
     assert!(!exec_result.success, "Expected execution to fail with invalid WASM");
     assert!(exec_result.error.is_some(), "Expected error message");
-    assert!(exec_result.error.unwrap().contains("Failed to load WASM binary"));
+    assert!(exec_result.error.unwrap().contains("not a WASI Preview 2 component"));
 }
 
 #[test]

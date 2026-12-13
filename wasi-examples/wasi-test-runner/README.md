@@ -1,11 +1,11 @@
 # WASI Test Runner
 
-A local tool that runs a WASM module the way an OutLayer worker starts one —
+A local tool that runs a WASI Preview 2 component (`wasm32-wasip2`) the way an OutLayer worker starts one —
 stdin in, stdout out, fuel metering, wasmtime 28 — and checks the result.
 
 ## What It Checks
 
-✅ Binary format (WASI P1 module or P2 component)
+✅ Binary format (a WASI Preview 2 component; anything else is refused as the worker refuses it)
 ✅ Fuel metering (instruction counting, with a fuel limit)
 ✅ Input/output handling (stdin → stdout, non-empty output)
 ✅ JSON output (a warning, not a failure, when stdout is not JSON)
@@ -19,7 +19,7 @@ Passing here does not prove a module runs on OutLayer. The runner:
   `outlayer:wallet`, `outlayer:signing-keys`, `outlayer:encryption-keys` or
   `outlayer:tasks`: a component that imports one of those fails to instantiate
   here;
-- preopens the host's `/tmp` as `.` for a P2 component, while the worker gives a
+- preopens the host's `/tmp` as `.`, while the worker gives a
   run no directory at all: a module that writes files passes here and fails
   there;
 - does not enforce `max_memory_mb` (the flag sizes the stdout buffer) and has
@@ -70,9 +70,9 @@ cargo build --release
 ### Test Specific Examples
 
 ```bash
-# Test random-example (WASI P1)
+# Test random-example (WASI P2)
 ./target/release/wasi-test \
-  --wasm ../random-example/target/wasm32-wasip1/release/random-example.wasm \
+  --wasm ../random-example/target/wasm32-wasip2/release/random-example.wasm \
   --input '{"min":1,"max":100}'
 
 # Test ai-example (WASI P2)
@@ -138,7 +138,7 @@ Input: {"min":1,"max":100}
 Max instructions: 10000000000
 Max memory: 128 MB
 
-Detected: WASI Preview 1 Module
+Detected: WASI Preview 2 Component
 Execution successful!
 
 Results:
@@ -160,16 +160,15 @@ Input: {}
 Max instructions: 10000000000
 Max memory: 128 MB
 
-Detected: WASI Preview 1 Module
 Execution failed!
 
-Error: Failed to find _start function. Make sure you're using [[bin]] format with fn main()
+Error: Not supported: the binary is not a WASI Preview 2 component. OutLayer runs wasm32-wasip2 components only.
 
 Common issues:
   - Make sure you're using [[bin]] format, not [lib]
   - Check that you have fn main() as entry point
   - Verify you're reading from stdin and writing to stdout
-  - Use correct build target (wasm32-wasip1 or wasm32-wasip2)
+  - Build with --target wasm32-wasip2
 
 See WASI_TUTORIAL.md for detailed guide
 ```
@@ -179,10 +178,7 @@ See WASI_TUTORIAL.md for detailed guide
 ### Step 1: Build Your WASM
 
 ```bash
-# WASI P1
-cargo build --target wasm32-wasip1 --release
-
-# WASI P2
+rustup target add wasm32-wasip2
 cargo build --target wasm32-wasip2 --release
 ```
 
@@ -201,16 +197,17 @@ Create `test-input.json`:
 ```bash
 cd wasi-examples/wasi-test-runner
 cargo run --release -- \
-  --wasm ../../your-project/target/wasm32-wasip1/release/your-app.wasm \
+  --wasm ../../your-project/target/wasm32-wasip2/release/your-app.wasm \
   --input-file test-input.json \
   --verbose
 ```
 
 ## Common Issues & Solutions
 
-### "Failed to find _start function"
+### A library crate instead of a binary
 
-**Problem**: Using library format instead of binary
+**Problem**: Using library format instead of binary: the component exports no
+`wasi:cli/run`, so it fails to instantiate
 
 **Solution**: Change Cargo.toml:
 ```toml
@@ -234,17 +231,18 @@ print!("{}", output);
 io::stdout().flush()?; // Don't forget this!
 ```
 
-### "Not a valid WASI P1 module or P2 component"
+### "Not supported: the binary is not a WASI Preview 2 component"
 
-**Problem**: Wrong build target
+**Problem**: Wrong build target. The runner refuses the binary before it runs,
+with the worker's message: `Not supported: the binary is not a WASI Preview 2
+component. OutLayer runs wasm32-wasip2 components only.`
 
 **Solution**:
 ```bash
-# Use one of these targets
-cargo build --target wasm32-wasip1 --release
+# ✅ Use this target
 cargo build --target wasm32-wasip2 --release
 
-# ❌ Not these
+# ❌ Not this
 cargo build --target wasm32-unknown-unknown --release
 ```
 
@@ -264,10 +262,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        run: rustup target add wasm32-wasip1
+        run: rustup target add wasm32-wasip2
 
       - name: Build WASM
-        run: cargo build --target wasm32-wasip1 --release
+        run: cargo build --target wasm32-wasip2 --release
 
       - name: Install Test Runner
         run: |
@@ -277,7 +275,7 @@ jobs:
       - name: Test WASM
         run: |
           ./wasi-examples/wasi-test-runner/target/release/wasi-test \
-            --wasm target/wasm32-wasip1/release/my-app.wasm \
+            --wasm target/wasm32-wasip2/release/my-app.wasm \
             --input '{"test":"data"}'
 ```
 
@@ -387,12 +385,12 @@ Test this WASM:
 
 - Rust 1.85+ (for building test runner)
 - wasmtime 28 (included as dependency)
-- Valid WASI P1 or P2 WASM binary
+- A WASI Preview 2 component (`wasm32-wasip2`)
 
 ## See Also
 
 - [WASI_TUTORIAL.md](../WASI_TUTORIAL.md) - Complete WASI development guide
-- [random-example](../random-example/) - Example WASI P1 module
+- [random-example](../random-example/) - Example WASI P2 component
 - [ai-example](../ai-example/) - Example WASI P2 component
 - [rpc-test-ark](../rpc-test-ark/) - Example with NEAR RPC host functions
 - [botfather-example](../botfather-example/) - Example with RPC transactions and secrets

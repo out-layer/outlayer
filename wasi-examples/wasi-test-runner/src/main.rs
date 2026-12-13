@@ -5,15 +5,21 @@ use clap::Parser;
 use std::path::PathBuf;
 use wasmtime::component::Component;
 use wasmtime::{Config, Engine, Store};
-use wasmtime_wasi::preview1::{self, WasiP1Ctx};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpView};
 
 use rpc_proxy::{add_rpc_to_linker, RpcHostState, RpcProxy};
 
+/// The worker's refusal of a binary that is not a component, word for word.
+const NOT_A_P2_COMPONENT: &str =
+    "Not supported: the binary is not a WASI Preview 2 component. OutLayer runs wasm32-wasip2 components only.";
+
+/// The first 8 bytes of a component: `\0asm`, component version 0x0d, layer 1.
+const COMPONENT_HEADER: &[u8] = b"\0asm\x0d\x00\x01\x00";
+
 #[derive(Parser)]
 #[command(name = "wasi-test")]
-#[command(about = "Test runner for WASI modules for NEAR OutLayer compatibility")]
+#[command(about = "Test runner for WASI Preview 2 components (wasm32-wasip2) for NEAR OutLayer compatibility")]
 struct Args {
     /// Path to WASM file
     #[arg(short, long)]
@@ -155,13 +161,13 @@ async fn main() -> Result<()> {
         Err(e) => {
             println!("Execution failed!");
             println!();
-            println!("Error: {}", e);
+            println!("Error: {:#}", e);
             println!();
             println!("Common issues:");
             println!("  - Make sure you're using [[bin]] format, not [lib]");
             println!("  - Check that you have fn main() as entry point");
             println!("  - Verify you're reading from stdin and writing to stdout");
-            println!("  - Use correct build target (wasm32-wasip1 or wasm32-wasip2)");
+            println!("  - Build with --target wasm32-wasip2");
             if args.rpc {
                 println!("  - For RPC: ensure your WASM imports near:rpc/api correctly");
                 println!("  - Check that WIT file matches the expected interface");
@@ -178,9 +184,8 @@ async fn execute_wasm(
     input_data: &str,
     args: &Args,
 ) -> Result<(Vec<u8>, u64)> {
-    // Try WASI P2 Component first
-    if args.verbose {
-        println!("Trying WASI Preview 2 component...");
+    if !wasm_bytes.starts_with(COMPONENT_HEADER) {
+        anyhow::bail!("{NOT_A_P2_COMPONENT}");
     }
 
     let mut config = Config::new();
@@ -189,33 +194,10 @@ async fn execute_wasm(
     config.consume_fuel(true);
     let engine = Engine::new(&config)?;
 
-    if let Ok(component) = Component::from_binary(&engine, wasm_bytes) {
-        println!("Detected: WASI Preview 2 Component");
-        return execute_wasi_p2(&engine, &component, input_data, args).await;
-    }
-
-    // Try WASI P1 Module
-    if args.verbose {
-        println!("Trying WASI Preview 1 module...");
-    }
-
-    let mut module_config = Config::new();
-    module_config.async_support(true);
-    module_config.consume_fuel(true);
-    let module_engine = Engine::new(&module_config)?;
-
-    if let Ok(module) = wasmtime::Module::from_binary(&module_engine, wasm_bytes) {
-        println!("Detected: WASI Preview 1 Module");
-        if args.rpc {
-            println!("Warning: RPC proxy is only supported for WASI P2 components");
-        }
-        return execute_wasi_p1(&module_engine, &module, input_data, args).await;
-    }
-
-    anyhow::bail!(
-        "Failed to load WASM binary. Not a valid WASI P1 module or P2 component.\n\
-         Make sure you compiled with --target wasm32-wasip1 or wasm32-wasip2"
-    )
+    let component = Component::from_binary(&engine, wasm_bytes)
+        .context("Failed to compile the WASI Preview 2 component")?;
+    println!("Detected: WASI Preview 2 Component");
+    execute_wasi_p2(&engine, &component, input_data, args).await
 }
 
 async fn execute_wasi_p2(
@@ -302,66 +284,6 @@ async fn execute_wasi_p2(
         .call_run(&mut store)
         .await?
         .map_err(|_| anyhow::anyhow!("Command failed"))?;
-
-    let fuel_consumed = args.max_instructions - store.get_fuel().unwrap_or(0);
-    let output = stdout_pipe.contents().to_vec();
-
-    // Print stderr if verbose
-    if args.verbose {
-        let stderr_contents = stderr_pipe.contents();
-        if !stderr_contents.is_empty() {
-            println!("\nSTDERR output:");
-            println!("{}", String::from_utf8_lossy(&stderr_contents));
-        }
-    }
-
-    Ok((output, fuel_consumed))
-}
-
-async fn execute_wasi_p1(
-    engine: &Engine,
-    module: &wasmtime::Module,
-    input_data: &str,
-    args: &Args,
-) -> Result<(Vec<u8>, u64)> {
-    let mut linker = wasmtime::Linker::new(engine);
-    preview1::add_to_linker_async(&mut linker, |t: &mut WasiP1Ctx| t)?;
-
-    let stdin_pipe = wasmtime_wasi::pipe::MemoryInputPipe::new(input_data.as_bytes().to_vec());
-    let stdout_pipe =
-        wasmtime_wasi::pipe::MemoryOutputPipe::new((args.max_memory_mb as usize) * 1024 * 1024);
-    let stderr_pipe = wasmtime_wasi::pipe::MemoryOutputPipe::new(1024 * 1024);
-
-    let mut wasi_builder = WasiCtxBuilder::new();
-    wasi_builder.stdin(stdin_pipe);
-    wasi_builder.stdout(stdout_pipe.clone());
-    wasi_builder.stderr(stderr_pipe.clone());
-
-    // Add environment variables
-    for env_var in &args.env {
-        if let Some((key, value)) = env_var.split_once('=') {
-            wasi_builder.env(key, value);
-        }
-    }
-
-    let wasi_p1_ctx = wasi_builder.build_p1();
-
-    let mut store = Store::new(engine, wasi_p1_ctx);
-    store.set_fuel(args.max_instructions)?;
-
-    if args.verbose {
-        println!("Instantiating module...");
-    }
-    let instance = linker.instantiate_async(&mut store, module).await?;
-
-    if args.verbose {
-        println!("Calling _start...");
-    }
-    let start = instance
-        .get_typed_func::<(), ()>(&mut store, "_start")
-        .context("Failed to find _start function. Make sure you're using [[bin]] format with fn main()")?;
-
-    start.call_async(&mut store, ()).await?;
 
     let fuel_consumed = args.max_instructions - store.get_fuel().unwrap_or(0);
     let output = stdout_pipe.contents().to_vec();

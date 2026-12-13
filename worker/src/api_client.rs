@@ -1325,7 +1325,7 @@ impl ApiClient {
     /// * `checksum` - SHA256 checksum of the WASM file
     /// * `repo` - GitHub repository URL
     /// * `commit` - Git commit hash
-    /// * `build_target` - Build target (e.g., wasm32-wasip1, wasm32-wasip2)
+    /// * `build_target` - Build target (`wasm32-wasip2`)
     /// * `bytes` - WASM binary data
     pub async fn upload_wasm(
         &self,

@@ -737,7 +737,7 @@ pub fn check_run_keys(wasm: &[u8], keys: Option<&SigningKeys>) -> Result<(), Str
         ),
         (false, Some(_)) if !wasmparser::Parser::is_component(wasm) => Err(
             "the module declares signing keys, which are reached only through the outlayer:signing-keys host \
-             interface, and a WASI P1 module cannot import one. Build it for wasm32-wasip2."
+             interface, and a binary that is not a WASI P2 component cannot import one. Build it for wasm32-wasip2."
                 .to_string(),
         ),
         (false, Some(_)) => Ok(()),

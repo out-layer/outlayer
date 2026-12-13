@@ -30,7 +30,7 @@ source "$SCRIPT_DIR/lib/hos_common.sh"
 
 SIGNERS="${SIGNERS:-}"
 ROUNDS="${ROUNDS:-2}"
-ECHO_HASH="${ECHO_HASH:-a42ad9cac53669204ab431a52ba1d7314ca8909301106f7cbe64f91e4bf8da1e}"
+ECHO_HASH="${ECHO_HASH:-8477a97944ef3c8d97513584761baadf2e436190e762edbf0c3ce4c288a22fdb}"
 ECHO_URL="${ECHO_URL:-https://wasmhub.testnet.fastfs.io/fastfs.testnet/$ECHO_HASH.wasm}"
 
 [[ "${1:-}" == "--apply" ]] || { sed -n '3,25p' "$0" >&2; echo "  Pass --apply to run." >&2; exit 0; }
@@ -45,7 +45,7 @@ note "RPC: $(rpc_url_public); contract $CONTRACT_ID; echo $ECHO_HASH"
 send() {
   local args
   args=$(jq -nc --arg u "$ECHO_URL" --arg h "$ECHO_HASH" --arg i "$2" \
-    '{source:{WasmUrl:{url:$u, hash:$h, build_target:"wasm32-wasip1"}}, input_data:$i, response_format:"Text",
+    '{source:{WasmUrl:{url:$u, hash:$h, build_target:"wasm32-wasip2"}}, input_data:$i, response_format:"Text",
       resource_limits:{max_instructions:1000000000,max_memory_mb:128,max_execution_seconds:30}}')
   near contract call-function as-transaction "$CONTRACT_ID" request_execution json-args "$args" \
     prepaid-gas '300.0 Tgas' attached-deposit '0.1 NEAR' \

@@ -41,8 +41,12 @@ if [ "$TARGET" = "keystore" ]; then
 
 elif [ "$TARGET" = "worker" ]; then
     echo -e "${YELLOW}Building worker (AMD64)...${NC}"
+    # Defuse's runtime crates are private: the build reads them with the
+    # runtime repository's read-only deploy key, passed as a BuildKit secret.
+    : "${UPSTREAM_DEPLOY_KEY_FILE:?path to the read-only deploy key of the runtime repository}"
     docker buildx build \
         --platform linux/amd64 \
+        --secret id=upstream_deploy_key,src="$UPSTREAM_DEPLOY_KEY_FILE" \
         -f docker/Dockerfile.worker-phala \
         -t local/near-outlayer-worker:dev \
         --load \

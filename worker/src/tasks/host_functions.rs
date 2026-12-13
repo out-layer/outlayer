@@ -1314,7 +1314,8 @@ pub fn add_tasks_to_linker<T: Send + 'static>(
     linker: &mut Linker<T>,
     get_state: fn(&mut T) -> &mut TasksHostState,
 ) -> anyhow::Result<()> {
-    wit::add_to_linker::<T, wasmtime::component::HasSelf<TasksHostState>>(linker, get_state)
+    wit::add_to_linker::<T, wasmtime::component::HasSelf<TasksHostState>>(linker, get_state)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ echo "📝 Configuration:"
 echo "  Contract: $CONTRACT_ID"
 echo "  Caller: $CALLER_ACCOUNT"
 echo "  Payment: $PAYMENT NEAR"
-echo "  WASM: https://wasmhub.testnet.fastfs.io/fastfs.testnet/0bb0668611f0fa9abeabbfaabf48436a46c94aa65ae1a0d106db7212f2d5f88a.wasm"
+echo "  WASM: https://wasmhub.testnet.fastfs.io/fastfs.testnet/1bd58d7c51a446d8c413f69e0cff7e7f2dbac14075fe33e66e6ac890b396a9ab.wasm"
 echo ""
 
 # Check prerequisites
@@ -55,9 +55,9 @@ near contract call-function as-transaction "$CONTRACT_ID" request_execution json
 '{
   "source": {
     "WasmUrl": {
-      "url": "https://wasmhub.testnet.fastfs.io/fastfs.testnet/0bb0668611f0fa9abeabbfaabf48436a46c94aa65ae1a0d106db7212f2d5f88a.wasm",
-      "hash": "0bb0668611f0fa9abeabbfaabf48436a46c94aa65ae1a0d106db7212f2d5f88a",
-      "build_target": "wasm32-wasip1"
+      "url": "https://wasmhub.testnet.fastfs.io/fastfs.testnet/1bd58d7c51a446d8c413f69e0cff7e7f2dbac14075fe33e66e6ac890b396a9ab.wasm",
+      "hash": "1bd58d7c51a446d8c413f69e0cff7e7f2dbac14075fe33e66e6ac890b396a9ab",
+      "build_target": "wasm32-wasip2"
     }
   },
   "input_data": "{\"min\": 100, \"max\": 5000}",

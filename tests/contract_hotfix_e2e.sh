@@ -99,7 +99,7 @@ SCRATCH="hfsrc-$TAG"           # the project add_version is tried on
 BADNAME="hfbad-$TAG"           # a project no refused create_project may leave behind
 STORE_DIR="$REPO_ROOT/wasi-examples/test-storage-ark"
 STORE_WASM="$STORE_DIR/target/wasm32-wasip2/release/test-storage-ark.wasm"
-ECHO_WASM="$REPO_ROOT/wasi-examples/echo-example/target/wasm32-wasip1/release/echo-example.wasm"
+ECHO_WASM="$REPO_ROOT/wasi-examples/echo-example/target/wasm32-wasip2/release/echo-example.wasm"
 export OUTLAYER_NETWORK="$NETWORK"
 
 OL_HOME=$(mktemp -d -t contract_hotfix_ol.XXXXXX)
@@ -474,7 +474,7 @@ fi
 
 log "C10 a Text answer with a line break: its size in the log, the text in the return value"
 if [[ -n "$U_E" ]]; then
-  run "$OWNER_A" "$(exec_args "$(wasm_src "$U_E" "$H_E" wasm32-wasip1)" $'a\nb' null Text)"
+  run "$OWNER_A" "$(exec_args "$(wasm_src "$U_E" "$H_E" wasm32-wasip2)" $'a\nb' null Text)"
   # The success log names the output's kind and size, never its content; the
   # text itself, line break and all, is the transaction's return value.
   answer_len=$(jq -j 'strings' <<<"${RUN_OUT:-null}" 2>/dev/null | wc -c | tr -d ' ')

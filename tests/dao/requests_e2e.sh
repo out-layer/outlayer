@@ -51,7 +51,7 @@ restore() {
 command -v wasm-tools >/dev/null || { echo "wasm-tools is needed to build the proxy"; exit 1; }
 
 limits='{"max_instructions":1000000000,"max_memory_mb":64,"max_execution_seconds":10}'
-source_json='{"GitHub":{"repo":"https://github.com/out-layer/random-example","commit":"main","build_target":"wasm32-wasip1"}}'
+source_json='{"GitHub":{"repo":"https://github.com/out-layer/random-example","commit":"main","build_target":"wasm32-wasip2"}}'
 estimate() { view "$MAIN" estimate_execution_cost "{\"resource_limits\":$limits,\"output_len\":$1}" | tr -d '"'; }
 # yoctoNEAR as NEAR, rounded up to 6 decimals: never less than the amount.
 yocto_near() { python3 -I -c 'import sys; y=int(sys.argv[1]); u=10**18; print(f"{-(-y//u)/1e6:.6f}")' "$1"; }

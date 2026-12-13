@@ -117,8 +117,8 @@ two items worth recording:
 
 ### GPL components inside published container images
 
-OutLayer publishes container images to Docker Hub
-(`outlayer/near-outlayer-worker`, `outlayer/near-outlayer-keystore`). These are built
+OutLayer keeps its container images on Docker Hub
+(`outlayer/near-outlayer-worker-tee`, private, and `outlayer/near-outlayer-keystore`). These are built
 `FROM alpine:3.19` and therefore contain third-party packages licensed under the GNU
 General Public License, version 2 — notably **BusyBox** (part of every Alpine image)
 and **git** (installed for repository cloning) — plus `libgcc` under GPL-3.0 with the

@@ -79,11 +79,6 @@ impl RpcProxy {
         self.call_count.store(0, Ordering::SeqCst);
     }
 
-
-    /// Get current call count
-    pub fn get_call_count(&self) -> u32 {
-        self.call_count.load(Ordering::SeqCst)
-    }
     /// Check rate limit and increment counter
     fn check_rate_limit(&self) -> Result<()> {
         let count = self.call_count.fetch_add(1, Ordering::SeqCst);
@@ -790,5 +785,6 @@ pub fn add_rpc_to_linker<T: Send + 'static>(
     linker: &mut Linker<T>,
     get_state: fn(&mut T) -> &mut RpcHostState,
 ) -> anyhow::Result<()> {
-    near::rpc::api::add_to_linker::<T, wasmtime::component::HasSelf<RpcHostState>>(linker, get_state)
+    near::rpc::api::add_to_linker::<T, wasmtime::component::HasSelf<RpcHostState>>(linker, get_state)?;
+    Ok(())
 }

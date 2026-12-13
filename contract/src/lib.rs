@@ -288,14 +288,14 @@ pub enum ExecutionSource {
     GitHub {
         repo: String,
         commit: String,
-        build_target: Option<String>, // e.g., "wasm32-wasip1"
+        build_target: Option<String>, // "wasm32-wasip2"; none means "wasm32-wasip2"
     },
     /// Pre-compiled WASM file accessible via URL
     /// Worker downloads from URL, verifies SHA256 hash, then executes without compilation
     WasmUrl {
         url: String,           // URL for downloading (https://, ipfs://, ar://)
         hash: String,          // SHA256 hash for verification (hex encoded)
-        build_target: Option<String>, // e.g., "wasm32-wasip1", "wasm32-wasip2"
+        build_target: Option<String>, // "wasm32-wasip2"; none means "wasm32-wasip2"
     },
     /// Project reference - uses registered project's code
     /// If version_key is None, uses active version

@@ -4,7 +4,7 @@
 # worker's floor (WASM_MEMORY_FLOOR_MB, 1024) and never above 4096; growth past
 # the bound is refused, not trapped, and the work is billed. A failed run pays
 # the success formula on what the worker reports. Against the DEPLOYED worker
-# and contract, through tests/mem-probe (wasm32-wasip1) from a FastFS URL.
+# and contract, through tests/mem-probe (wasm32-wasip2) from a FastFS URL.
 #
 #   W1  max_memory_mb 128, grows to 900 MiB   → succeeds, reached=900 (the floor)
 #   W2  max_memory_mb 128, grows to 2000 MiB  → succeeds, reached=1024 (refused at the floor)
@@ -30,7 +30,7 @@ source "$SCRIPT_DIR/lib/near_sign.sh"    # near_why
 
 OWNER="${OWNER:-outlayer-alice.testnet}"
 PROBE_DIR="$SCRIPT_DIR/mem-probe"
-PROBE_WASM="$PROBE_DIR/target/wasm32-wasip1/release/mem-probe.wasm"
+PROBE_WASM="$PROBE_DIR/target/wasm32-wasip2/release/mem-probe.wasm"
 CREDS_DIR="$HOME/.near-credentials/$NETWORK"
 
 if [[ "$APPLY" != true ]]; then
@@ -149,7 +149,7 @@ expect_reached() { # expect_reached <label> <MiB>
 # ── setup: build, upload ─────────────────────────────────────────────────────
 
 log "setup: mem-probe, uploaded as $OWNER"
-(cd "$PROBE_DIR" && cargo build --release --target wasm32-wasip1 --quiet) || { echo "✗ mem-probe build failed" >&2; exit 1; }
+(cd "$PROBE_DIR" && cargo build --release --target wasm32-wasip2 --quiet) || { echo "✗ mem-probe build failed" >&2; exit 1; }
 HASH=$(shasum -a 256 "$PROBE_WASM" | cut -d' ' -f1)
 mkdir -p "$OL_HOME/$NETWORK" && chmod 700 "$OL_HOME"
 ( umask 077; jq --arg c "$CONTRACT_ID" --arg a "$OWNER" '{account_id:$a, public_key, private_key, contract_id:$c, auth_type:"near_key"}' \
@@ -157,7 +157,7 @@ mkdir -p "$OL_HOME/$NETWORK" && chmod 700 "$OL_HOME"
 export OUTLAYER_HOME="$OL_HOME"
 URL=$(fastfs_upload "$PROBE_WASM" "$HASH") || { echo "✗ mem-probe never served its bytes from FastFS" >&2; exit 1; }
 note "mem-probe $HASH at $URL"
-SOURCE=$(jq -nc --arg u "$URL" --arg h "$HASH" '{WasmUrl:{url:$u, hash:$h, build_target:"wasm32-wasip1"}}')
+SOURCE=$(jq -nc --arg u "$URL" --arg h "$HASH" '{WasmUrl:{url:$u, hash:$h, build_target:"wasm32-wasip2"}}')
 PRICING=$(view get_pricing '{}')
 note "pricing $PRICING"
 

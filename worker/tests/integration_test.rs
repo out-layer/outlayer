@@ -34,7 +34,7 @@ async fn test_full_execution_flow() {
         "code_source": {
             "repo": "https://github.com/out-layer/random-example",
             "commit": "main",
-            "build_target": "wasm32-wasip1"
+            "build_target": "wasm32-wasip2"
         },
         "resource_limits": {
             "max_instructions": 1000000000u64,
@@ -57,7 +57,7 @@ async fn test_full_execution_flow() {
         "code_source": {
             "repo": "https://github.com/out-layer/random-example",
             "commit": "main",
-            "build_target": "wasm32-wasip1"
+            "build_target": "wasm32-wasip2"
         },
         "resource_limits": {
             "max_instructions": 1000000000u64,
@@ -78,7 +78,7 @@ async fn test_full_execution_flow() {
         "code_source": {
             "repo": "https://github.com/out-layer/random-example",
             "commit": "main",
-            "build_target": "wasm32-wasip1"
+            "build_target": "wasm32-wasip2"
         }
     });
 

@@ -812,12 +812,12 @@ async fn worker_iteration(
         // Convert contract's CodeSource to worker's api_client::CodeSource
         let code_source = match version_view.source {
             near_client::ContractCodeSource::GitHub { repo, commit, build_target } => {
-                let build_target = build_target.unwrap_or_else(|| "wasm32-wasip1".to_string());
+                let build_target = build_target.unwrap_or_else(|| executor::BUILD_TARGET.to_string());
                 info!("✅ Resolved: repo={} commit={} target={}", repo, commit, build_target);
                 api_client::CodeSource::GitHub { repo, commit, build_target }
             }
             near_client::ContractCodeSource::WasmUrl { url, hash, build_target } => {
-                let build_target = build_target.unwrap_or_else(|| "wasm32-wasip1".to_string());
+                let build_target = build_target.unwrap_or_else(|| executor::BUILD_TARGET.to_string());
                 info!("✅ Resolved: url={} hash={} target={}", url, hash, build_target);
                 api_client::CodeSource::WasmUrl { url, hash, build_target }
             }
@@ -1644,18 +1644,14 @@ fn merge_env_vars(
     env_vars
 }
 
-/// Fetch WASM bytes from coordinator or local cache
-///
-/// For P1: uses WasmCache (raw bytes LRU cache)
-/// For P2: downloads directly (CompiledCache handles caching in executor)
+/// Fetch WASM bytes from the raw-bytes LRU cache or the coordinator.
 async fn fetch_wasm_bytes(
     api_client: &ApiClient,
     wasm_checksum: &str,
     wasm_cache: Option<&Arc<Mutex<WasmCache>>>,
-    is_p2: bool,
     meta: &Option<api_client::WasmMeta>,
 ) -> Result<Vec<u8>> {
-    // The raw-bytes LRU serves both targets. `get()` re-hashes the file
+    // `get()` re-hashes the file
     // against the hash it recorded in memory when the bytes were stored, so a
     // P2 guest that reached the cache directory through its `/tmp` preopen
     // (the fallback location) could corrupt an entry, never substitute one;
@@ -1665,13 +1661,13 @@ async fn fetch_wasm_bytes(
     let current_content_hash = meta.as_ref().and_then(|m| m.content_hash.as_deref());
     if let Some(cache) = wasm_cache {
         if let Some(cached_bytes) = cache.lock().ok().and_then(|mut c| c.get(wasm_checksum, current_content_hash)) {
-            info!("✅ WASM LRU cache hit: {} ({}KB) is_p2={}", wasm_checksum, cached_bytes.len() / 1024, is_p2);
+            info!("✅ WASM LRU cache hit: {} ({}KB)", wasm_checksum, cached_bytes.len() / 1024);
             return Ok(cached_bytes);
         }
     }
 
     // Download from coordinator
-    info!("📥 Downloading WASM: checksum={} (cached since: {:?}) is_p2={}", wasm_checksum, created_at, is_p2);
+    info!("📥 Downloading WASM: checksum={} (cached since: {:?})", wasm_checksum, created_at);
     let bytes = api_client.download_wasm(wasm_checksum).await
         .map_err(|e| {
             ops_events::record(ops_events::Code::DownloadFailed, ops_events::Route::Download);
@@ -2462,14 +2458,6 @@ async fn handle_execute_job(
     let wasm_checksum = job.wasm_checksum.as_ref()
         .ok_or_else(|| anyhow::anyhow!("Execute job missing wasm_checksum"))?;
 
-    // Get build target early to decide caching strategy
-    // P2 uses CompiledCache (native code), P1 uses WasmCache (raw bytes)
-    let build_target = match code_source {
-        CodeSource::GitHub { build_target, .. } => build_target.as_str(),
-        CodeSource::WasmUrl { build_target, .. } => build_target.as_str(),
-    };
-    let is_p2 = build_target == "wasm32-wasip2";
-
     // The raw bytes are ALWAYS fetched, even when the executor will load a
     // compiled component from its cache: the manifest (allowlist, connector
     // identity, declared limits) and the attested `executed_wasm_sha256` are
@@ -2485,7 +2473,7 @@ async fn handle_execute_job(
             warn!("⚠️ Checksum mismatch - need to fetch WASM");
             let meta = api_client.wasm_meta(wasm_checksum).await.ok();
             let created_at = meta.as_ref().and_then(|m| m.created_at.clone());
-            match fetch_wasm_bytes(api_client, wasm_checksum, wasm_cache, is_p2, &meta).await {
+            match fetch_wasm_bytes(api_client, wasm_checksum, wasm_cache, &meta).await {
                 Ok(bytes) => (bytes, job.compile_time_ms, created_at, None),
                 Err(e) => {
                     let error_msg = format!("Failed to download WASM: {}", e);
@@ -2500,7 +2488,7 @@ async fn handle_execute_job(
         // coordinator
         let meta = api_client.wasm_meta(wasm_checksum).await.ok();
         let created_at = meta.as_ref().and_then(|m| m.created_at.clone());
-        match fetch_wasm_bytes(api_client, wasm_checksum, wasm_cache, is_p2, &meta).await {
+        match fetch_wasm_bytes(api_client, wasm_checksum, wasm_cache, &meta).await {
             Ok(bytes) => (bytes, job.compile_time_ms, created_at, None),
             Err(e) => {
                 let error_msg = format!("Failed to download WASM: {}", e);
@@ -2754,11 +2742,11 @@ async fn handle_execute_job(
         }
     };
     if (!declared_keys.is_empty() || !declared_encryption_keys.is_empty())
-        && !declared_keys_reachable(code_source, &wasm_bytes)
+        && !declared_keys_reachable(&wasm_bytes)
     {
         let msg = "The component declares signing or encryption keys, which are reached only through the \
-                   outlayer:signing-keys and outlayer:encryption-keys host interfaces, and a WASI P1 module \
-                   cannot import one. Build it for wasm32-wasip2. Nothing was executed."
+                   outlayer:signing-keys and outlayer:encryption-keys host interfaces, and a binary that is not \
+                   a WASI P2 component cannot import one. Build it for wasm32-wasip2. Nothing was executed."
             .to_string();
         error!("❌ {}", msg);
         report_refusal(
@@ -2788,7 +2776,7 @@ async fn handle_execute_job(
         && secrets_ref.is_some()
         && run_source.project_id.is_some()
         && !run_source.built_from_github
-        && declared_keys_reachable(code_source, &wasm_bytes);
+        && declared_keys_reachable(&wasm_bytes);
     let declares_keys = !declared_keys.is_empty() || !declared_encryption_keys.is_empty();
     let keys_request = (declares_keys || asks_task_key).then(|| keystore_client::KeysRequest {
         project_id: run_source.project_id,
@@ -4811,15 +4799,10 @@ async fn author_secrets_for_run(
         .map_err(|m| (m, JobStatus::Custom))
 }
 
-/// Can a run of this code reach declared keys at all? Only a WASI P2 component
-/// imports host interfaces; a P1 module has none. Both the target the run is
-/// executed as and the bytes themselves must say component.
-fn declared_keys_reachable(code_source: &CodeSource, wasm_bytes: &[u8]) -> bool {
-    let target = match code_source {
-        CodeSource::GitHub { build_target, .. } => build_target.as_str(),
-        CodeSource::WasmUrl { build_target, .. } => build_target.as_str(),
-    };
-    !matches!(target, "wasm32-wasip1" | "wasm32-wasi") && wasmparser::Parser::is_component(wasm_bytes)
+/// Can a run of this code reach declared keys at all? Only a component
+/// imports host interfaces, and only a component runs.
+fn declared_keys_reachable(wasm_bytes: &[u8]) -> bool {
+    wasmparser::Parser::is_component(wasm_bytes)
 }
 
 /// The declared keys — signing and encryption — of a run that made no secrets
@@ -5926,16 +5909,16 @@ mod signing_keys_in_the_job_path {
         let secrets = src.find("let user_secrets = if let (Some(secrets_ref), Some(keystore))").expect("the secrets block");
         assert!(check < secrets, "a declaration that cannot be served must refuse before secrets are decrypted");
         assert!(src[check..check + 900].contains("report_refusal("), "the refusal goes through the refusal path");
-        let p1 = src.find("!declared_keys_reachable(code_source, &wasm_bytes)").expect("the P1 check");
+        let p1 = src.find("!declared_keys_reachable(&wasm_bytes)").expect("the component check");
         assert!(p1 < secrets && src[p1..p1 + 900].contains("report_refusal("));
         // The encryption keys: judged against the same run, at the same point.
         let enc = src
             .find("encryption_keys::declared_encryption_keys(declared_manifest.as_ref(), &run_source)")
             .expect("the encryption-key check");
-        assert!(enc < secrets && enc < p1, "encryption keys are judged before secrets and before the P1 check");
+        assert!(enc < secrets && enc < p1, "encryption keys are judged before secrets and before the component check");
         assert!(src[enc..enc + 900].contains("report_refusal("));
         let p1_condition = &src[p1 - 120..p1];
-        assert!(p1_condition.contains("!declared_encryption_keys.is_empty()"), "a P1 module declaring encryption keys is refused too: {p1_condition}");
+        assert!(p1_condition.contains("!declared_encryption_keys.is_empty()"), "a non-component declaring encryption keys is refused too: {p1_condition}");
     }
 
     /// How the run was started is read off the job — its project, its
@@ -6080,7 +6063,7 @@ mod tasks_in_the_job_path {
             "&& secrets_ref.is_some()",
             "&& run_source.project_id.is_some()",
             "&& !run_source.built_from_github",
-            "&& declared_keys_reachable(code_source, &wasm_bytes);",
+            "&& declared_keys_reachable(&wasm_bytes);",
         ] {
             assert!(decision.contains(condition), "{condition}: {decision}");
         }

@@ -732,7 +732,8 @@ pub fn add_wallet_to_linker<T: Send + 'static>(
     linker: &mut Linker<T>,
     get_state: fn(&mut T) -> &mut WalletHostState,
 ) -> Result<()> {
-    outlayer::wallet::api::add_to_linker::<T, wasmtime::component::HasSelf<WalletHostState>>(linker, get_state)
+    outlayer::wallet::api::add_to_linker::<T, wasmtime::component::HasSelf<WalletHostState>>(linker, get_state)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,30 +1,20 @@
 //! What a guest run is given of the host, and what it leaves behind: a
-//! private scratch directory, the bounds of its store, and the epoch ticker
-//! that times it.
+//! private scratch directory, and the typed failure of a run that executed.
 //!
 //! A WASI guest has no file access but the directories the host preopens.
 //! While [`GUEST_FILES_ALLOWED`] is false it gets none: every file call
-//! answers an error, as on WASI P1. When files are allowed it gets exactly
+//! answers an error. When files are allowed it gets exactly
 //! one: a fresh directory under [`SCRATCH_ROOT`], made for the run (mode
 //! 0700, random name) and deleted with everything in it when the run is
 //! over — success, trap, timeout or an early return. Nothing a guest writes
 //! reaches the next job, and no guest sees the worker's own files: the wasm
 //! cache and anything else under `/tmp` stay outside it.
-//!
-//! [`store_limits`] is what a run's store holds it to: its linear memory and
-//! its tables.
-//!
-//! The epoch ticker advances the engine's epoch once a second for the run's
-//! deadline. The engine is shared by every run, so a ticker left behind
-//! would advance the epoch for the next run too and end it early: the
-//! [`Ticker`] guard stops it on drop, whichever way the run returns.
 
 use std::path::{Path, PathBuf};
 
 /// Whether a WASI P2 guest gets a scratch directory at all.
 ///
-/// Off: no directory is preopened and every file call answers an error, as
-/// on WASI P1. A run keeps its data in memory, where `max_memory_mb` bounds
+/// Off: no directory is preopened and every file call answers an error. A run keeps its data in memory, where `max_memory_mb` bounds
 /// it; a file would be the one way round that limit. None of our connectors
 /// or examples writes files, and a file never outlived its run.
 ///
@@ -94,47 +84,6 @@ pub fn clear_under(root: &Path) -> usize {
         .count()
 }
 
-/// The epoch ticker of one run, stopped when dropped.
-pub struct Ticker(tokio::task::JoinHandle<()>);
-
-impl Ticker {
-    /// Advance `engine`'s epoch once a second, `ticks` times.
-    pub fn start(engine: wasmtime::Engine, ticks: u64) -> Self {
-        Self(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-            for _ in 0..ticks {
-                interval.tick().await;
-                engine.increment_epoch();
-            }
-        }))
-    }
-}
-
-impl Drop for Ticker {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// The bounds a run's store holds it to: each linear memory at `memory_mb`,
-/// each table at a million elements (Rust guests declare their tables fixed
-/// and never grow them; a hand-built module could otherwise grow a table into
-/// host memory past the linear-memory bound). A growth past either is REFUSED the way
-/// the wasm spec has it — `memory.grow` answers -1 — and the guest's allocator
-/// fails in its own words; a module whose declared minimum is past the bound
-/// does not instantiate.
-///
-/// Refused, not trapped: wasmtime's `trap_on_grow_failure` raises the trap
-/// inside the `memory.grow` libcall, before the run's fuel is written back,
-/// and the run would report no instructions at all — a guest could end every
-/// costly run on one oversized growth and be charged nothing for the work.
-pub fn store_limits(memory_mb: u32) -> wasmtime::StoreLimits {
-    wasmtime::StoreLimitsBuilder::new()
-        .memory_size(memory_mb as usize * 1024 * 1024)
-        .table_elements(1_000_000)
-        .build()
-}
-
 /// A run that executed and did not succeed, with what it consumed — typed,
 /// never read back from the message: the message begins with the guest's
 /// own stderr, and a number parsed out of it would be the guest's to choose.
@@ -155,25 +104,6 @@ impl std::fmt::Display for RunFailed {
 }
 
 impl std::error::Error for RunFailed {}
-
-/// The error of a guest call: a timeout (the epoch trap, or the wall-clock
-/// bound that stands in for it while the guest waits in a host call), an
-/// explicit exit with its status, or anything else.
-pub enum Ended {
-    TimedOut,
-    Exited(i32),
-    Other,
-}
-
-pub fn ended(error: &anyhow::Error, wall_clock_hit: bool) -> Ended {
-    if wall_clock_hit || error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
-        return Ended::TimedOut;
-    }
-    match error.downcast_ref::<wasmtime_wasi::I32Exit>() {
-        Some(exit) => Ended::Exited(exit.0),
-        None => Ended::Other,
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -201,40 +131,5 @@ mod tests {
         assert_eq!(clear_under(root.path()), 1);
         assert!(!left.exists());
         assert_eq!(clear_under(&root.path().join("absent")), 0);
-    }
-
-    #[tokio::test]
-    async fn a_ticker_dropped_early_stops_advancing_the_epoch() {
-        let mut config = wasmtime::Config::new();
-        config.epoch_interruption(true);
-        let engine = wasmtime::Engine::new(&config).unwrap();
-        let ticker = Ticker::start(engine.clone(), 1_000);
-        drop(ticker);
-        // A store whose deadline is one tick away would trap if anything
-        // still advanced the epoch.
-        let mut store = wasmtime::Store::new(&engine, ());
-        store.set_epoch_deadline(1);
-        tokio::time::sleep(std::time::Duration::from_millis(2_300)).await;
-        let module = wasmtime::Module::new(&engine, r#"(module (func (export "f")))"#).unwrap();
-        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
-        let f = instance.get_typed_func::<(), ()>(&mut store, "f").unwrap();
-        assert!(f.call(&mut store, ()).is_ok(), "no tick arrived after the ticker was dropped");
-    }
-}
-
-#[cfg(test)]
-mod ended_tests {
-    use super::*;
-
-    #[test]
-    fn a_run_ends_by_its_type_and_never_by_the_words_of_its_message() {
-        assert!(matches!(ended(&anyhow::Error::new(wasmtime::Trap::Interrupt), false), Ended::TimedOut));
-        assert!(matches!(ended(&anyhow::anyhow!("anything"), true), Ended::TimedOut));
-        assert!(matches!(ended(&anyhow::Error::new(wasmtime_wasi::I32Exit(0)), false), Ended::Exited(0)));
-        assert!(matches!(ended(&anyhow::Error::new(wasmtime_wasi::I32Exit(3)), false), Ended::Exited(3)));
-        // A guest that prints the words of a timeout or of a count is still an
-        // ordinary failure.
-        assert!(matches!(ended(&anyhow::anyhow!("interrupt (penalty) consumed 1 instructions"), false), Ended::Other));
-        assert!(matches!(ended(&anyhow::Error::new(wasmtime::Trap::UnreachableCodeReached), false), Ended::Other));
     }
 }

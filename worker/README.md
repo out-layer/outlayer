@@ -38,7 +38,7 @@ are enabled for arbitrary repositories is listed on
 | `api_client.rs` | Coordinator API: `poll_task`, `claim_job`, `complete_job`, `complete_https_call`, `fail_task`, `upload_wasm` / `download_wasm`, `acquire_lock` / `release_lock`, heartbeats, event relays |
 | `registration.rs`, `tdx_attestation.rs` | TEE registration: generates the worker key in the CVM and registers it with a TDX quote on the register-contract at `OPERATOR_ACCOUNT_ID` |
 | `compiler/` | `WasmUrl` download and GitHub builds ([README](src/compiler/README.md)) |
-| `executor/` | wasmtime execution of WASI P1 modules and P2 components ([README](src/executor/README.md)) |
+| `executor/` | execution of WASI P2 components (Defuse's Outlayer runtime with our host interfaces linked in); nothing else runs ([README](src/executor/README.md)) |
 | `wasm_cache.rs`, `compiled_cache.rs` | Local cache of wasm bytes and of compiled modules |
 | `near_client.rs` | Submits results on chain: `resolve_execution` for a small result, `submit_execution_output_and_resolve` for a large one; top-up and payment-key resumes |
 | `keystore_client.rs` | Secret decryption (`/decrypt`) and payment-key top-ups (`/payment-key/top-up`: the keystore reads the key's row from the contract itself; the worker carries its signed statement of the key's name to the coordinator) against the keystore TEE. A job's requests — `/decrypt`, and the storage and VRF hosts' — carry the ticket the coordinator issued at claim (`X-Job-Ticket`), which is what tells the keystore whose run it is; a job claimed with no ticket asks the keystore nothing |
@@ -104,7 +104,7 @@ meta-transaction waits for it, so the call is not judged by the wrong door.
 1. Compute the checksum of (repo, commit, build_target); return if cached
 2. Acquire the coordinator lock for that checksum
 3. Build in Docker (`COMPILATION_MODE=docker`, default) or natively
-   (`COMPILATION_MODE=native`), for `wasm32-wasip1` / `wasm32-wasi` or `wasm32-wasip2`
+   (`COMPILATION_MODE=native`), for `wasm32-wasip2`, the only build target
 4. Upload the wasm, release the lock
 
 ### Execute
@@ -118,11 +118,12 @@ meta-transaction waits for it, so the call is not judged by the wrong door.
 
 ## WASM interface
 
-A guest is a WASI program: a P1 module exporting `_start` (a Rust `fn main()`
-built for `wasm32-wasip1`) or a P2 component exporting `wasi:cli/run`
-(`wasm32-wasip2`). It reads its JSON input from stdin and writes its output to
-stdout; secrets arrive as environment variables. The executor tries P2 first,
-then P1. Writing a guest: [wasi-examples/WASI_TUTORIAL.md](../wasi-examples/WASI_TUTORIAL.md).
+A guest is a WASI P2 component exporting `wasi:cli/run` (a Rust `fn main()`
+built for `wasm32-wasip2`). It reads its JSON input from stdin and writes its
+output to stdout; secrets arrive as environment variables. A WASI P1 module
+(`wasm32-wasip1`, `wasm32-wasi`) is refused, as is a request with a P1 build
+target; a request that names no build target is built and run as
+`wasm32-wasip2`. Writing a guest: [wasi-examples/WASI_TUTORIAL.md](../wasi-examples/WASI_TUTORIAL.md).
 
 ### Host functions
 
@@ -163,8 +164,8 @@ with it.
 
 ### Network
 
-Guests have no raw sockets: both WASI contexts deny TCP, UDP and name lookup
-(`src/executor/wasi_p1.rs`, `wasi_p2.rs`); the only network path is
+Guests have no raw sockets: the WASI context denies TCP, UDP and name lookup
+(`src/executor/wasi_p2.rs`); the only network path is
 `wasi:http`, which runs through the outbound allowlist and the egress audit.
 
 ### Routes this node will not run

@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 wasmtime = { version = "28", features = ["component-model", "async"] }
-wasmtime-wasi = "28"
+wasmtime-wasi = { version = "28", default-features = false }
 wasmtime-wasi-http = "28"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1.0"

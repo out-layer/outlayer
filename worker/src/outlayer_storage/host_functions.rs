@@ -297,7 +297,8 @@ pub fn add_storage_to_linker<T: Send + 'static>(
     get_state: fn(&mut T) -> &mut StorageHostState,
 ) -> Result<()> {
     near::storage::api::add_to_linker::<T, wasmtime::component::HasSelf<StorageHostState>>(linker, get_state)?;
-    v0_1::near::storage::api::add_to_linker::<T, wasmtime::component::HasSelf<StorageHostState>>(linker, get_state)
+    v0_1::near::storage::api::add_to_linker::<T, wasmtime::component::HasSelf<StorageHostState>>(linker, get_state)?;
+    Ok(())
 }
 
 #[cfg(test)]

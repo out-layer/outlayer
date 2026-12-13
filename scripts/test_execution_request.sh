@@ -17,7 +17,7 @@ near contract call-function as-transaction $CONTRACT_ID request_execution json-a
   "code_source": {
     "repo": "https://github.com/out-layer/random-example",
     "commit": "main",
-    "build_target": "wasm32-wasip1"
+    "build_target": "wasm32-wasip2"
   },
   "input_data": "{\"min\": 100, \"max\": 5000}",
   "resource_limits": {

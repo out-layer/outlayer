@@ -1,34 +1,9 @@
-//! WASM compiler with support for multiple build targets
+//! WASM compiler: GitHub repositories to WASI Preview 2 components.
 //!
-//! This module provides compilation from GitHub repositories to WASM for different targets:
-//! - WASI Preview 2 (P2): Modern component model with HTTP support (wasm32-wasip2)
-//! - WASI Preview 1 (P1): Standard WASI modules (wasm32-wasip1, wasm32-wasi)
-//!
-//! ## Adding New Build Targets
-//!
-//! To add support for a new build target (e.g., wasm32-unknown-unknown):
-//!
-//! 1. Create a new module file: `src/compiler/wasm32_unknown.rs`
-//! 2. Implement the compilation function with signature:
-//!    ```rust,ignore
-//!    pub async fn compile(
-//!        docker: &Docker,
-//!        container_id: &str,
-//!        repo: &str,
-//!        commit: &str,
-//!        build_target: &str,
-//!    ) -> Result<Vec<u8>>
-//!    ```
-//! 3. Add module declaration: `mod wasm32_unknown;`
-//! 4. Add match arm in `compile_in_container()` to call your compiler
-//! 5. Add unit tests
-//!
-//! ## Architecture
-//!
-//! The compiler selects the appropriate compilation strategy based on build_target:
-//! 1. wasm32-wasip2 → P2 compiler (cargo build + wasm-tools)
-//! 2. wasm32-wasip1/wasm32-wasi → P1 compiler (cargo build + wasm-opt)
-//! 3. Unknown target → return error with helpful message
+//! The one build target is `wasm32-wasip2` (`crate::executor::BUILD_TARGET`),
+//! built by `wasm32_wasip2` in Docker or by `native` in the TEE. Any other
+//! target is refused before a build starts
+//! (`crate::executor::check_build_target`).
 
 use anyhow::{Context, Result};
 use bollard::Docker;
@@ -102,7 +77,6 @@ async fn fetch_checked(raw: &str) -> Result<reqwest::Response> {
 
 mod docker;
 mod native; // Native compilation with bubblewrap (for TEE/Phala)
-mod wasm32_wasip1;
 mod wasm32_wasip2;
 
 pub use docker::CompilationError;
@@ -402,37 +376,14 @@ impl Compiler {
         let docker = self.docker.as_ref()
             .context("Docker client not initialized")?;
 
-        // Select compiler based on build target
-        match build_target {
-            "wasm32-wasip2" => {
-                wasm32_wasip2::compile(docker, container_id, build_target).await
-            }
-            "wasm32-wasip1" | "wasm32-wasi" => {
-                wasm32_wasip1::compile(docker, container_id, build_target).await
-            }
-            _ => {
-                anyhow::bail!(
-                    "Unsupported build target: {}\n\
-                     Supported targets:\n\
-                     - wasm32-wasip2 (WASI Preview 2)\n\
-                     - wasm32-wasip1, wasm32-wasi (WASI Preview 1)\n\
-                     \n\
-                     To add support for a new target, see module documentation.",
-                    build_target
-                )
-            }
-        }
+        crate::executor::check_build_target(build_target)?;
+        wasm32_wasip2::compile(docker, container_id, build_target).await
     }
 
-    /// Validate and normalize build target
+    /// Refuses any build target but `wasm32-wasip2`.
     fn validate_build_target(&self, target: &str) -> Result<String> {
-        match target {
-            "wasm32-wasip1" | "wasm32-wasi" | "wasm32-wasip2" => Ok(target.to_string()),
-            _ => anyhow::bail!(
-                "Unsupported build target: {}. Supported: wasm32-wasip1, wasm32-wasi, wasm32-wasip2",
-                target
-            ),
-        }
+        crate::executor::check_build_target(target)?;
+        Ok(target.to_string())
     }
 
     /// Compute checksum for a specific compilation

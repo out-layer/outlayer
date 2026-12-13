@@ -5,8 +5,7 @@ Collection of examples and tools for developing WASM modules for NEAR OutLayer p
 ## 📚 Documentation
 
 ### [WASI Tutorial](./WASI_TUTORIAL.md) - **START HERE**
-Complete guide for developing WASI modules:
-- WASI Preview 1 vs Preview 2
+Complete guide for developing WASI Preview 2 components (`wasm32-wasip2`):
 - Quick start templates
 - Input/output patterns
 - Requirements and best practices
@@ -22,13 +21,12 @@ cargo build --release
 
 ## 📦 Examples
 
-### [random-example](./random-example/) - WASI P1
+### [random-example](./random-example/) - WASI P2
 Simple random number generator demonstrating:
-- ✅ WASI Preview 1 (wasm32-wasip1)
+- ✅ WASI Preview 2 (wasm32-wasip2)
 - ✅ Binary format with `main()`
 - ✅ JSON input/output via stdin/stdout
 - ✅ Random number generation
-- ✅ ~111KB binary size
 
 **Use case**: Basic computations, random numbers, simple I/O
 
@@ -54,15 +52,9 @@ On-demand price oracle demonstrating:
 
 ## 🚀 Quick Start
 
-### 1. Choose Your WASI Version
+### 1. Build for wasm32-wasip2
 
-**WASI P1** - For simple computations:
-```bash
-rustup target add wasm32-wasip1
-cargo build --target wasm32-wasip1 --release
-```
-
-**WASI P2** - For HTTP and advanced I/O:
+OutLayer runs WASI Preview 2 components only:
 ```bash
 rustup target add wasm32-wasip2
 cargo build --target wasm32-wasip2 --release
@@ -103,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### 3. Test Locally
 
 ```bash
-# With wasmtime (a P2 component that makes HTTP requests needs -S http)
+# With wasmtime (a component that makes HTTP requests needs -S http)
 echo '{"test":"data"}' | wasmtime your-app.wasm
 echo '{"test":"data"}' | wasmtime run -S http your-app.wasm
 
@@ -120,7 +112,7 @@ built and register it as a project version:
 ```bash
 outlayer upload your-app.wasm
 # prints SHA256 and: FastFS URL: https://test.fastfs.io/your.testnet/outlayer.testnet/<sha256>.wasm
-outlayer deploy your-app <FastFS URL> --target wasm32-wasip1
+outlayer deploy your-app <FastFS URL> --target wasm32-wasip2
 ```
 
 Then call it:
@@ -151,7 +143,7 @@ Before deploying to NEAR OutLayer, ensure:
 - ✅ Valid JSON on stdout when the caller asks for `Json` (every HTTPS call does)
 - ✅ Output within 10 MiB (the worker's stdout capacity)
 - ✅ No file access: a run has no filesystem, keep data in memory
-- ✅ Built with wasm32-wasip1 or wasm32-wasip2
+- ✅ Built with wasm32-wasip2
 - ✅ Tested with [test runner](./wasi-test-runner/)
 
 ## 🛠️ Cargo.toml Template
@@ -170,7 +162,7 @@ path = "src/main.rs"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# For WASI P2 only:
+# For HTTP requests:
 # wasi-http-client = "0.2"
 
 [profile.release]
@@ -195,7 +187,7 @@ wasmtime your-app.wasm < input.json
 # Inspect with wasm-tools
 wasm-tools print your-app.wasm | head -50
 
-# For P2 components
+# List the component's imports and exports
 wasm-tools component wit your-app.wasm
 ```
 
@@ -213,16 +205,15 @@ wasm-tools component wit your-app.wasm
 | Error | Solution |
 |-------|----------|
 | "entry symbol not defined: _initialize" | Use `[[bin]]` instead of `[lib]` |
-| "Failed to find _start function" | Add `fn main()` entry point |
 | Empty output | Add `io::stdout().flush()?` |
-| "not a valid WASI P2 component or WASI P1 module" | Check build target |
+| "Not supported: the binary is not a WASI Preview 2 component. OutLayer runs wasm32-wasip2 components only." | Build with `--target wasm32-wasip2` |
 | JSON parse error on an HTTPS call | stdout must be one JSON value: no extra prints |
 
 See [WASI_TUTORIAL.md](./WASI_TUTORIAL.md#common-pitfalls) for detailed solutions.
 
 ## 🎯 Example Use Cases
 
-### WASI P1 Examples
+### Computation
 - Random number generation
 - Hash computation (SHA256, etc.)
 - JSON transformation
@@ -230,7 +221,7 @@ See [WASI_TUTORIAL.md](./WASI_TUTORIAL.md#common-pitfalls) for detailed solution
 - Simple calculations
 - Text processing
 
-### WASI P2 Examples
+### HTTP
 - API requests (REST, GraphQL)
 - AI/ML inference calls
 - Price oracles

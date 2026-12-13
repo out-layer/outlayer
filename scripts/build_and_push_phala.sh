@@ -13,6 +13,9 @@ set -e
 #
 # Push to the company org, and use a real version rather than `latest`: deploys resolve the
 # digest from the matching GitHub release, and a floating tag has no release to resolve from.
+#
+# Both images carry the worker binary, which links Defuse's runtime: they go to the PRIVATE
+# repository <user>/near-outlayer-worker-tee only, the compiler under `compiler-` tags.
 
 # Colors for output
 RED='\033[0;31m'
@@ -40,11 +43,13 @@ DOCKERFILE_TYPE="${3:-worker-compiler}"  # Default to worker-compiler
 case "$DOCKERFILE_TYPE" in
     "worker-compiler")
         DOCKERFILE="docker/Dockerfile.compiler-worker"
-        IMAGE_NAME="$DOCKER_USERNAME/near-outlayer-worker-compiler"
+        IMAGE_NAME="$DOCKER_USERNAME/near-outlayer-worker-tee"
+        TAG_PREFIX="compiler-"
         ;;
     "worker")
         DOCKERFILE="docker/Dockerfile.worker-phala"
-        IMAGE_NAME="$DOCKER_USERNAME/near-outlayer-worker"
+        IMAGE_NAME="$DOCKER_USERNAME/near-outlayer-worker-tee"
+        TAG_PREFIX=""
         ;;
     *)
         echo -e "${RED}Error: Invalid dockerfile type: $DOCKERFILE_TYPE${NC}"
@@ -53,8 +58,8 @@ case "$DOCKERFILE_TYPE" in
         ;;
 esac
 
-FULL_TAG="$IMAGE_NAME:$TAG"
-LATEST_TAG="$IMAGE_NAME:latest"
+FULL_TAG="$IMAGE_NAME:$TAG_PREFIX$TAG"
+LATEST_TAG="$IMAGE_NAME:${TAG_PREFIX}latest"
 
 echo -e "${GREEN}Building NEAR OutLayer Worker for Phala Cloud${NC}"
 echo "Image: $FULL_TAG"
@@ -86,8 +91,13 @@ echo -e "${YELLOW}Step 1/3: Building Docker image for linux/amd64...${NC}"
 # Enable BuildKit
 export DOCKER_BUILDKIT=1
 
+# The worker links Defuse's runtime crates from a private repository: the build
+# reads them with its read-only deploy key, passed as a BuildKit secret.
+: "${UPSTREAM_DEPLOY_KEY_FILE:?path to the read-only deploy key of the runtime repository}"
+
 docker buildx build \
     --platform linux/amd64 \
+    --secret id=upstream_deploy_key,src="$UPSTREAM_DEPLOY_KEY_FILE" \
     -f "$DOCKERFILE" \
     -t "$FULL_TAG" \
     -t "$LATEST_TAG" \
@@ -175,6 +185,7 @@ echo ""
 echo "Next steps:"
 echo "1. Update docker/.env.phala:"
 echo "   DOCKER_IMAGE_WORKER=$FULL_TAG"
+echo "   DSTACK_DOCKER_USERNAME / DSTACK_DOCKER_PASSWORD: a read-only token of the private image"
 echo ""
 echo "2. Deploy to Phala Cloud:"
 echo "   cd docker"

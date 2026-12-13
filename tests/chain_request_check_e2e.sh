@@ -22,7 +22,7 @@
 #       with success=false, the reason naming the hash
 #
 # Needs: PARENT (signs; key in the keychain). The echo example is the published
-# WASI P1 build on the testnet FastFS (ECHO_HASH, ECHO_URL).
+# wasm32-wasip2 build on the testnet FastFS (ECHO_HASH, ECHO_URL).
 #
 # Money: four runs at 0.5 NEAR attached (the input's and the output's storage
 # are held and returned; 0.001 is charged).
@@ -36,7 +36,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/hos_common.sh"
 
 PARENT="${PARENT:-}"
-ECHO_HASH="${ECHO_HASH:-a42ad9cac53669204ab431a52ba1d7314ca8909301106f7cbe64f91e4bf8da1e}"
+ECHO_HASH="${ECHO_HASH:-8477a97944ef3c8d97513584761baadf2e436190e762edbf0c3ce4c288a22fdb}"
 ECHO_URL="${ECHO_URL:-https://wasmhub.testnet.fastfs.io/fastfs.testnet/$ECHO_HASH.wasm}"
 EVENT_LIMIT=10000
 DEPOSIT='0.5 NEAR'
@@ -58,7 +58,7 @@ request() {
   local url=$1 hash=$2 input=$3 args out raw="" logs="" ev i
   RUN_OK=absent; RUN_ERR=""; RUN_OUT=""; RUN_TX=""
   args=$(jq -nc --arg u "$url" --arg h "$hash" --arg i "$input" \
-    '{source:{WasmUrl:{url:$u, hash:$h, build_target:"wasm32-wasip1"}}, input_data:$i, response_format:"Text",
+    '{source:{WasmUrl:{url:$u, hash:$h, build_target:"wasm32-wasip2"}}, input_data:$i, response_format:"Text",
       resource_limits:{max_instructions:10000000000,max_memory_mb:128,max_execution_seconds:60}}')
   # The send is not waited on: the transaction's last receipt is the yield's
   # callback, and the event is read from the transaction by its id below.

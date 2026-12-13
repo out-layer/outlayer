@@ -180,7 +180,7 @@ fi
 # ── fixtures: two projects, one deleted ─────────────────────────────────────
 
 SRC=$(jq -nc --arg h "$(printf 'cleanup-verification-%s' "$TAG" | shasum -a 256 | cut -d' ' -f1)" \
-  '{WasmUrl:{url:"https://cleanup-verification.invalid/never-fetched.wasm", hash:$h, build_target:"wasm32-wasip1"}}')
+  '{WasmUrl:{url:"https://cleanup-verification.invalid/never-fetched.wasm", hash:$h, build_target:"wasm32-wasip2"}}')
 
 log "fixtures: $OWNER/$LIVE and $OWNER/$DEAD"
 out=$(call create_project "$(jq -nc --arg n "$LIVE" --argjson s "$SRC" '{name:$n, source:$s}')" '0.3 NEAR')

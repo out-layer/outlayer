@@ -283,6 +283,7 @@ impl CompiledCache {
         let key = key.as_str();
         let compiled_bytes = component
             .serialize()
+            .map_err(anyhow::Error::from)
             .context("Failed to serialize component")?;
 
         let size = compiled_bytes.len() as u64;
@@ -417,15 +418,19 @@ mod tests {
     use std::str::FromStr;
     use tempfile::TempDir;
 
-    /// The production P2 engine's configuration, or it with one setting changed.
+    /// An engine with fuel and epochs, as the production one has them, with
+    /// one setting changed.
     fn engine(change: impl FnOnce(&mut wasmtime::Config)) -> Engine {
-        let mut config = crate::executor::p2_engine_config();
+        let mut config = wasmtime::Config::new();
+        config.consume_fuel(true);
+        config.epoch_interruption(true);
         change(&mut config);
         Engine::new(&config).unwrap()
     }
 
+    /// The engine of the worker's WASI P2 runtime.
     fn production_engine() -> Engine {
-        engine(|_| {})
+        crate::executor::p2_runtime().engine().clone()
     }
 
     /// A distinct component per `n`: n core modules inside it.

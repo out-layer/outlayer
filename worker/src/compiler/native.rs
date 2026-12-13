@@ -64,7 +64,7 @@ const MAX_PROCESSES: u32 = 1024;
 /// # Arguments
 /// * `repo` - GitHub repository URL (e.g., "https://github.com/user/repo")
 /// * `commit` - Git commit hash or branch name
-/// * `build_target` - WASM target (wasm32-wasip1, wasm32-wasip2)
+/// * `build_target` - WASM target (`wasm32-wasip2`)
 /// * `timeout_seconds` - Optional timeout override
 ///
 /// # Returns
@@ -463,11 +463,6 @@ async fn compile_with_isolation(
     cmd.env("RUST_BACKTRACE", "1"); // For debugging compilation errors
     cmd.env("RUSTUP_HOME", "/usr/local/rustup"); // Rustup installation directory
     cmd.env("RUSTC_WRAPPER", &rustc_shim); // see write_rustc_shim
-
-    // WASI SDK environment (for C dependencies like ring, openssl-sys)
-    cmd.env("CC_wasm32_wasip1", "/opt/wasi-sdk/bin/clang");
-    cmd.env("AR_wasm32_wasip1", "/opt/wasi-sdk/bin/llvm-ar");
-    cmd.env("CARGO_TARGET_WASM32_WASIP1_LINKER", "/opt/wasi-sdk/bin/clang");
 
     // DO NOT SET (these are worker secrets):
     // - OPERATOR_PRIVATE_KEY
@@ -949,7 +944,7 @@ mod the_same_commit_compiles_to_the_same_bytes {
     #[test]
     fn the_binary_that_runs_is_chosen_by_name_not_by_directory_order() {
         let work = tempfile::tempdir().unwrap();
-        let release = work.path().join("target").join("wasm32-wasip1").join("release");
+        let release = work.path().join("target").join("wasm32-wasip2").join("release");
         std::fs::create_dir_all(&release).unwrap();
         // Written in the reverse of the order they must be chosen in, so a
         // function that returned whatever the directory listed first would have
@@ -958,7 +953,7 @@ mod the_same_commit_compiles_to_the_same_bytes {
             std::fs::write(release.join(name), b"\0asm").unwrap();
         }
 
-        let chosen = find_wasm_file(work.path(), "wasm32-wasip1").unwrap();
+        let chosen = find_wasm_file(work.path(), "wasm32-wasip2").unwrap();
         assert_eq!(
             chosen.file_name().unwrap(),
             "alpha.wasm",
@@ -970,8 +965,8 @@ mod the_same_commit_compiles_to_the_same_bytes {
     #[test]
     fn a_build_that_produced_no_wasm_is_an_error() {
         let work = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(work.path().join("target/wasm32-wasip1/release")).unwrap();
-        assert!(find_wasm_file(work.path(), "wasm32-wasip1").is_err());
+        std::fs::create_dir_all(work.path().join("target/wasm32-wasip2/release")).unwrap();
+        assert!(find_wasm_file(work.path(), "wasm32-wasip2").is_err());
     }
 
     #[test]

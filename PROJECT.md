@@ -105,7 +105,7 @@ pub enum ExecutionSource {
     GitHub {
         repo: String,              // e.g., "https://github.com/user/repo"
         commit: String,            // Git commit hash
-        build_target: Option<String>, // e.g., "wasm32-wasip1", "wasm32-wasip2"
+        build_target: Option<String>, // "wasm32-wasip2"; none means "wasm32-wasip2"
     },
     /// Pre-compiled WASM from URL
     WasmUrl {

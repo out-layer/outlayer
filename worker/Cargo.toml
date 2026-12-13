@@ -31,13 +31,19 @@ near-jsonrpc-primitives = "0.37"
 # TEE-side verdict cannot drift from the coordinator's.
 shared-tee-helpers = { git = "https://github.com/out-layer/shared-tee-helpers", branch = "main" }
 
-# WASM execution (wasmtime: WASI P2 components and P1 modules)
-wasmtime = { version = "36", features = ["component-model", "async"] }
-wasmtime-wasi = { version = "36", features = ["preview1"] }
-# Without `default-send-request`: every guest request goes through our own
-# `send_request` (executor/pinned_http.rs), so the crate's own TLS client
-# and its rustls 0.22 stay out of the binary.
-wasmtime-wasi-http = { version = "36", default-features = false }
+# WASM execution. WASI P2 components run on Defuse's Outlayer runtime
+# (`defuse-outlayer-vm-runner`) with our host interfaces linked into it
+# (executor/wasi_p2.rs); nothing else runs. wasmtime is pinned to the runtime's exact version and
+# keeps its default features off, as the runtime does: what a guest can reach
+# is what is listed here.
+defuse-outlayer-vm-runner = { git = "ssh://git@github.com/zavodil/defuse-outlayer-upstream.git", rev = "e6486eee96b2d0710c3ccd20654fd8c5e6117edf", default-features = false }
+defuse-outlayer-signer = { git = "ssh://git@github.com/zavodil/defuse-outlayer-upstream.git", rev = "e6486eee96b2d0710c3ccd20654fd8c5e6117edf" }
+wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "anyhow", "runtime", "cranelift", "async", "component-model", "parallel-compilation"] }
+wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2"] }
+wasmtime-wasi-io = "=51.0.1"
+# Every guest request goes through our own `send_request`
+# (executor/pinned_http.rs); the runtime's own client is linked but unused.
+wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2", "default-send-request"] }
 hyper = "1.8"
 # Guest HTTP to a checked address (executor/pinned_http.rs). The `ring`
 # provider is named at the call site: the tree carries more than one, and a
@@ -47,9 +53,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 webpki-roots = "1"
 wasmparser = "0.220"
-
-# WASM execution (wasmi for WASI Preview 1 support)
-wasmi = "0.32"
 
 # Docker client
 bollard = "0.17"
@@ -104,4 +107,5 @@ tempfile = "3.10"  # secure temp dir for native compilation (0700 perms + random
 
 [dev-dependencies]
 wat = "1"  # the executor tests assemble their guest modules from text
+wasmtime = { version = "=51.0.1", default-features = false, features = ["wat"] }  # tests hand wasmtime WAT text
 hmac = "0.12"  # reference HMAC-SHA256 the encryption keys' own is checked against

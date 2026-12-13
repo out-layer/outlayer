@@ -1,40 +1,63 @@
 # Executor Module
 
-Runs a guest wasm with resource limits, on wasmtime, for WASI Preview 1
-modules and Preview 2 components.
+Runs a guest with resource limits: a WASI Preview 2 component on Defuse's
+Outlayer runtime (`defuse-outlayer-vm-runner`, wasmtime 51) with our host
+interfaces linked into it. Nothing else runs: a WASI Preview 1 module
+(`wasm32-wasip1`, `wasm32-wasi`), a core module or bytes that are not wasm are
+refused before anything is instantiated (`NOT_A_P2_COMPONENT`).
 
 ## Files
 
 ```
 executor/
-├── mod.rs           - Executor, format dispatch, run limits
-├── wasi_p1.rs       - WASI P1 executor (wasm32-wasip1 / wasm32-wasi)
-├── wasi_p2.rs       - WASI P2 executor (wasm32-wasip2) and host-interface linking
-├── sandbox.rs       - what a run gets of the host: preopens, store limits, epoch ticker
-└── pinned_http.rs   - guest HTTP connected to the address the SSRF filter checked
+├── mod.rs           - Executor, the build target and component check, run limits
+├── wasi_p2.rs       - WASI P2 executor: the runtime, the compiled cache, what a run may import, the run and its outcome
+├── p2_host.rs       - what the worker links into the runtime, and one run's data (`RunState`)
+├── guest_http.rs    - a P2 guest's outbound HTTP: allowlist, SSRF filter, timeouts, penalty, egress audit
+├── pinned_http.rs   - guest HTTP connected to the address the SSRF filter checked
+├── guest_clock.rs   - the monotonic clock: real time, sleeps that end with the run
+├── run_stop.rs      - how a P2 run is stopped early (time limit, HTTP timeouts), and why
+└── sandbox.rs       - preopens and scratch directories, `RunFailed`
 ```
 
-## Formats
+## The run
 
-### WASI Preview 2 (P2)
 - **Target**: `wasm32-wasip2`, component model, entry `wasi:cli/run`
-- **Host**: `wasi:http` and the OutLayer host interfaces in `worker/wit/`
-  (RPC, storage, payment, VRF, wallet, signing keys, encryption keys, tasks)
+- **Runtime**: Defuse's `VmRuntime`, built once per process
+  (`wasi_p2::runtime`). It links WASI I/O, `wasi:cli`, the wall clock,
+  `wasi:random`, and its own `wasi:http` and monotonic clock.
+  `p2_host::link_imports` runs after it (`VmRuntime::with_imports`) and links:
+  - over the runtime's own: `wasi:cli/environment` (the run's variables),
+    `wasi:clocks/monotonic-clock` (`guest_clock`) and `wasi:http` (`guest_http`);
+  - beside them: `wasi:filesystem` and `wasi:sockets`;
+  - the OutLayer host interfaces in `worker/wit/` (RPC, storage, payment, VRF,
+    wallet, signing keys, encryption keys, tasks), every published version.
+- **Per run** (`RunOptions`): the memory limit (`max_memory_mb`) and a
+  `RunState` with the environment and the state of every interface the
+  component imports.
+- **Refused before it runs** (`wasi_p2::refused_import`): a component that
+  imports `outlayer:crypto/*` (the runtime's own signing interface, not served
+  here), `near:storage/api` without storage, `near:rpc/api` without the RPC
+  proxy, `near:vrf/api` without VRF. A component that imports anything else
+  no one serves fails at linking: `Failed to instantiate component`.
 - **Files**: no directory is preopened while `sandbox::GUEST_FILES_ALLOWED` is
   false; every file call answers an error
 - **Network**: no raw sockets (TCP, UDP and name lookup denied); outbound HTTP
   only through `wasi:http`, the outbound allowlist and the egress audit
+- **Store** (`wasi_p2::STORE_LIMITS`): at most two linear memories, each held
+  to the run's memory limit; tables and host objects as wasmtime allows by
+  default; a growth past a limit is refused (`memory.grow` answers -1), never
+  trapped, so the run's instructions are always counted
+- **Time limit**: at `max_execution_seconds` the run is cancelled
+  (`run_stop`, a timer on its own OS thread): wasm traps at its next epoch
+  check, a sleep or an HTTP wait ends. Two timed-out HTTP requests stop the
+  run the same way. A stopped run is a penalty whatever it returned: the whole
+  compute limit is charged.
 
-### WASI Preview 1 (P1)
-- **Target**: `wasm32-wasip1`, `wasm32-wasi`, core module, entry `_start`
-  (`fn main()`)
-- **Host**: stdin, stdout, stderr, environment, clock, random; no host
-  interfaces, no network, no declared keys
-
-Both: JSON input on stdin, output from stdout (capacity `MAX_OUTPUT_BYTES`;
+JSON input on stdin, output from stdout (capacity `MAX_OUTPUT_BYTES`;
 a write past it fails), secrets as environment variables, fuel metering for
-instructions, the epoch ticker for the time limit, and linear memory between
-`WASM_MEMORY_FLOOR_MB` and `WASM_MEMORY_CEILING_MB`.
+instructions, and linear memory between `WASM_MEMORY_FLOOR_MB` and
+`WASM_MEMORY_CEILING_MB`.
 
 ## Dispatch
 
@@ -43,19 +66,26 @@ instructions, the epoch ticker for the time limit, and linear memory between
 1. A module that declares signing or encryption keys runs only with exactly
    those keys (`check_run_keys`); otherwise it is refused before
    instantiation.
-2. With a known `build_target`, the matching executor runs and its error is
-   returned as is: `wasm32-wasip2` → `wasi_p2::execute`,
-   `wasm32-wasip1` / `wasm32-wasi` → `wasi_p1::execute`.
-3. With none, P2 is tried, then P1; a binary that is neither fails.
+2. A `build_target` other than `wasm32-wasip2` is refused
+   (`check_build_target`), and so is a binary that is not a component.
+3. `wasi_p2::execute` runs it.
 
-## Adding a target
+## Building
 
-1. A module `src/executor/<name>.rs` with an `execute` that takes the bytes,
-   input, `ResourceLimits`, env vars and returns output and instructions used,
-   like `wasi_p1::execute`.
-2. A match arm in `execute_async()` and a step in the fallback order.
-3. The compiler side ([compiler README](../compiler/README.md)).
-4. Tests in `worker/tests/` with a fixture in `wasi-examples/`.
+The worker depends on Defuse's runtime crates (`defuse-outlayer-vm-runner`
+and `defuse-outlayer-signer`), pinned in `worker/Cargo.toml`. wasmtime is
+pinned to the runtime's exact version with its default features off; the
+toolchain is in `worker/rust-toolchain.toml`.
+
+## Adding a host interface
+
+1. Its WIT under `worker/wit/` and its bindings and state in its own module,
+   with an `add_<name>_to_linker(linker, getter)` like the others.
+2. Its state as a field of `p2_host::RunState`, its `add_*_to_linker` call in
+   `p2_host::link_imports`.
+3. In `wasi_p2::execute`, the state built when the component imports the
+   interface; if a run can lack what it needs, a refusal in
+   `refused_import`.
 
 ## Testing
 
@@ -72,6 +102,8 @@ Integration tests and the fixtures they need: [worker/TESTING.md](../../TESTING.
 | `Not a valid WASI Preview 2 component` | Not a component: build with `wasm32-wasip2` |
 | `Failed to find _start function` | A `[lib]` crate: build a binary (`fn main`) |
 | `Failed to instantiate component` | The component imports an interface version or shape the worker does not serve ([wit/README.md](../../wit/README.md)) |
+| `WASM imports \`outlayer:crypto/...\`, which this worker does not serve` | Sign with `outlayer:signing-keys/api` |
+| `WASM imports \`near:rpc/api\` but the RPC proxy is not available` | The run has no RPC proxy (the worker's `NEAR_RPC_URL` setup) |
 
 ## See also
 

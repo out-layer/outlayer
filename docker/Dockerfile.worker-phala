@@ -1,8 +1,19 @@
+# syntax=docker/dockerfile:1
 # Dockerfile for NEAR OutLayer Worker - Phala Cloud Deployment
 # Optimized for Intel TDX TEE environment with dstack socket support
+#
+# The worker links Defuse's Outlayer runtime crates from a private repository.
+# Cargo fetches them over SSH with a read-only deploy key passed as the BuildKit
+# secret `upstream_deploy_key`; the key is mounted for the build steps only and is
+# in no layer. The builder stage holds the runtime's source; only the binary
+# reaches the final image, and the builder's layers are never exported:
+#
+#   docker build --secret id=upstream_deploy_key,src=<key file> -f docker/Dockerfile.worker-phala .
 
 # Stage 1: Build Rust worker binary
-FROM rust:1.93-alpine AS builder
+# Base images pinned by digest: given the runtime crates, the same commit builds
+# the same image.
+FROM rust:1.99-alpine@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383 AS builder
 
 # Install build dependencies (Alpine uses musl instead of glibc)
 # cmake/make/build-base/clang/perl are required to compile aws-lc-rs (ML-DSA backend pulled in
@@ -17,7 +28,15 @@ RUN apk add --no-cache \
     make \
     build-base \
     clang \
-    perl
+    perl \
+    openssh-client
+
+# GitHub's published SSH host key (`gh api meta`), so the fetch trusts GitHub and
+# nothing else.
+RUN mkdir -p -m 0700 /root/.ssh && \
+    echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > /root/.ssh/known_hosts
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
+ENV GIT_SSH_COMMAND="ssh -i /run/secrets/upstream_deploy_key -o IdentitiesOnly=yes"
 
 WORKDIR /build/worker
 
@@ -25,7 +44,8 @@ WORKDIR /build/worker
 COPY worker/Cargo.toml worker/Cargo.lock ./
 
 # Create dummy src to build dependencies
-RUN mkdir src && \
+RUN --mount=type=secret,id=upstream_deploy_key,required=true \
+    mkdir src && \
     echo "fn main() {}" > src/main.rs && \
     echo "// dummy lib" > src/lib.rs && \
     cargo build --release --locked && \
@@ -36,10 +56,11 @@ COPY worker/src ./src
 COPY worker/wit ./wit
 
 # Build actual binary (dependencies already cached)
-RUN cargo build --release --locked --bin offchainvm-worker
+RUN --mount=type=secret,id=upstream_deploy_key,required=true \
+    cargo build --release --locked --bin offchainvm-worker
 
 # Stage 2: Minimal runtime image
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 
 # Install runtime dependencies
 RUN apk add --no-cache \

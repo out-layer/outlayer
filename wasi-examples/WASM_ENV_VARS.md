@@ -1,10 +1,9 @@
 # WASM Environment Variables
 
-Environment variables available to your WASM code during execution. WASI P1
-modules and P2 components receive the same set; the authoritative list is
-`SYSTEM_ENV_VARS` in `worker/src/main.rs`.
+Environment variables available to your component (`wasm32-wasip2`) during
+execution; the authoritative list is `SYSTEM_ENV_VARS` in `worker/src/main.rs`.
 
-> **Note**: For WASI P2 modules, consider using the [OutLayer SDK](./WASI_TUTORIAL.md#outlayer-sdk) instead of raw env vars. The SDK provides type-safe access via `outlayer::env::signer_account_id()` and persistent storage via `outlayer::storage`.
+> **Note**: Consider using the [OutLayer SDK](./WASI_TUTORIAL.md#outlayer-sdk) instead of raw env vars. The SDK provides type-safe access via `outlayer::env::signer_account_id()` and persistent storage via `outlayer::storage`.
 
 ## Safe Access Pattern
 

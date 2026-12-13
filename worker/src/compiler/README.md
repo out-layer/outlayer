@@ -19,10 +19,10 @@ cache under that hash.
 
 | Target | Module | Post-processing | Output |
 |---|---|---|---|
-| `wasm32-wasip1`, `wasm32-wasi` | `wasm32_wasip1.rs` | `wasm-opt` (Binaryen) | WASI P1 module |
 | `wasm32-wasip2` | `wasm32_wasip2.rs` | `wasm-tools strip --delete …` removes debug info and build metadata by name, keeping `outlayer.manifest`; the build then fails if any custom section other than `name`, `component-type*`, `dylink.0` or `outlayer.manifest` survived, naming it | WASI P2 component |
 
-Any other `build_target` is refused (`validate_build_target`).
+Any other `build_target` is refused before a build starts
+(`validate_build_target` → `executor::check_build_target`).
 
 ### Files
 
@@ -31,7 +31,6 @@ compiler/
 ├── mod.rs            - orchestration: cache check, lock, checksum, WasmUrl download
 ├── docker.rs         - Docker container operations (COMPILATION_MODE=docker)
 ├── native.rs         - build without Docker (COMPILATION_MODE=native)
-├── wasm32_wasip1.rs  - WASI P1 build script
 └── wasm32_wasip2.rs  - WASI P2 build script
 ```
 
@@ -74,17 +73,6 @@ repositories is listed on `Compiler::compile_from_github` (`mod.rs`).
 - `exec_in_container()` — run a script in it
 - `extract_wasm()` — copy the wasm out
 - `cleanup_container()` — stop and remove it
-
-## Adding a build target
-
-1. A module `src/compiler/<target>.rs` with
-   `pub async fn compile(docker: &Docker, container_id: &str, build_target: &str) -> Result<Vec<u8>>`,
-   running its script through `docker::exec_in_container` and returning
-   `docker::extract_wasm(...)`.
-2. A match arm in `compile_in_container()` and the target in
-   `validate_build_target()` (`mod.rs`).
-3. The native backend (`native.rs`), so both modes accept it.
-4. An executor that runs the output ([executor README](../executor/README.md)).
 
 ## Testing
 

@@ -253,7 +253,7 @@ drive_until_executed() {
 #             dstack-keystore-1 (worker-ctl.sh defaults to dstack-worker-1, so we pass CONTAINER).
 case "$COMPONENT" in
   worker)
-    IMAGE="outlayer/near-outlayer-worker"
+    IMAGE="outlayer/near-outlayer-worker-tee"
     REGISTER="worker.outlayer.$SUFFIX"
     NAME="${INSTANCE_NAME:-outlayer-worker-${NETWORK}-${VER}-1}"
     ;;
@@ -338,6 +338,7 @@ if [ -z "$OS_IMAGE" ] && command -v gh >/dev/null 2>&1; then
     echo "  Sigstore attestation: verified (owner fastnear, pre-v0.1.59 release)"
   else
     echo "  Sigstore attestation: NOT verified (continuing — verify manually before trusting)"
+    [ "$COMPONENT" = worker ] && echo "    the worker image is private: gh reads it after a docker login with read access to $IMAGE"
   fi
 fi
 fi  # worker --resume deploys nothing

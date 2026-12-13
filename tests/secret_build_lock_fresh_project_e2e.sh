@@ -49,9 +49,9 @@ APP_NAME="${APP_NAME:-random}"
 PROJECT="$APP_OWNER/$APP_NAME"
 PROFILE="${PROFILE:-rndlock}"
 # random-example, published on FastFS; RIGHT is the sha256 of that file.
-RIGHT="${RIGHT:-0bb0668611f0fa9abeabbfaabf48436a46c94aa65ae1a0d106db7212f2d5f88a}"
+RIGHT="${RIGHT:-1bd58d7c51a446d8c413f69e0cff7e7f2dbac14075fe33e66e6ac890b396a9ab}"
 WASM_URL="${WASM_URL:-https://wasmhub.testnet.fastfs.io/fastfs.testnet/$RIGHT.wasm}"
-BUILD_TARGET="${BUILD_TARGET:-wasm32-wasip1}"
+BUILD_TARGET="${BUILD_TARGET:-wasm32-wasip2}"
 # The guest's own input shape. Built with jq rather than spelled inline: a
 # hand-escaped brace inside a ${VAR:-default} is how the first version of this
 # suite fed the module malformed JSON and read the panic as a refusal.

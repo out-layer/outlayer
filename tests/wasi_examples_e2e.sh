@@ -9,9 +9,9 @@
 # transaction that went through. Run it after any change to how the worker runs WASM: the
 # engine, the host functions, the linker.
 #
-#   X1  random (WASI P1)            a random_number within [1, 100]
+#   X1  random (WASI P2)            a random_number within [1, 100]
 #   X2  AI completions (P2, secrets) a text whose sentences start with "O" (the secret prompt)
-#   X3  echo (P1)                   the caller and the input, with a block height
+#   X3  echo (P2)                   the caller and the input, with a block height
 #   X4  weather (P2, secrets)       London, a numeric temperature
 #   X5  multi-source oracle (P2)    a NEAR price > 0 aggregated from at least four exchanges
 #   X6  Ethereum API (P2, project, secrets) a hex value from the provider
@@ -93,9 +93,9 @@ judge() { # id description answer jq-expr
 }
 
 if want X1; then
-  echo "▶ X1 random (WASI P1)"
+  echo "▶ X1 random (WASI P2)"
   A=$(call "$CONTRACT_ID" request_execution \
-    "$(wasm_args 0bb0668611f0fa9abeabbfaabf48436a46c94aa65ae1a0d106db7212f2d5f88a wasm32-wasip1 '{"min":1,"max":100}' '' Json)" '0.1 NEAR')
+    "$(wasm_args 1bd58d7c51a446d8c413f69e0cff7e7f2dbac14075fe33e66e6ac890b396a9ab wasm32-wasip2 '{"min":1,"max":100}' '' Json)" '0.1 NEAR')
   judge X1 "a random number within [1, 100]" "$A" '.random_number | type == "number" and . >= 1 and . <= 100'
 fi
 
@@ -109,9 +109,9 @@ if want X2; then
 fi
 
 if want X3; then
-  echo "▶ X3 echo (WASI P1)"
+  echo "▶ X3 echo (WASI P2)"
   A=$(call "$CONTRACT_ID" request_execution \
-    "$(wasm_args a42ad9cac53669204ab431a52ba1d7314ca8909301106f7cbe64f91e4bf8da1e wasm32-wasip1 'Hello, NEARverse!' '' Text)" '0.1 NEAR')
+    "$(wasm_args 8477a97944ef3c8d97513584761baadf2e436190e762edbf0c3ce4c288a22fdb wasm32-wasip2 'Hello, NEARverse!' '' Text)" '0.1 NEAR')
   [[ "$A" == *"$CALLER said \\\"Hello, NEARverse!\\\" at block "* ]] \
     && pass "X3 the echo names $CALLER and the input" || fail "X3 the echo reads: $(head -c 200 <<<"$A")"
 fi

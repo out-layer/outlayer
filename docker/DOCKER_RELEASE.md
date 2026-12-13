@@ -21,9 +21,14 @@ workflow treats every `v*` tag the same.
 ## What happens on tag push
 
 1. GitHub Actions builds `docker/Dockerfile.worker-phala` and
-   `docker/Dockerfile.keystore-phala` for linux/amd64
-2. Pushes them to Docker Hub as `outlayer/near-outlayer-worker` and
-   `outlayer/near-outlayer-keystore`, tagged with the git tag and `latest`
+   `docker/Dockerfile.keystore-phala` for linux/amd64; the worker build reads
+   Defuse's runtime crates with the `UPSTREAM_DEPLOY_KEY` repository secret
+   (a read-only deploy key of the runtime repository, see
+   [README.md](README.md#building))
+2. Pushes them to Docker Hub as `outlayer/near-outlayer-worker-tee` (a
+   private repository: the worker binary carries Defuse's runtime, which is
+   never in a public registry) and `outlayer/near-outlayer-keystore` (public),
+   tagged with the git tag and `latest`
 3. Creates a Sigstore attestation for each digest and pushes it to the registry
 4. Creates a GitHub Release whose body lists both digests and the verify command
 
@@ -33,10 +38,14 @@ run, so a release never names a digest it did not build.
 ## Verifying images
 
 ```bash
-gh attestation verify oci://docker.io/outlayer/near-outlayer-worker@sha256:<digest> -R out-layer/outlayer
+gh attestation verify oci://docker.io/outlayer/near-outlayer-worker-tee@sha256:<digest> -R out-layer/outlayer
 ```
 
-Images up to and including `v0.1.58` are attested under the `fastnear`
+`gh` reads the private worker image with the local Docker login: log in first
+with a token that has read access to it. The Sigstore entry itself is public.
+
+Worker releases in the public `outlayer/near-outlayer-worker` stay where they
+are. Images up to and including `v0.1.58` are attested under the `fastnear`
 GitHub organization, so `-R out-layer/outlayer` finds no attestation for them:
 
 ```bash
@@ -55,7 +64,10 @@ reads the digest from the GitHub release of `v<ver>` (`--digest` overrides
 the lookup), checks its attestation (`-R out-layer/outlayer`, then `--owner
 fastnear`) and deploys the CVM with that digest in its compose
 (`deploy/self-hosted-tdx/<component>/docker-compose.yaml`,
-`image: docker.io/outlayer/near-outlayer-<component>@sha256:…`). An
+`image: docker.io/outlayer/near-outlayer-worker-tee@sha256:…` or
+`docker.io/outlayer/near-outlayer-keystore@sha256:…`). The worker CVM pulls its
+private image with the read-only token in its encrypted env
+(`DSTACK_DOCKER_USERNAME`, `DSTACK_DOCKER_PASSWORD`). An
 attestation that does not verify is printed as `NOT verified` and the deploy
 continues: read that line before approving the measurements.
 
@@ -78,3 +90,4 @@ digests from GitHub releases and will not find them.
 
 **Secrets** (Settings > Secrets > Actions):
 - `DOCKERHUB_TOKEN`: Docker Hub access token with Read & Write permissions
+  (it pushes to the private `near-outlayer-worker-tee` too)

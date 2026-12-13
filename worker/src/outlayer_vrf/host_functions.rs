@@ -200,7 +200,8 @@ pub fn add_vrf_to_linker<T: Send + 'static>(
     linker: &mut Linker<T>,
     get_state: fn(&mut T) -> &mut VrfHostState,
 ) -> Result<()> {
-    near::vrf::api::add_to_linker::<T, wasmtime::component::HasSelf<VrfHostState>>(linker, get_state)
+    near::vrf::api::add_to_linker::<T, wasmtime::component::HasSelf<VrfHostState>>(linker, get_state)?;
+    Ok(())
 }
 
 #[cfg(test)]

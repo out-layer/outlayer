@@ -106,7 +106,7 @@ if [ -z "$DEPLOY_VERSION" ]; then
     echo -e "${RED}Error: --version is required (e.g. --version 0.1.42)${NC}"
     echo "  The digest is resolved from the GitHub release and verified via Sigstore."
     echo "  Verify independently with:"
-    echo "    gh attestation verify oci://docker.io/${DOCKERHUB_ORG}/near-outlayer-${COMPONENT}@<digest> -R out-layer/outlayer   (releases <= v0.1.58: --owner fastnear)"
+    echo "    gh attestation verify oci://docker.io/${DOCKERHUB_ORG}/$([ "$COMPONENT" = worker ] && echo near-outlayer-worker-tee || echo near-outlayer-keystore)@<digest> -R out-layer/outlayer   (releases <= v0.1.58: --owner fastnear)"
     exit 1
 fi
 
@@ -162,7 +162,7 @@ if [ -n "$DEPLOY_VERSION" ]; then
     echo -e "${YELLOW}[1/7] Fetching digest for version $DEPLOY_VERSION from GitHub...${NC}"
 
     if [ "$COMPONENT" = "worker" ]; then
-        IMAGE_NAME="${DOCKERHUB_ORG}/near-outlayer-worker"
+        IMAGE_NAME="${DOCKERHUB_ORG}/near-outlayer-worker-tee"
     else
         IMAGE_NAME="${DOCKERHUB_ORG}/near-outlayer-keystore"
     fi

@@ -8,11 +8,11 @@ This guide explains how to create WASM modules that work with NEAR OutLayer plat
 
 | Type | Target | Build Command | rust-toolchain.toml? | Purpose |
 |------|--------|---------------|---------------------|---------|
-| **WASI Module** | `wasm32-wasip1` or `wasm32-wasip2` | `cargo build --target wasm32-wasip1 --release` | ❌ No | Off-chain computation |
+| **WASI Component** | `wasm32-wasip2` | `cargo build --target wasm32-wasip2 --release` | ❌ No | Off-chain computation |
 | **NEAR Contract** | `wasm32-unknown-unknown` | `cargo near build` | ✅ **YES** (1.85.0) | On-chain smart contract |
 
 **NEVER use `cargo build --target wasm32-unknown-unknown` for WASI modules!**
-**NEVER use `cargo build --target wasm32-wasip1` for NEAR contracts!**
+**NEVER use `cargo build --target wasm32-wasip2` for NEAR contracts!**
 
 ### For NEAR Smart Contracts (on-chain):
 ```bash
@@ -36,10 +36,10 @@ channel = "1.85.0"
 - WASI modules **don't need** this file (work with any recent Rust)
 - Always copy rust-toolchain.toml from working NEAR contract examples
 
-### For WASI Modules (off-chain OutLayer):
+### For WASI Components (off-chain OutLayer):
 ```bash
-# ✅ CORRECT - Use wasip1 or wasip2
-cargo build --target wasm32-wasip1 --release
+# ✅ CORRECT - Use wasip2
+cargo build --target wasm32-wasip2 --release
 
 # ❌ WRONG - DO NOT use wasm32-unknown-unknown
 cargo build --target wasm32-unknown-unknown --release
@@ -48,29 +48,33 @@ cargo build --target wasm32-unknown-unknown --release
 ## Table of Contents
 
 1. [Overview](#overview)
-2. [WASI Preview 1 vs Preview 2](#wasi-preview-1-vs-preview-2)
-3. [Quick Start: WASI P1](#quick-start-wasi-p1)
-4. [Quick Start: WASI P2](#quick-start-wasi-p2)
-5. [Input/Output Format](#inputoutput-format)
-6. [OutLayer SDK](#outlayer-sdk)
-7. [Host Interfaces](#host-interfaces)
-8. [Important Requirements](#important-requirements)
-9. [Testing Your Module](#testing-your-module)
-10. [Common Pitfalls](#common-pitfalls)
-11. [Examples](#examples)
+2. [Quick Start](#quick-start)
+3. [Quick Start: HTTP](#quick-start-http)
+4. [Input/Output Format](#inputoutput-format)
+5. [OutLayer SDK](#outlayer-sdk)
+6. [Host Interfaces](#host-interfaces)
+7. [Important Requirements](#important-requirements)
+8. [Testing Your Module](#testing-your-module)
+9. [Common Pitfalls](#common-pitfalls)
+10. [Examples](#examples)
 
 ## Overview
 
-NEAR OutLayer executes WASM modules off-chain with the wasmtime runtime (28), inside Intel TDX workers. Your code runs in a sandboxed environment with:
+NEAR OutLayer executes WASI Preview 2 components (`wasm32-wasip2`) off-chain with the wasmtime runtime (28), inside Intel TDX workers. Your code runs in a sandboxed environment with:
 - **Stdin** for input data (JSON)
 - **Stdout** for output data (JSON); stderr becomes the error message of a failed run
 - **WASI** for system interfaces (random, clocks, environment variables)
 - **Fuel metering** for instruction counting
 - **Resource limits** (memory, time, instructions)
 
-What a run does NOT have: files (no directory is preopened, on P1 or P2 — keep
-data in memory) and raw sockets (TCP, UDP and name lookups are refused; the only
-way out is `wasi:http` on P2).
+What a run does NOT have: files (no directory is preopened — keep data in
+memory) and raw sockets (TCP, UDP and name lookups are refused; the only way out
+is `wasi:http`).
+
+A binary that is not a `wasm32-wasip2` component is refused before it runs,
+and nothing is charged: `Not supported: the binary is not a WASI Preview 2
+component. OutLayer runs wasm32-wasip2 components only.` A request without a
+`build_target` is built and run as `wasm32-wasip2`.
 
 The limits a request may ask for, enforced by the contract (`get_max_limits`)
 and the worker:
@@ -88,40 +92,7 @@ requests each exceed their per-request timeout — 30 seconds, or the
 (`CONNECTOR_MANIFEST.md`), never past the run's end; either is charged for
 the instructions and time it consumed.
 
-## WASI Preview 1 vs Preview 2
-
-### WASI Preview 1 (P1)
-- **Target**: `wasm32-wasip1` or `wasm32-wasi`
-- **Format**: Binary with `main()` function
-- **Use case**: Simple computations, random numbers, basic I/O
-- **Features**: Core WASI functions (random, stdio, environment)
-- **Size**: Smaller binaries (~100-200KB)
-- **Example**: [random-example](./random-example/)
-
-### WASI Preview 2 (P2)
-- **Target**: `wasm32-wasip2`
-- **Format**: Component model with typed interfaces
-- **Use case**: HTTP requests, complex I/O, modern features
-- **Features**: HTTP client and the OutLayer host interfaces (see [Host Interfaces](#host-interfaces)). No files and no raw sockets: keep a run's data in memory
-- **Size**: Larger binaries (~500KB-1MB)
-- **Example**: [ai-example](./ai-example/)
-
-### Which to Choose?
-
-| Feature | WASI P1 | WASI P2 |
-|---------|---------|---------|
-| HTTP requests | ❌ | ✅ |
-| JSON processing | ✅ | ✅ |
-| Random numbers | ✅ | ✅ |
-| OutLayer host interfaces (RPC, storage, wallet, keys…) | ❌ | ✅ |
-| File I/O | ❌ | ❌ |
-| Binary size | 🟢 Small | 🟡 Larger |
-| Compilation speed | 🟢 Fast | 🟡 Slower |
-| Stability | 🟢 Stable | 🟡 Newer |
-
-**Rule of thumb**: Use P1 unless you need HTTP or advanced I/O.
-
-## Quick Start: WASI P1
+## Quick Start
 
 ### 1. Create Binary Project
 
@@ -195,24 +166,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```bash
 # Add target
-rustup target add wasm32-wasip1
+rustup target add wasm32-wasip2
 
 # Build
-cargo build --target wasm32-wasip1 --release
+cargo build --target wasm32-wasip2 --release
 
-# Output: target/wasm32-wasip1/release/my-wasi-app.wasm
+# Output: target/wasm32-wasip2/release/my-wasi-app.wasm
 ```
 
 ### 5. Test Locally
 
 ```bash
 # Test with wasmtime
-echo '{"name":"World"}' | wasmtime target/wasm32-wasip1/release/my-wasi-app.wasm
+echo '{"name":"World"}' | wasmtime target/wasm32-wasip2/release/my-wasi-app.wasm
 
 # Expected: {"greeting":"Hello, World!"}
 ```
 
-## Quick Start: WASI P2
+## Quick Start: HTTP
 
 ### 1. Create Component Project
 
@@ -354,7 +325,7 @@ fn main() {
 
 ## OutLayer SDK
 
-The `outlayer` crate provides access to OutLayer-specific features for WASI P2 modules.
+The `outlayer` crate provides access to OutLayer-specific features for components.
 
 ### Installation
 
@@ -502,9 +473,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Host Interfaces
 
-A WASI P2 component reaches the platform through host interfaces declared in
+A component reaches the platform through host interfaces declared in
 `worker/wit/`. The worker links an interface only when the component imports
-it; a P1 module gets none of them. Each published version is a frozen ABI
+it. Each published version is a frozen ABI
 (`worker/wit/README.md`).
 
 | Interface | What it gives | Condition |
@@ -532,7 +503,7 @@ connector.
 #### For WASI Applications
 
 **✅ CORRECT**: Copy `Cargo.toml` from existing working examples:
-- [random-example/Cargo.toml](./random-example/Cargo.toml) - WASI P1 template
+- [random-example/Cargo.toml](./random-example/Cargo.toml) - WASI P2 template
 - [ai-example/Cargo.toml](./ai-example/Cargo.toml) - WASI P2 template
 - [oracle-example/Cargo.toml](./oracle-example/Cargo.toml) - WASI P2 with HTTP
 - [wallet-probe/Cargo.toml](./wallet-probe/Cargo.toml) - WASI P2 importing a host interface with `wit-bindgen = "0.36"`
@@ -545,10 +516,10 @@ serde_json = "1.0"
 rand = "0.8"
 getrandom = { version = "0.2", features = ["custom"] }
 
-# For WASI P2 (HTTP support):
+# HTTP support:
 wasi-http-client = "0.2"
 
-# OutLayer SDK (persistent storage, env access) - WASI P2 only:
+# OutLayer SDK (persistent storage, env access):
 outlayer = "0.2"
 
 # Host interfaces the SDK does not wrap (RPC, wallet, payment):
@@ -583,22 +554,19 @@ cargo update  # Can break working builds!
 **THIS IS THE #1 MISTAKE!**
 
 ```bash
-# ❌ CRITICAL ERROR: Using wrong target for WASI modules
+# ❌ CRITICAL ERROR: Using wrong target for WASI components
 cargo build --target wasm32-unknown-unknown --release
-# This produces NEAR contract WASM, NOT WASI module!
+# This produces NEAR contract WASM, NOT a WASI component!
 # It will NOT work with OutLayer worker!
 
-# ✅ CORRECT: Use wasip1 for WASI modules
-cargo build --target wasm32-wasip1 --release
-
-# ✅ CORRECT: Use wasip2 for WASI modules with HTTP
+# ✅ CORRECT: Use wasip2 for WASI components
 cargo build --target wasm32-wasip2 --release
 ```
 
 **Why this matters:**
 - `wasm32-unknown-unknown` = NEAR contracts (on-chain, no WASI)
-- `wasm32-wasip1/wasip2` = OutLayer modules (off-chain, with WASI)
-- Using wrong target produces incompatible WASM that will fail at runtime
+- `wasm32-wasip2` = OutLayer components (off-chain, with WASI)
+- Any other target produces a binary the worker refuses before it runs
 
 **For NEAR contracts (different from WASI modules!):**
 ```bash
@@ -612,7 +580,7 @@ cargo build --target wasm32-unknown-unknown --release
 **See the difference?**
 | What you're building | Target | Build command |
 |---------------------|--------|---------------|
-| **WASI Module** (OutLayer) | `wasm32-wasip1` | `cargo build --target wasm32-wasip1 --release` |
+| **WASI Component** (OutLayer) | `wasm32-wasip2` | `cargo build --target wasm32-wasip2 --release` |
 | **NEAR Contract** (on-chain) | `wasm32-unknown-unknown` | `cargo near build` |
 
 **NEAR Contract Setup Checklist:**
@@ -953,8 +921,8 @@ pays gas to read: return a digest or a reference for anything large.
 ```rust
 // ✅ Safe dependencies
 serde, serde_json          // JSON processing
-rand                       // Random numbers (P1 & P2)
-wasi-http-client          // HTTP requests (P2 only)
+rand                       // Random numbers
+wasi-http-client          // HTTP requests
 
 // ⚠️ Avoid these
 tokio                      // Async runtime (not needed in WASM)
@@ -1009,7 +977,7 @@ io::stdout().flush()?; // ← Add this!
 **Problem**: Wrong target or missing `main()`
 
 **Solution**:
-- Use `wasm32-wasip1` or `wasm32-wasip2` target
+- Use the `wasm32-wasip2` target
 - Ensure you have `fn main()` function
 
 ### 4. "Failed to parse output as JSON" on an HTTPS call
@@ -1025,11 +993,16 @@ answer was printed (a log line, a banner)
 
 **Solution**: Use optional dependencies with features (see ai-example example)
 
-### 6. HTTP requests fail
+### 6. "Not supported: the binary is not a WASI Preview 2 component"
 
-**Problem**: Using WASI P1 instead of P2
+**Problem**: The binary was built for a target other than `wasm32-wasip2`: the
+worker refuses it before it runs, with `Not supported: the binary is not a WASI
+Preview 2 component. OutLayer runs wasm32-wasip2 components only.` A `build_target` other than `wasm32-wasip2` is
+refused with `Build target <t> is not supported: OutLayer runs wasm32-wasip2
+components only.`
 
-**Solution**: Use `wasm32-wasip2` target and `wasi-http-client` crate
+**Solution**: Build with `--target wasm32-wasip2` and deploy with
+`--target wasm32-wasip2`
 
 ### 7. Popup window blocked in browser
 
@@ -1146,10 +1119,9 @@ A module may print its own envelope — `private-dao-example`'s prints
 
 ### Complete Working Examples
 
-1. **[random-example](./random-example/)** - WASI P1
+1. **[random-example](./random-example/)** - WASI P2
    - Random number generation
    - JSON input/output
-   - ~111KB binary
 
 2. **[ai-example](./ai-example/)** - WASI P2
    - HTTP POST requests
@@ -1220,8 +1192,8 @@ strip = true
 
 **Build & Test**:
 ```bash
-cargo build --target wasm32-wasip1 --release
-echo '{"value":21}' | wasmtime target/wasm32-wasip1/release/example.wasm
+cargo build --target wasm32-wasip2 --release
+echo '{"value":21}' | wasmtime target/wasm32-wasip2/release/example.wasm
 # Output: {"result":42}
 ```
 
@@ -1232,10 +1204,10 @@ and register it as a project version. The worker refuses a file whose bytes do
 not match the hash.
 
 ```bash
-cargo build --target wasm32-wasip1 --release
-outlayer upload target/wasm32-wasip1/release/example.wasm
+cargo build --target wasm32-wasip2 --release
+outlayer upload target/wasm32-wasip2/release/example.wasm
 # prints SHA256 and: FastFS URL: https://test.fastfs.io/your.testnet/outlayer.testnet/<sha256>.wasm
-outlayer deploy example <FastFS URL> --target wasm32-wasip1   # creates the project or adds a version, activates it
+outlayer deploy example <FastFS URL> --target wasm32-wasip2   # creates the project or adds a version, activates it
 ```
 
 Any https URL works for `outlayer deploy`; FastFS is the default. On the

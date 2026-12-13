@@ -353,8 +353,6 @@ are dropped with it. The master never leaves the keystore.
 
 **Refused before the code runs:**
 
-* a WASI P1 module that declares keys — only a P2 component imports host
-  interfaces;
 * more than 3 signing keys or 5 encryption keys, a `path` of the wrong shape
   or declared twice (under any type), an unknown field, a `type`, `bind` or `caller` outside the lists
   above;

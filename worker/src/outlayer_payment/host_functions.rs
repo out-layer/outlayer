@@ -44,13 +44,8 @@ impl PaymentHostState {
         }
     }
 
-    /// Get the current refund amount (call after execution completes)
-    pub fn get_refund_usd(&self) -> u64 {
-        self.state.lock().unwrap().refund_usd
-    }
-
-    /// Get shared state reference (for passing to other contexts)
-    #[allow(dead_code)]
+    /// The shared state, read after the run: the store that holds this one
+    /// is gone by then.
     pub fn get_state(&self) -> Arc<Mutex<PaymentState>> {
         self.state.clone()
     }
@@ -92,5 +87,6 @@ pub fn add_payment_to_linker<T: Send + 'static>(
     linker: &mut Linker<T>,
     get_state: fn(&mut T) -> &mut PaymentHostState,
 ) -> Result<()> {
-    near::payment::api::add_to_linker::<T, wasmtime::component::HasSelf<PaymentHostState>>(linker, get_state)
+    near::payment::api::add_to_linker::<T, wasmtime::component::HasSelf<PaymentHostState>>(linker, get_state)?;
+    Ok(())
 }

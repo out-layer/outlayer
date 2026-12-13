@@ -32,7 +32,7 @@ build_example() { # build_example <dir> <target>
     echo "✓ $1 built successfully"
 }
 
-build_example random-example wasm32-wasip1 || exit 1
+build_example random-example wasm32-wasip2 || exit 1
 build_example ai-example    wasm32-wasip2 || exit 1
 
 echo ""

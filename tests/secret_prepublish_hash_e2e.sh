@@ -57,7 +57,7 @@ CANARY="prepublish-canary-$$"
 # branch would build something else on the next run of this suite.
 SRC_REPO="${SRC_REPO:-https://github.com/out-layer/env-test-example}"
 SRC_COMMIT="${SRC_COMMIT:-74fb4db65ae5bcd7feb819b7cbb9dc969b6fcd65}"
-SRC_TARGET="${SRC_TARGET:-wasm32-wasip1}"
+SRC_TARGET="${SRC_TARGET:-wasm32-wasip2}"
 PROJECT_NAME="${PROJECT_NAME:-env-test-buildlock}"
 PROJECT="$PARENT/$PROJECT_NAME"
 

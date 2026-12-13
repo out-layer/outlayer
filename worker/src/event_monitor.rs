@@ -309,12 +309,12 @@ impl CodeSource {
             CodeSource::GitHub { github } => crate::api_client::CodeSource::GitHub {
                 repo: github.repo.clone(),
                 commit: github.commit.clone(),
-                build_target: github.build_target.clone().unwrap_or_else(|| "wasm32-wasi".to_string()),
+                build_target: github.build_target.clone().unwrap_or_else(|| crate::executor::BUILD_TARGET.to_string()),
             },
             CodeSource::WasmUrl { wasm_url } => crate::api_client::CodeSource::WasmUrl {
                 url: wasm_url.url.clone(),
                 hash: wasm_url.hash.clone(),
-                build_target: wasm_url.build_target.clone().unwrap_or_else(|| "wasm32-wasi".to_string()),
+                build_target: wasm_url.build_target.clone().unwrap_or_else(|| crate::executor::BUILD_TARGET.to_string()),
             },
         }
     }
@@ -2083,8 +2083,8 @@ impl EventMonitor {
                 info!("request_data secrets_ref: {:?}", request_data.secrets_ref);
 
                 if request_data.code_source.build_target().is_none() {
-                    request_data.code_source.set_build_target("wasm32-wasi".to_string());
-                    info!("⚠️  No build_target specified, defaulting to wasm32-wasi");
+                    request_data.code_source.set_build_target(crate::executor::BUILD_TARGET.to_string());
+                    info!("No build_target specified, defaulting to {}", crate::executor::BUILD_TARGET);
                 } else {
                     info!("📦 build_target specified: {}", request_data.code_source.build_target().unwrap());
                 }
@@ -3547,7 +3547,7 @@ mod tests {
         let other_code = || crate::api_client::CodeSource::GitHub {
             repo: "https://github.com/eve/app".into(),
             commit: "main".into(),
-            build_target: "wasm32-wasi".into(),
+            build_target: "wasm32-wasip2".into(),
         };
         let other_row = || crate::api_client::SecretsReference { profile: "default".into(), account_id: "bob.near".into() };
         let forgeries: Vec<(&str, Box<dyn Fn(&mut crate::api_client::ExecutionRequest)>)> = vec![

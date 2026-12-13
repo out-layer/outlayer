@@ -85,7 +85,8 @@ pub fn add_signing_keys_to_linker<T: Send + 'static>(
     linker: &mut Linker<T>,
     get_state: fn(&mut T) -> &mut SigningKeysHostState,
 ) -> Result<()> {
-    outlayer::signing_keys::api::add_to_linker::<T, wasmtime::component::HasSelf<SigningKeysHostState>>(linker, get_state)
+    outlayer::signing_keys::api::add_to_linker::<T, wasmtime::component::HasSelf<SigningKeysHostState>>(linker, get_state)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,34 +1,9 @@
-//! WASM executor with support for multiple WASI versions
+//! WASM executor: WASI Preview 2 components only.
 //!
-//! This module provides execution for different WASM formats:
-//! - WASI Preview 2 (P2): Modern component model with HTTP support
-//! - WASI Preview 1 (P1): Standard WASI modules
-//!
-//! ## Adding New Build Targets
-//!
-//! To add support for a new build target (e.g., wasm32-unknown-unknown):
-//!
-//! 1. Create a new module file: `src/executor/wasi_unknown.rs`
-//! 2. Implement the executor function with signature:
-//!    ```rust,ignore
-//!    pub async fn execute(
-//!        wasm_bytes: &[u8],
-//!        input_data: &[u8],
-//!        limits: &ResourceLimits,
-//!        env_vars: Option<HashMap<String, String>>,
-//!        ctx: Option<&ExecutionContext>,
-//!    ) -> Result<(Vec<u8>, u64)>
-//!    ```
-//! 3. Add module declaration: `mod wasi_unknown;`
-//! 4. Add detection logic in `execute_async()` to try loading the new format
-//! 5. Add unit tests in `tests/` directory
-//!
-//! ## Architecture
-//!
-//! The executor tries formats in order of priority:
-//! 1. WASI P2 component (most modern, has HTTP)
-//! 2. WASI P1 module (standard, widely compatible)
-//! 3. Return error if no format matches
+//! A run is a `wasm32-wasip2` component executed by `wasi_p2` on Defuse's
+//! runtime. Anything else — a WASI Preview 1 module (`wasm32-wasip1`,
+//! `wasm32-wasi`), a core module, bytes that are not wasm — is refused before
+//! it runs, with what to build instead ([`NOT_A_P2_COMPONENT`]).
 
 use anyhow::Result;
 use std::collections::HashMap;
@@ -42,11 +17,14 @@ use crate::outlayer_rpc::RpcProxy;
 use crate::outlayer_storage::client::StorageConfig;
 
 pub mod sandbox;
-mod wasi_p1;
 mod wasi_p2;
 #[cfg(test)]
-pub(crate) use wasi_p2::p2_engine_config;
+pub(crate) use wasi_p2::runtime as p2_runtime;
+mod guest_clock;
+mod guest_http;
+mod p2_host;
 mod pinned_http;
+mod run_stop;
 
 /// VRF configuration for host functions
 #[derive(Clone)]
@@ -63,10 +41,8 @@ pub struct VrfConfig {
 
 /// Outbound-network configuration for one execution (§C3).
 ///
-/// Only WASI P2 can make outbound HTTP at all — P1 has no `wasi-http` and no
-/// host function that reaches the network — so this is consumed by the P2
-/// executor alone. A P1 module needs no allowlist because it has nothing to
-/// allow.
+/// Consumed by the P2 executor's `wasi:http`, the guest's only way to the
+/// network.
 #[derive(Clone)]
 pub struct NetworkConfig {
     /// Domains the guest may reach, derived from the project's manifest at the
@@ -288,7 +264,7 @@ impl Executor {
     /// * `input_data` - Input data passed to WASM via stdin
     /// * `limits` - Resource limits for execution
     /// * `env_vars` - Environment variables (from secrets)
-    /// * `build_target` - Build target (wasm32-wasip1, wasm32-wasip2)
+    /// * `build_target` - Build target: `wasm32-wasip2`, the only one accepted
     /// * `response_format` - Output format (Bytes, Text, Json)
     /// * `storage_config` - Optional per-execution storage config (overrides context)
     /// * `vrf_config` - Optional per-execution VRF config (overrides context)
@@ -480,15 +456,8 @@ impl Executor {
         }
     }
 
-    /// Try to execute WASM with different formats
-    ///
-    /// If build_target is known, try that format first for performance.
-    /// Otherwise, try all formats in priority order.
-    ///
-    /// Priority order:
-    /// 1. WASI Preview 2 component (HTTP, modern features, RPC proxy)
-    /// 2. WASI Preview 1 module (standard WASI)
-    /// 3. Error if no format matches
+    /// Runs a WASI P2 component; refuses any other binary or build target
+    /// before anything is instantiated.
     ///
     /// Returns: (output_bytes, instructions, refund_usd)
     async fn execute_async(
@@ -547,95 +516,65 @@ impl Executor {
         // Get compiled cache from context
         let compiled_cache = effective_ctx.as_ref().and_then(|ctx| ctx.compiled_cache.clone());
 
-        // Optimize: if we know build_target, try appropriate executor first
         if let Some(target) = build_target {
-            tracing::debug!("🎯 Build target specified: {:?}", target);
-            match target {
-                "wasm32-wasip2" => {
-                    tracing::debug!("🔹 Trying WASI P2 executor (target: wasm32-wasip2)");
-                    // When target is known, return error directly (don't fallback to other formats)
-                    // Pass execution context (RPC proxy + storage) and compiled cache to P2 executor
-                    return wasi_p2::execute(
-                        wasm_bytes,
-                        wasm_content_sha256,
-                        compiled_cache.as_ref(),
-                        input_data,
-                        limits,
-                        env_vars,
-                        self.print_wasm_stderr,
-                        effective_ctx.as_ref(),
-                        keys,
-                        self.max_output_bytes,
-                    ).await;
-                }
-                "wasm32-wasip1" | "wasm32-wasi" => {
-                    tracing::debug!("🔹 Trying WASI P1 executor (target: {})", target);
-                    // When target is known, return error directly (don't fallback to other formats)
-                    // P1 does not support RPC proxy, storage, declared keys, or compiled cache
-                    // (no component model); a P1 run that declares keys is refused before here.
-                    return wasi_p1::execute(wasm_bytes, input_data, limits, env_vars, self.print_wasm_stderr, self.max_output_bytes).await;
-                }
-                _ => {
-                    tracing::debug!("⚠️ Unknown target '{}', fallback to auto-detection", target);
-                    // Unknown target, fallback to auto-detection below
-                }
-            }
-        } else {
-            tracing::debug!("🔍 No build target specified, auto-detecting format");
+            check_build_target(target)?;
         }
-
-        // Fallback: auto-detect format (for unknown targets or if specific executor failed)
-        // Try WASI P2 component first (with RPC proxy, storage, and compiled cache support).
-        // A binary that loaded and RAN is that format whatever became of the
-        // run: its failure (`sandbox::RunFailed`, with what it consumed) is the
-        // answer, not a reason to try the next format and lose it. Only a
-        // binary that is not this format falls through.
-        match wasi_p2::execute(
+        if !wasmparser::Parser::is_component(wasm_bytes) {
+            anyhow::bail!("{NOT_A_P2_COMPONENT}");
+        }
+        wasi_p2::execute(
             wasm_bytes,
             wasm_content_sha256,
             compiled_cache.as_ref(),
             input_data,
             limits,
-            env_vars.clone(),
+            env_vars,
             self.print_wasm_stderr,
             effective_ctx.as_ref(),
             keys,
             self.max_output_bytes,
-        ).await
-        {
-            Ok(result) => return Ok(result),
-            Err(e) if e.downcast_ref::<sandbox::RunFailed>().is_some() => return Err(e),
-            Err(_) => {}
-        }
-
-        // Try WASI P1 module (no RPC proxy, storage, or compiled cache)
-        match wasi_p1::execute(wasm_bytes, input_data, limits, env_vars.clone(), self.print_wasm_stderr, self.max_output_bytes).await {
-            Ok(result) => return Ok(result),
-            Err(e) if e.downcast_ref::<sandbox::RunFailed>().is_some() => return Err(e),
-            Err(_) => {}
-        }
-
-        // If nothing worked, return error
-        anyhow::bail!(
-            "Failed to load WASM binary: not a valid WASI P2 component or WASI P1 module.\n\
-             Build target: {:?}\n\
-             Supported formats:\n\
-             - WASI Preview 2 components (wasm32-wasip2)\n\
-             - WASI Preview 1 modules (wasm32-wasip1, wasm32-wasi)\n\
-             \n\
-             If you need to add support for a new target, see module documentation.",
-            build_target
         )
+        .await
     }
+}
+
+/// The one build target the worker compiles and runs.
+pub const BUILD_TARGET: &str = "wasm32-wasip2";
+
+/// What a binary that is not a WASI P2 component is told.
+pub const NOT_A_P2_COMPONENT: &str =
+    "Not supported: the binary is not a WASI Preview 2 component. OutLayer runs wasm32-wasip2 components only.";
+
+/// Refuses a build target other than [`BUILD_TARGET`], naming it.
+pub fn check_build_target(target: &str) -> Result<()> {
+    if target != BUILD_TARGET {
+        anyhow::bail!("Build target {target} is not supported: OutLayer runs wasm32-wasip2 components only.");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `(module (func (export "_start") unreachable))`: a P1 module whose
-    /// run traps at once.
-    const TRAPPING_P1: &[u8] = &[
+    /// A component whose `run` is the given core function body, returning
+    /// `i32` (0 = ok), with a core memory of `pages` pages.
+    fn component(pages: u32, body: &str) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(component
+                (core module $m
+                  (memory (export "memory") {pages})
+                  (func (export "run") (result i32) {body}))
+                (core instance $i (instantiate $m))
+                (func $run (result (result)) (canon lift (core func $i "run")))
+                (instance $iface (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.0" (instance $iface)))"#
+        ))
+        .expect("the test component assembles")
+    }
+
+    /// `(module (func (export "_start") unreachable))`: a WASI P1 module.
+    const P1_MODULE: &[u8] = &[
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
         0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
         0x03, 0x02, 0x01, 0x00, // one function of that type
@@ -643,25 +582,58 @@ mod tests {
         0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b, // body: unreachable, end
     ];
 
-    /// With no build target, a module that loaded and ran is answered with
-    /// its own failure — not with "not a valid binary", which would charge
-    /// nothing and name the wrong cause.
+    fn limits(memory_mb: u32) -> ResourceLimits {
+        ResourceLimits { max_instructions: 1_000_000_000, max_memory_mb: memory_mb, max_execution_seconds: 10 }
+    }
+
+    /// The refusal of a run, whether the executor answers it as an error or
+    /// as a failed result.
+    async fn refusal(executor: &Executor, wasm: &[u8], target: Option<&str>) -> String {
+        match run(executor, wasm, target, 16).await {
+            Ok(r) => {
+                assert!(!r.success, "refused");
+                assert_eq!(r.instructions, 0, "nothing ran");
+                r.error.unwrap_or_default()
+            }
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    async fn run(executor: &Executor, wasm: &[u8], target: Option<&str>, memory_mb: u32) -> anyhow::Result<ExecutionResult> {
+        executor
+            .execute(wasm, None, b"", &limits(memory_mb), None, target, &ResponseFormat::Bytes, None, None, None, None)
+            .await
+    }
+
+    /// A P1 module, or a P1 build target, is refused before it runs, and the
+    /// refusal names what to build instead.
     #[tokio::test]
-    async fn an_auto_detected_run_that_fails_keeps_its_failure() {
-        let executor = Executor::new(10_000_000, false);
-        let limits = ResourceLimits { max_instructions: 10_000_000, max_memory_mb: 16, max_execution_seconds: 5 };
-        let result = executor
-            .execute(TRAPPING_P1, None, b"{}", &limits, None, None, &ResponseFormat::Json, None, None, None, None)
-            .await;
-        let failure = match result {
+    async fn p1_is_refused_with_what_to_build_instead() {
+        let executor = Executor::new(1_000_000_000, false);
+        for target in [None, Some("wasm32-wasip2")] {
+            let error = refusal(&executor, P1_MODULE, target).await;
+            assert!(error.contains("wasm32-wasip2 components only"), "{error}");
+        }
+        let component = component(1, "(i32.const 0)");
+        for target in ["wasm32-wasip1", "wasm32-wasi"] {
+            let error = refusal(&executor, &component, Some(target)).await;
+            assert!(error.contains(&format!("Build target {target} is not supported")), "{error}");
+        }
+    }
+
+    /// A component that ran and failed is answered with its own failure.
+    #[tokio::test]
+    async fn a_run_that_fails_keeps_its_failure() {
+        let executor = Executor::new(1_000_000_000, false);
+        let failure = match run(&executor, &component(1, "unreachable"), None, 16).await {
             Ok(r) => {
                 assert!(!r.success, "a trap is a failure");
                 r.error.unwrap_or_default()
             }
             Err(e) => format!("{e:#}"),
         };
-        assert!(!failure.contains("Failed to load WASM binary"), "{failure}");
-        assert!(failure.contains("unreachable") || failure.contains("WASM execution failed"), "{failure}");
+        assert!(!failure.contains("not a WASI Preview 2 component"), "{failure}");
+        assert!(failure.contains("unreachable") || failure.contains("Trap"), "{failure}");
     }
 
     #[tokio::test]
@@ -671,91 +643,99 @@ mod tests {
         assert_eq!(executor.print_wasm_stderr, false);
     }
 
-    /// A P1 guest that burns about sixteen million instructions, grows its
-    /// memory from nothing 1 MiB at a time until the host refuses, then writes
-    /// its memory size in MiB as one byte to stdout and returns — so the bound
-    /// it met is read off its output, not inferred from words.
-    const GROWS_UNTIL_REFUSED: &str = r#"(module
-        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-        (memory (export "memory") 0)
-        (func (export "_start")
-            (local $i i32)
-            (loop $burn
-                (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                (br_if $burn (i32.lt_u (local.get $i) (i32.const 2000000))))
-            (loop $again
-                (br_if $again (i32.ne (memory.grow (i32.const 16)) (i32.const -1))))
-            ;; iovec at 0: buf = 8, len = 1; the byte at 8 is the size in MiB
-            (i32.store (i32.const 0) (i32.const 8))
-            (i32.store (i32.const 4) (i32.const 1))
-            (i32.store8 (i32.const 8) (i32.shr_u (memory.size) (i32.const 4)))
-            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)))))"#;
-
-    /// A P1 guest that writes 64 KiB to stdout over and over, stops at the
-    /// first write that fails, and returns — so what it managed to write is
-    /// its output.
-    const WRITES_UNTIL_REFUSED: &str = r#"(module
-        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-        (memory (export "memory") 2)
-        (func (export "_start")
-            ;; iovec at 0: buf = 16, len = 65536
-            (i32.store (i32.const 0) (i32.const 16))
-            (i32.store (i32.const 4) (i32.const 65536))
-            (block $done
-                (loop $again
-                    (br_if $done (i32.ne (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)) (i32.const 0)))
-                    (br $again)))))"#;
-
-    async fn run_p1(wat: &str, executor: &Executor, memory_mb: u32) -> ExecutionResult {
-        let bytes = wat::parse_str(wat).expect("the test module assembles");
-        let limits = ResourceLimits { max_instructions: 1_000_000_000, max_memory_mb: memory_mb, max_execution_seconds: 10 };
-        executor
-            .execute(&bytes, None, b"", &limits, None, Some("wasm32-wasip1"), &ResponseFormat::Bytes, None, None, None, None)
-            .await
-            .expect("the run answers with a result, not a transport error")
-    }
-
     /// `max_memory_mb` bounds the guest's linear memory: growth stops at
     /// exactly the bound, the refusal is the guest's to handle, and the run
-    /// reports every instruction it burned on the way.
+    /// reports every instruction it burned on the way. The guest burns about
+    /// sixteen million instructions, grows from nothing 1 MiB at a time until
+    /// refused, and succeeds only if it then holds exactly 16 MiB.
     #[tokio::test]
     async fn a_guest_is_refused_memory_at_its_limit_and_billed_for_its_work() {
         let executor = Executor::new(1_000_000_000, false).with_run_limits(16, 64, 1024 * 1024);
-        let result = run_p1(GROWS_UNTIL_REFUSED, &executor, 16).await;
-        assert!(result.success, "{:?}", result.error);
-        match result.output {
-            Some(ExecutionOutput::Bytes(bytes)) => assert_eq!(bytes, vec![16], "growth stopped at 16 MiB"),
-            other => panic!("expected one byte of output, got {other:?}"),
-        }
+        let guest = component(
+            0,
+            r#"(local $i i32)
+               (loop $burn
+                 (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                 (br_if $burn (i32.lt_u (local.get $i) (i32.const 2000000))))
+               (loop $again
+                 (br_if $again (i32.ne (memory.grow (i32.const 16)) (i32.const -1))))
+               (i32.ne (memory.size) (i32.const 256))"#,
+        );
+        let result = run(&executor, &guest, None, 16).await.expect("a result");
+        assert!(result.success, "growth stopped at 16 MiB: {:?}", result.error);
         assert!(result.instructions > 8_000_000, "the burn is billed: {}", result.instructions);
     }
 
     /// Below the floor the request's figure is not what is enforced: a guest
-    /// that asked for 16 MB and grows to about 40 MiB (one page, then forty 1 MiB
-    /// grows) keeps running under a 64 MB floor.
+    /// that asked for 16 MB and grows to about 40 MiB (one page, then forty
+    /// 1 MiB grows) keeps running under a 64 MB floor.
     #[tokio::test]
     async fn the_floor_is_the_least_a_run_is_given() {
-        let grows_40 = r#"(module
-            (memory (export "memory") 1)
-            (func (export "_start")
-                (local $i i32)
-                (loop $again
-                    (if (i32.eq (memory.grow (i32.const 16)) (i32.const -1)) (then unreachable))
-                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                    (br_if $again (i32.lt_u (local.get $i) (i32.const 40))))))"#;
         let executor = Executor::new(1_000_000_000, false).with_run_limits(64, 4096, 1024 * 1024);
-        let result = run_p1(grows_40, &executor, 16).await;
+        let guest = component(
+            1,
+            r#"(local $i i32)
+               (loop $again
+                 (if (i32.eq (memory.grow (i32.const 16)) (i32.const -1)) (then unreachable))
+                 (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                 (br_if $again (i32.lt_u (local.get $i) (i32.const 40))))
+               (i32.const 0)"#,
+        );
+        let result = run(&executor, &guest, None, 16).await.expect("a result");
         assert!(result.success, "{:?}", result.error);
     }
 
+    /// Writes 4 KiB to stdout over and over (`blocking-write-and-flush` takes
+    /// at most 4096 bytes), stops at the first write that fails, and succeeds.
+    const WRITES_UNTIL_REFUSED: &str = r#"(component
+        (import "wasi:io/error@0.2.0" (instance $error (export "error" (type (sub resource)))))
+        (alias export $error "error" (type $err))
+        (import "wasi:io/streams@0.2.0" (instance $streams
+          (alias outer 1 $err (type $e0))
+          (export "error" (type $error (eq $e0)))
+          (export "output-stream" (type $os (sub resource)))
+          (type $sev (variant (case "last-operation-failed" (own $error)) (case "closed")))
+          (export "stream-error" (type $se (eq $sev)))
+          (export "[method]output-stream.blocking-write-and-flush"
+            (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $se)))))))
+        (alias export $streams "output-stream" (type $out))
+        (import "wasi:cli/stdout@0.2.0" (instance $stdout
+          (alias outer 1 $out (type))
+          (export "output-stream" (type (eq 0)))
+          (export "get-stdout" (func (result (own 1))))))
+        (core module $libc (memory (export "memory") 1))
+        (core instance $libc (instantiate $libc))
+        (core func $get (canon lower (func $stdout "get-stdout")))
+        (core func $write (canon lower (func $streams "[method]output-stream.blocking-write-and-flush")
+          (memory (core memory $libc "memory"))))
+        (core instance $host (export "get" (func $get)) (export "write" (func $write)))
+        (core module $m
+          (import "libc" "memory" (memory 1))
+          (import "host" "get" (func $get (result i32)))
+          (import "host" "write" (func $write (param i32 i32 i32 i32)))
+          (func (export "run") (result i32)
+            (local $out i32)
+            (local.set $out (call $get))
+            (block $done
+              (loop $again
+                (call $write (local.get $out) (i32.const 64) (i32.const 4096) (i32.const 0))
+                (br_if $done (i32.ne (i32.load8_u (i32.const 0)) (i32.const 0)))
+                (br $again)))
+            (i32.const 0)))
+        (core instance $i (instantiate $m (with "libc" (instance $libc)) (with "host" (instance $host))))
+        (func $run (result (result)) (canon lift (core func $i "run")))
+        (instance $iface (export "run" (func $run)))
+        (export "wasi:cli/run@0.2.0" (instance $iface)))"#;
+
     /// stdout holds exactly `max_output_bytes`, whatever memory the run has:
-    /// the guest gets four 64 KiB writes into 256 KiB and the fifth fails.
-    /// Under a capacity tied to `max_memory_mb` (16 MiB here) it would write
-    /// far past 256 KiB.
+    /// the guest's writes fill 256 KiB and the next one fails. Under a
+    /// capacity tied to `max_memory_mb` (16 MiB here) it would write far past
+    /// 256 KiB.
     #[tokio::test]
     async fn stdout_holds_exactly_the_output_capacity() {
         let executor = Executor::new(1_000_000_000, false).with_run_limits(16, 64, 256 * 1024);
-        let result = run_p1(WRITES_UNTIL_REFUSED, &executor, 16).await;
+        let guest = wat::parse_str(WRITES_UNTIL_REFUSED).expect("the test component assembles");
+        let result = run(&executor, &guest, None, 16).await.expect("a result");
         assert!(result.success, "{:?}", result.error);
         match result.output {
             Some(ExecutionOutput::Bytes(bytes)) => assert_eq!(bytes.len(), 256 * 1024),
@@ -763,4 +743,3 @@ mod tests {
         }
     }
 }
-
