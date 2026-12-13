@@ -202,13 +202,22 @@ impl RunWithKeys<'_> {
 /// declared the contract's default of 128 MB and used more kept running while
 /// the limit was not enforced, and keeps running under it.
 pub const DEFAULT_MEMORY_FLOOR_MB: u32 = 1024;
-/// The most memory a run can be given: wasm32's own bound.
-pub const DEFAULT_MEMORY_CEILING_MB: u32 = 4096;
+/// The most memory a run can be given by default: wasm32's own bound.
+pub const DEFAULT_MEMORY_CEILING_MB: u32 = MAX_MEMORY_CEILING_MB;
+/// The highest memory ceiling there is: all of a 32-bit memory. The runtime is
+/// built with it, and a configured ceiling above it is refused at start.
+pub const MAX_MEMORY_CEILING_MB: u32 = 4096;
+
+/// Builds the WASI P2 runtime now, so a runtime that cannot be built stops the
+/// worker at start rather than inside its first job.
+pub fn init_runtime() {
+    wasi_p2::runtime();
+}
 /// The stdout capacity: a write past it fails. Set at what the coordinator
 /// accepts of a worker's answer (10 MiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 
-/// WASM executor supporting multiple WASI versions
+/// Runs WASI Preview 2 components under a job's limits
 pub struct Executor {
     /// Maximum instructions allowed per execution (default)
     _default_max_instructions: u64,
@@ -347,7 +356,6 @@ impl Executor {
 
         let start = Instant::now();
 
-        // Try to execute with different WASI versions
         let result = self.execute_async(wasm_bytes, wasm_content_sha256, input_data, limits, env_vars, build_target, storage_config, vrf_config, wallet_config, network_config, keys).await;
 
         let execution_time_ms = start.elapsed().as_millis() as u64;
@@ -417,7 +425,8 @@ impl Executor {
                 })
             }
             Err(e) => {
-                let error_str = e.to_string();
+                // The whole chain: what did not load or link is in the causes.
+                let error_str = format!("{e:#}");
                 info!("WASM execution failed ({} bytes of error)", error_str.len());
                 // Every failure leaves here as `Ok(success: false)`, so the type is read here, while
                 // it is still known: a guest that ran and failed is the guest's; a binary that did

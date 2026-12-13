@@ -4,7 +4,7 @@
 //! (`defuse-outlayer-vm-runner`, wasmtime 51): its engine, its linker of WASI
 //! I/O, `wasi:cli`, the wall clock and `wasi:random`, its fuel metering and its
 //! cancellation. The worker adds the rest through the runtime's embedder
-//! interface (`VmRuntime::with_imports`, `RunOptions`): the monotonic clock,
+//! interface (`VmRuntime::with_imports`, `ExecuteOptions`): the monotonic clock,
 //! `wasi:http`, `wasi:filesystem`, `wasi:sockets` and our host interfaces
 //! (`p2_host`), each run's environment, memory limit and data.
 //!
@@ -19,7 +19,7 @@ use wasmtime::component::Component as Compiled;
 
 use defuse_outlayer_vm_runner::host::{Context as HostContext, Host, primitives::AppId};
 use defuse_outlayer_vm_runner::http::HttpConfig;
-use defuse_outlayer_vm_runner::{Context, ExecuteError, RunOptions, StoreLimitsConfig, VmRuntime, WasiContext};
+use defuse_outlayer_vm_runner::{Context, ExecuteError, ExecuteOptions, StoreLimitsConfig, VmRuntime, WasiContext};
 
 use crate::api_client::ResourceLimits;
 use crate::compiled_cache::{CompiledCache, ContentKey};
@@ -39,9 +39,9 @@ use super::run_stop::{RunStop, StopReason};
 use super::ExecutionContext;
 
 /// The runtime's linear-memory ceiling: all of a 32-bit memory. A run's own
-/// limit (`max_memory_mb`, held between the executor's floor and ceiling) is
-/// given per run and is always below it.
-const MEMORY_CEILING_BYTES: usize = 4 << 30;
+/// limit (`max_memory_mb`, held between the executor's floor and ceiling, at
+/// most 4096 MB) is given per run and never above it.
+const MEMORY_CEILING_BYTES: usize = (super::MAX_MEMORY_CEILING_MB as usize) << 20;
 
 /// Bytes a guest may hand the host in one call. wasmtime's own default: a
 /// guest writes its whole output, or a large storage value, in one call.
@@ -54,22 +54,35 @@ const HOSTCALL_FUEL_BYTES: usize = 128 << 20;
 ///   memory limit on its own. The fused adapter between two components with
 ///   their own memories needs multi-memory, which the runtime turns on above
 ///   one memory.
-/// * Tables and their elements as wasmtime allows by default and as the
-///   worker has always run them: Rust guests declare their tables fixed; a
-///   hand-built module that grows one is bounded at a million elements.
-/// * Host objects (streams, pollables, HTTP headers and bodies, files) as
-///   wasmtime's own default.
+/// * Tables: 16 of 20,000 elements each. Tables live in host memory, outside
+///   the run's memory limit. Every deployed component (both networks,
+///   measured) has at most 2 tables of at most 9,185 elements.
+/// * Host objects (streams, pollables, HTTP headers and bodies, files):
+///   16,384 alive at once.
 /// * A growth past a limit is REFUSED as the wasm spec has it — `memory.grow`
-///   answers -1 and the guest's allocator fails in its own words — never
-///   trapped: a trap raised inside the growth comes before the run's fuel is
-///   written back, and the run would report no instructions at all.
+///   returns -1 and the guest's allocator fails in its own words — never
+///   trapped.
 pub(crate) const STORE_LIMITS: StoreLimitsConfig = StoreLimitsConfig {
     memories: 2,
-    tables: 10_000,
-    table_elements: 1_000_000,
-    resources: 1_000_000,
+    tables: 16,
+    table_elements: 20_000,
+    resources: 16_384,
     trap_on_grow_failure: false,
 };
+
+/// Whether a run that ended in `trap` (the runtime's text for it) is charged
+/// its whole instruction limit rather than the count it reports. Compiled
+/// code writes the run's fuel back to the store at calls, returns,
+/// `unreachable` and the out-of-fuel check, not at a faulting instruction: a
+/// run ended by any other wasm trap (a division by zero, an out-of-bounds
+/// access, an exhausted stack) reports the count of an earlier point, as low
+/// as zero. A guest's own failure (a panic, which is `unreachable`; an exit
+/// code; `run` returning an error) and a host function's error are counted.
+fn charged_whole_limit(trap: &str) -> bool {
+    trap.starts_with("wasm trap: ")
+        && trap != wasmtime::Trap::UnreachableCodeReached.to_string()
+        && trap != wasmtime::Trap::OutOfFuel.to_string()
+}
 
 /// The process's P2 runtime, built on first use.
 pub(crate) fn runtime() -> &'static VmRuntime {
@@ -235,8 +248,11 @@ pub async fn execute(
         e
     }).context("Failed to instantiate component")?;
 
+    // Each service's client is built only for a component that imports it:
+    // a client is a thread, a runtime and a TLS setup.
+    let rpc_available = exec_ctx.and_then(|ctx| ctx.outlayer_rpc.as_ref()).is_some();
     let rpc = match exec_ctx.and_then(|ctx| ctx.outlayer_rpc.as_ref()) {
-        Some(outlayer_rpc) => {
+        Some(outlayer_rpc) if imports_any("near:rpc/api") => {
             debug!("NEAR RPC host functions available");
             let proxy = crate::outlayer_rpc::host_functions_sync::RpcProxy::new(
                 outlayer_rpc.get_rpc_url(),
@@ -246,14 +262,14 @@ pub async fn execute(
             )?;
             Some(RpcHostState::new(proxy))
         }
-        None => None,
+        _ => None,
     };
 
     let storage = match exec_ctx.and_then(|ctx| ctx.storage_config.as_ref()) {
-        Some(storage_config) => Some(StorageHostState::from_client(
+        Some(storage_config) if imports_any("near:storage/api") => Some(StorageHostState::from_client(
             StorageClient::new(storage_config.clone()).context("Failed to create storage client")?,
         )),
-        None => None,
+        _ => None,
     };
 
     // A component that imports the payment interface gets it even with
@@ -307,7 +323,7 @@ pub async fn execute(
     let tasks = imports_any("outlayer:tasks/api").then(|| TasksHostState::new(tasks_run));
 
     let mut env: Vec<(String, String)> = env_vars.into_iter().flatten().collect();
-    if rpc.is_some() {
+    if rpc_available {
         env.push(("NEAR_RPC_PROXY_AVAILABLE".to_string(), "1".to_string()));
     }
 
@@ -383,43 +399,51 @@ pub async fn execute(
         fuel: limits.max_instructions,
         cancel,
     };
-    let options = RunOptions {
+    let options = ExecuteOptions {
         ext: Some(Box::new(run)),
         memory_limit: Some(limits.max_memory_mb as usize * 1024 * 1024),
     };
 
     // The run's time limit: at the deadline the run is cancelled — wasm traps
-    // at its next epoch check, a sleep or an HTTP wait ends.
-    let _time_limit = stop.after(time_limit);
+    // at its next epoch check, a sleep or an HTTP wait ends. Ended as soon as
+    // the run returns, so a run that returned in time is never judged by it.
+    let time_limit_timer = stop.after(time_limit)?;
 
     debug!("Running wasi:cli/run");
     // A bound past the time limit, for a host call that does not watch the
-    // cancellation: dropping the run ends it. Two seconds after the deadline,
-    // so it fires only where cancellation could not; the run's fuel is then
-    // unknown and the whole limit is charged.
-    let outcome = match tokio::time::timeout(
+    // cancellation: dropping the run ends it once that call returns. Two
+    // seconds after the deadline, so it fires only where cancellation could
+    // not; the run's fuel is then unknown and the whole limit is charged.
+    let executed = tokio::time::timeout(
         time_limit + std::time::Duration::from_secs(2),
         runtime.execute_with(ctx, &component, options),
     )
-    .await
-    {
+    .await;
+    drop(time_limit_timer);
+    let outcome = match executed {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(ExecuteError::Instantiate(e))) => {
+            // Instantiation runs the guest's `start` functions under the run's
+            // fuel and time limit; a store that fails there is dropped with
+            // its fuel. Stopped there: a penalty, as anywhere else. Trapped
+            // there: guest code ran for an unknown count, and the run is
+            // charged its whole limit. Otherwise nothing of the guest ran.
+            if let Some(reason) = stop.reason() {
+                return Err(penalty(reason, timeout_secs, &http_timeouts, limits.max_instructions));
+            }
             tracing::error!("Failed to instantiate component: {:#}", e);
+            if e.chain().any(|cause| cause.is::<wasmtime::Trap>()) {
+                return Err(super::sandbox::RunFailed {
+                    message: format!("Failed to instantiate component: {e:#}"),
+                    instructions: limits.max_instructions,
+                    penalty: false,
+                }
+                .into());
+            }
             return Err(e.context("Failed to instantiate component"));
         }
         Ok(Err(e)) => return Err(anyhow::Error::new(e).context("Failed to start the component")),
-        Err(_) => {
-            return Err(super::sandbox::RunFailed {
-                message: format!(
-                    "WASM execution timed out after {timeout_secs} seconds (penalty). \
-                     Full execution cost is charged with no refund"
-                ),
-                instructions: limits.max_instructions,
-                penalty: true,
-            }
-            .into());
-        }
+        Err(_) => return Err(penalty(StopReason::TimeLimit, timeout_secs, &http_timeouts, limits.max_instructions)),
     };
 
     // A run stopped early traps inside the runtime's epoch check, before its
@@ -440,33 +464,11 @@ pub async fn execute(
         tracing::info!("📝 WASM stderr output:\n{}", String::from_utf8_lossy(&stderr_contents));
     }
 
-    if stop.reason() == Some(StopReason::HttpTimeouts) {
-        let http_timeouts = http_timeouts.load(std::sync::atomic::Ordering::Relaxed);
-        debug_assert!(http_timeouts >= HTTP_TIMEOUT_ABORT_THRESHOLD);
-        return Err(super::sandbox::RunFailed {
-            message: format!(
-                "Execution terminated: {http_timeouts} HTTP requests exceeded their timeout (penalty). \
-                 Full execution cost is charged with no refund"
-            ),
-            instructions: limits.max_instructions,
-            penalty: true,
-        }
-        .into());
-    }
-
-    // A run stopped at its time limit is a timeout whatever it returned: a
-    // guest woken from a sleep by the stop may still return before wasm
-    // traps, with a sleep cut short.
-    if stop.reason() == Some(StopReason::TimeLimit) {
-        return Err(super::sandbox::RunFailed {
-            message: format!(
-                "WASM execution timed out after {timeout_secs} seconds (penalty). \
-                 Full execution cost is charged with no refund"
-            ),
-            instructions: limits.max_instructions,
-            penalty: true,
-        }
-        .into());
+    // A stopped run is a penalty whatever it returned: a guest woken from a
+    // sleep by the stop may still return before wasm traps, with a sleep cut
+    // short.
+    if let Some(reason) = stop.reason() {
+        return Err(penalty(reason, timeout_secs, &http_timeouts, limits.max_instructions));
     }
 
     let Some(trap) = outcome.error else {
@@ -474,13 +476,46 @@ pub async fn execute(
         return Ok((stdout.contents().to_vec(), fuel_consumed, refund_usd));
     };
 
-    let message = if stderr_contents.is_empty() {
-        format!("Component execution failed: {trap}")
-    } else {
-        format!("{}\nTrap: {trap}", String::from_utf8_lossy(&stderr_contents))
+    // `run` returning its error is the guest's own answer, told by its stderr;
+    // a trap or an exit code is named.
+    let returned_error = trap == RUN_RETURNED_ERROR;
+    let stderr_text = String::from_utf8_lossy(&stderr_contents);
+    let message = match (stderr_contents.is_empty(), returned_error) {
+        (true, true) => "Component exited with error".to_string(),
+        (true, false) => format!("Component execution failed: {trap}"),
+        (false, true) => stderr_text.into_owned(),
+        (false, false) => format!("{stderr_text}\nTrap: {trap}"),
     };
     debug!("Component execution failed: {}", message);
-    Err(super::sandbox::RunFailed { message, instructions: fuel_consumed, penalty: false }.into())
+    let instructions = if charged_whole_limit(&trap) { limits.max_instructions } else { fuel_consumed };
+    Err(super::sandbox::RunFailed { message, instructions, penalty: false }.into())
+}
+
+/// The runtime's text for a run whose `wasi:cli/run` returned `Err`.
+const RUN_RETURNED_ERROR: &str = "wasm component failed";
+
+/// The failure of a run stopped for `reason`: the whole compute limit, no refund.
+fn penalty(
+    reason: StopReason,
+    timeout_secs: u64,
+    http_timeouts: &std::sync::atomic::AtomicU32,
+    max_instructions: u64,
+) -> anyhow::Error {
+    let message = match reason {
+        StopReason::HttpTimeouts => {
+            let http_timeouts = http_timeouts.load(std::sync::atomic::Ordering::Relaxed);
+            debug_assert!(http_timeouts >= HTTP_TIMEOUT_ABORT_THRESHOLD);
+            format!(
+                "Execution terminated: {http_timeouts} HTTP requests exceeded their timeout (penalty). \
+                 Full execution cost is charged with no refund"
+            )
+        }
+        StopReason::TimeLimit => format!(
+            "WASM execution timed out after {timeout_secs} seconds (penalty). \
+             Full execution cost is charged with no refund"
+        ),
+    };
+    super::sandbox::RunFailed { message, instructions: max_instructions, penalty: true }.into()
 }
 
 #[cfg(test)]
@@ -802,5 +837,86 @@ mod run_tests {
         let composed = wat::parse_str(COMPOSED).expect("the test component assembles");
         run(&composed, &limits(5)).await.expect("two memories run");
         assert!(run(&memories(2), &limits(5)).await.is_err());
+    }
+
+    /// Two million loop iterations, about 16 million instructions.
+    const BURN: &str = r#"(local $i i32)
+        (loop $burn
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $burn (i32.lt_u (local.get $i) (i32.const 2000000))))"#;
+
+    fn failure(result: anyhow::Result<(Vec<u8>, u64, Option<u64>)>) -> RunFailed {
+        let error = result.expect_err("the run fails");
+        let failed = error.downcast_ref::<RunFailed>().unwrap_or_else(|| panic!("a run failure, not {error:#}"));
+        RunFailed { message: failed.message.clone(), instructions: failed.instructions, penalty: failed.penalty }
+    }
+
+    /// A panic (`unreachable`) writes the fuel back: the burn before it is
+    /// counted as it ran.
+    #[tokio::test]
+    async fn a_panic_is_charged_what_it_ran() {
+        let wasm = component(&format!(r#"(func (export "run") (result i32) {BURN} unreachable)"#));
+        let failed = failure(run(&wasm, &limits(10)).await);
+        assert!(!failed.penalty);
+        assert!(failed.instructions > 8_000_000 && failed.instructions < limits(10).max_instructions, "{}", failed.instructions);
+    }
+
+    /// A trap at a faulting instruction comes before the fuel is written back:
+    /// the run is charged its whole limit, not the stale count.
+    #[tokio::test]
+    async fn a_trap_by_signal_is_charged_the_whole_limit() {
+        let divide = component(&format!(
+            r#"(func (export "run") (result i32) (local $z i32) {BURN} (i32.div_u (i32.const 1) (local.get $z)))"#
+        ));
+        let out_of_bounds = component(&format!(r#"(memory 1) (func (export "run") (result i32) {BURN} (i32.load (i32.const -4)))"#));
+        let recursion = component(r#"(func $r (result i32) (call $r)) (func (export "run") (result i32) (call $r))"#);
+        for wasm in [divide, out_of_bounds, recursion] {
+            let failed = failure(run(&wasm, &limits(10)).await);
+            assert!(!failed.penalty, "{}", failed.message);
+            assert_eq!(failed.instructions, limits(10).max_instructions, "{}", failed.message);
+        }
+    }
+
+    /// The runtime's text for each trap is what the charge is decided on.
+    #[test]
+    fn the_charge_follows_the_trap() {
+        assert!(!super::charged_whole_limit(&wasmtime::Trap::UnreachableCodeReached.to_string()));
+        assert!(!super::charged_whole_limit(&wasmtime::Trap::OutOfFuel.to_string()));
+        assert!(!super::charged_whole_limit(super::RUN_RETURNED_ERROR));
+        assert!(!super::charged_whole_limit("component exited with code: 1"));
+        assert!(super::charged_whole_limit(&wasmtime::Trap::IntegerDivisionByZero.to_string()));
+        assert!(super::charged_whole_limit(&wasmtime::Trap::StackOverflow.to_string()));
+    }
+
+    /// A `start` function runs under the run's limits: a trap there is charged
+    /// the whole limit, a busy loop there is stopped at the time limit with a
+    /// penalty.
+    #[tokio::test]
+    async fn a_start_function_is_charged_and_stopped_like_the_run() {
+        let traps = component(&format!(
+            r#"(func $s {BURN} unreachable) (start $s) (func (export "run") (result i32) (i32.const 0))"#
+        ));
+        let failed = failure(run(&traps, &limits(10)).await);
+        assert!(!failed.penalty, "{}", failed.message);
+        assert_eq!(failed.instructions, limits(10).max_instructions, "{}", failed.message);
+        assert!(failed.message.starts_with("Failed to instantiate component"), "{}", failed.message);
+
+        let busy = component(r#"(func $s (loop $l (br $l))) (start $s) (func (export "run") (result i32) (i32.const 0))"#);
+        let failed = failure(run(&busy, &limits(5)).await);
+        assert!(failed.penalty, "{}", failed.message);
+        assert!(failed.message.contains("timed out after 5 seconds"), "{}", failed.message);
+    }
+
+    /// Tables live outside the run's memory limit: more of them, or larger,
+    /// than the store allows do not instantiate.
+    #[tokio::test]
+    async fn tables_past_the_store_limits_are_refused() {
+        let run_ok = r#"(func (export "run") (result i32) (i32.const 0))"#;
+        let fits = component(&format!("(table 20000 funcref) {run_ok}"));
+        run(&fits, &limits(5)).await.expect("a table within the limit runs");
+        let large = component(&format!("(table 20001 funcref) {run_ok}"));
+        assert!(run(&large, &limits(5)).await.is_err());
+        let many: String = (0..17).map(|_| "(table 1 funcref)").collect();
+        assert!(run(&component(&format!("{many} {run_ok}")), &limits(5)).await.is_err());
     }
 }

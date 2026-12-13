@@ -32,7 +32,7 @@ executor/
   - beside them: `wasi:filesystem` and `wasi:sockets`;
   - the OutLayer host interfaces in `worker/wit/` (RPC, storage, payment, VRF,
     wallet, signing keys, encryption keys, tasks), every published version.
-- **Per run** (`RunOptions`): the memory limit (`max_memory_mb`) and a
+- **Per run** (`ExecuteOptions`): the memory limit (`max_memory_mb`) and a
   `RunState` with the environment and the state of every interface the
   component imports.
 - **Refused before it runs** (`wasi_p2::refused_import`): a component that
@@ -45,9 +45,16 @@ executor/
 - **Network**: no raw sockets (TCP, UDP and name lookup denied); outbound HTTP
   only through `wasi:http`, the outbound allowlist and the egress audit
 - **Store** (`wasi_p2::STORE_LIMITS`): at most two linear memories, each held
-  to the run's memory limit; tables and host objects as wasmtime allows by
-  default; a growth past a limit is refused (`memory.grow` answers -1), never
-  trapped, so the run's instructions are always counted
+  to the run's memory limit; 16 tables of 20,000 elements; 16,384 host objects
+  alive at once; a growth past a limit is refused (`memory.grow` returns -1),
+  never trapped
+- **Instructions charged**: the count the run reports when it returns, panics
+  (`unreachable`), exits or runs out of fuel. A run ended by any other wasm
+  trap (division by zero, out-of-bounds access, stack overflow), or by a trap
+  in a `start` function during instantiation, is charged its whole
+  instruction limit: compiled code writes its fuel back only at calls,
+  returns, `unreachable` and the out-of-fuel check, so the count it would
+  report is that of an earlier point
 - **Time limit**: at `max_execution_seconds` the run is cancelled
   (`run_stop`, a timer on its own OS thread): wasm traps at its next epoch
   check, a sleep or an HTTP wait ends. Two timed-out HTTP requests stop the
@@ -99,9 +106,10 @@ Integration tests and the fixtures they need: [worker/TESTING.md](../../TESTING.
 
 | Error | Cause |
 |---|---|
-| `Not a valid WASI Preview 2 component` | Not a component: build with `wasm32-wasip2` |
-| `Failed to find _start function` | A `[lib]` crate: build a binary (`fn main`) |
-| `Failed to instantiate component` | The component imports an interface version or shape the worker does not serve ([wit/README.md](../../wit/README.md)) |
+| `Not supported: the binary is not a WASI Preview 2 component` | A P1 module, a core module or not wasm: build with `wasm32-wasip2` |
+| `Not a valid WASI Preview 2 component: …` | A component the runtime cannot compile |
+| `Failed to instantiate component: … no exported instance named wasi:cli/run…` | A `[lib]` crate: build a binary (`fn main`) |
+| `Failed to instantiate component: link imports: …` | The component imports an interface version or shape the worker does not serve ([wit/README.md](../../wit/README.md)) |
 | `WASM imports \`outlayer:crypto/...\`, which this worker does not serve` | Sign with `outlayer:signing-keys/api` |
 | `WASM imports \`near:rpc/api\` but the RPC proxy is not available` | The run has no RPC proxy (the worker's `NEAR_RPC_URL` setup) |
 

@@ -374,6 +374,11 @@ impl Config {
             .parse::<u32>()
             .context("WASM_MEMORY_CEILING_MB must be a valid number")?;
         anyhow::ensure!(
+            wasm_memory_ceiling_mb <= crate::executor::MAX_MEMORY_CEILING_MB,
+            "WASM_MEMORY_CEILING_MB ({wasm_memory_ceiling_mb}) is above {}, all of a 32-bit memory",
+            crate::executor::MAX_MEMORY_CEILING_MB
+        );
+        anyhow::ensure!(
             wasm_memory_ceiling_mb >= wasm_memory_floor_mb,
             "WASM_MEMORY_CEILING_MB ({wasm_memory_ceiling_mb}) must be at least WASM_MEMORY_FLOOR_MB ({wasm_memory_floor_mb})"
         );

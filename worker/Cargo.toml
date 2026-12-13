@@ -36,8 +36,8 @@ shared-tee-helpers = { git = "https://github.com/out-layer/shared-tee-helpers", 
 # (executor/wasi_p2.rs); nothing else runs. wasmtime is pinned to the runtime's exact version and
 # keeps its default features off, as the runtime does: what a guest can reach
 # is what is listed here.
-defuse-outlayer-vm-runner = { git = "ssh://git@github.com/zavodil/defuse-outlayer-upstream.git", rev = "e6486eee96b2d0710c3ccd20654fd8c5e6117edf", default-features = false }
-defuse-outlayer-signer = { git = "ssh://git@github.com/zavodil/defuse-outlayer-upstream.git", rev = "e6486eee96b2d0710c3ccd20654fd8c5e6117edf" }
+defuse-outlayer-vm-runner = { git = "ssh://git@github.com/zavodil/defuse-outlayer-upstream.git", rev = "c69ab9a2ca13aee061012e17318a9c5c192e831f", default-features = false }
+defuse-outlayer-signer = { git = "ssh://git@github.com/zavodil/defuse-outlayer-upstream.git", rev = "c69ab9a2ca13aee061012e17318a9c5c192e831f" }
 wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "anyhow", "runtime", "cranelift", "async", "component-model", "parallel-compilation"] }
 wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2"] }
 wasmtime-wasi-io = "=51.0.1"

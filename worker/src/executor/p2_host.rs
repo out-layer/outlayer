@@ -17,7 +17,7 @@
 //!   wallet, signing keys, encryption keys, tasks — every published version.
 //!
 //! One run's data is a [`RunState`], handed to the runtime as the run's
-//! `RunOptions::ext` and reached from every function above through
+//! `ExecuteOptions::ext` and reached from every function above through
 //! `State::ext_mut` / `State::ext_and_table`. The linker is built once; which
 //! interfaces a run may use is decided per run, before it starts
 //! (`wasi_p2::execute`): a component that imports an interface the run has
@@ -105,7 +105,9 @@ pub(crate) fn link_imports(linker: &mut Linker<State>) -> anyhow::Result<()> {
     use wasmtime_wasi::p2::bindings::{cli::environment, clocks::monotonic_clock, filesystem as fs, sockets as net};
     use wasmtime_wasi_http::p2::bindings::{LinkOptions, http as wasi_http};
 
-    // Over the runtime's own.
+    // Over the runtime's own: the runtime defines these first, and its linker
+    // refuses a second definition unless shadowing is on.
+    linker.allow_shadowing(true);
     environment::add_to_linker::<State, WasiCli>(linker, cli)?;
     monotonic_clock::add_to_linker::<State, HasGuestClock>(linker, clock)?;
     wasi_http::outgoing_handler::add_to_linker::<State, WasiHttp>(linker, http)?;

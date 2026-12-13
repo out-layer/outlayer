@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
     // Load configuration
     let mut config = Config::from_env().context("Failed to load configuration")?;
     config.validate().context("Invalid configuration")?;
+    executor::init_runtime();
 
     // Auto-generate worker_id if not explicitly set via WORKER_ID env var
     if !Config::is_worker_id_from_env() {

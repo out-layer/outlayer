@@ -53,7 +53,7 @@ impl RunStop {
     /// as the runtime's epoch ticker is: a guest busy in wasm holds the task
     /// that runs it, and a timer on the same async runtime could wait behind
     /// it for ever.
-    pub(crate) fn after(&self, limit: std::time::Duration) -> TimeLimit {
+    pub(crate) fn after(&self, limit: std::time::Duration) -> anyhow::Result<TimeLimit> {
         let (done, wait) = std::sync::mpsc::channel::<()>();
         let stop = self.clone();
         std::thread::Builder::new()
@@ -63,8 +63,8 @@ impl RunStop {
                     stop.stop(StopReason::TimeLimit);
                 }
             })
-            .expect("the run's time-limit thread starts");
-        TimeLimit(done)
+            .map_err(|e| anyhow::anyhow!("The run's time-limit thread did not start: {e}"))?;
+        Ok(TimeLimit(done))
     }
 }
 
@@ -78,13 +78,13 @@ mod tests {
     #[test]
     fn the_time_limit_stops_the_run_and_a_dropped_one_does_not() {
         let (stop, token) = RunStop::new();
-        let _limit = stop.after(std::time::Duration::from_millis(20));
+        let _limit = stop.after(std::time::Duration::from_millis(20)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(token.is_cancelled());
         assert_eq!(stop.reason(), Some(StopReason::TimeLimit));
 
         let (stop, token) = RunStop::new();
-        drop(stop.after(std::time::Duration::from_millis(20)));
+        drop(stop.after(std::time::Duration::from_millis(20)).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!token.is_cancelled());
         assert_eq!(stop.reason(), None);
