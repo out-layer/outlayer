@@ -1417,6 +1417,35 @@ mod tests {
         }
     }
 
+    /// The update route holds the same limit, before any vault work or signature check.
+    #[tokio::test]
+    async fn an_update_with_too_many_generated_secrets_is_refused_first() {
+        let state = test_state();
+        state.mark_ready();
+        let specs: Vec<_> = (0..=MAX_GENERATED_SECRETS)
+            .map(|i| serde_json::json!({ "name": format!("PROTECTED_K{i}"), "generation_type": "password:1024" }))
+            .collect();
+        let req: UpdateUserSecretsRequest = serde_json::from_value(serde_json::json!({
+            "accessor": { "type": "Project", "project_id": "alice.near/app" },
+            "profile": "default",
+            "owner": "alice.near",
+            "mode": "append",
+            "secrets": {},
+            "generate_protected": specs,
+            "signed_message": "unsigned",
+            "signature": "ed25519:1",
+            "public_key": "ed25519:1",
+            "nonce": "AA==",
+            "recipient": "keystore.outlayer.near",
+            "vault_id": "vault.alice.testnet",
+        }))
+        .expect("a request");
+        match update_user_secrets_handler(State(state), Json(req)).await {
+            Err(ApiError::BadRequest(msg)) => assert!(msg.contains("too many generated secrets"), "{msg}"),
+            other => panic!("expected the batch-size refusal, got {other:?}"),
+        }
+    }
+
     /// A batch AT the limit is not refused for its size — it proceeds and fails later for an
     /// unrelated reason (no MPC context in tests). Guards against an off-by-one that would
     /// reject legitimate batches.
