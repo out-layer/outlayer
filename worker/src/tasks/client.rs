@@ -210,7 +210,12 @@ pub struct HttpStore {
     config: StoreConfig,
     /// Most bytes of an answer that are read: [`MAX_ANSWER_BYTES`].
     most_answer: usize,
+    /// When the run this store serves ends: no request waits past it.
+    run_end: crate::run_end::RunEnd,
 }
+
+/// How long one request to the task store may take, unless the run ends sooner.
+const STORE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Deserialize)]
 struct RefusalBody {
@@ -319,17 +324,24 @@ fn read<T: serde::de::DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, S
 impl HttpStore {
     pub fn new(config: StoreConfig) -> Result<Self, StoreError> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(STORE_REQUEST_TIMEOUT)
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|_| StoreError::Unavailable("no client for the task store could be made".to_string()))?;
-        Ok(Self { client, config, most_answer: MAX_ANSWER_BYTES })
+        Ok(Self { client, config, most_answer: MAX_ANSWER_BYTES, run_end: crate::run_end::RunEnd::default() })
+    }
+
+    /// This store, serving a run that ends at `run_end`.
+    pub fn until(mut self, run_end: crate::run_end::RunEnd) -> Self {
+        self.run_end = run_end;
+        self
     }
 
     fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: serde_json::Value) -> Result<T, StoreError> {
         let response = self
             .client
             .post(format!("{}{path}", self.config.coordinator_url))
+            .timeout(self.run_end.cap(STORE_REQUEST_TIMEOUT))
             .headers(auth_headers(&self.config))
             .json(&body)
             .send()

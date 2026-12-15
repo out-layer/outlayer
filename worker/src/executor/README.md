@@ -43,19 +43,22 @@ executor/
 - **Files**: no directory is preopened while `sandbox::GUEST_FILES_ALLOWED` is
   false; every file call answers an error
 - **Network**: no raw sockets (TCP, UDP and name lookup denied); outbound HTTP
-  only through `wasi:http`, the outbound allowlist and the egress audit. The
-  bytes of all the request bodies of one run together are held to its memory
-  limit (`guest_http::BudgetedBody`): they wait in the worker, outside the
-  guest's memory, and a write past the limit fails
+  only through `wasi:http`, the outbound allowlist and the egress audit. What a
+  guest makes the worker hold for its requests is bounded: all the request
+  bodies of one run together by its memory limit (`guest_http::BudgetedBody`),
+  a method by 32 bytes, an authority by 259, a header map by 32 KiB, the egress
+  log by 1,000 records; a host longer than a DNS name is refused. Every host
+  call (RPC, storage, wallet, VRF, tasks) waits no longer than the run has left
 - **Store** (`wasi_p2::STORE_LIMITS`): at most two linear memories, each held
   to the run's memory limit; 16 tables of 20,000 elements; 16,384 host objects
-  alive at once; a growth past a limit is refused (`memory.grow` returns -1),
-  never trapped
+  alive at once; 128 core instances, and no core module with more than 10,000
+  globals or 200,000 functions (`check_core_modules`, before compiling); a
+  growth past a limit is refused (`memory.grow` returns -1), never trapped
 - **Instructions charged**: the count the run reports when it returns, panics
   (`unreachable`), exits or runs out of fuel. A run ended by any other wasm
-  trap (division by zero, out-of-bounds access, stack overflow), or by a trap
-  in a `start` function during instantiation, is charged its whole
-  instruction limit: compiled code writes its fuel back only at calls,
+  trap (division by zero, out-of-bounds access, stack overflow), or that
+  fails during instantiation (after its `start` functions may have run), is
+  charged its whole instruction limit: compiled code writes its fuel back only at calls,
   returns, `unreachable` and the out-of-fuel check, so the count it would
   report is that of an earlier point
 - **Time limit**: at `max_execution_seconds` the run is cancelled

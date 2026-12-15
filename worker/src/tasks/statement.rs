@@ -361,16 +361,27 @@ pub trait Chain {
 pub struct RpcChain {
     client: reqwest::blocking::Client,
     rpc_url: String,
+    /// When the run this chain reader serves ends: no read waits past it.
+    run_end: crate::run_end::RunEnd,
 }
+
+/// How long one chain read may take, unless the run ends sooner.
+const CHAIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl RpcChain {
     pub fn new(rpc_url: String) -> Result<Self, ChainUnavailable> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(CHAIN_READ_TIMEOUT)
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|_| ChainUnavailable("no client for the chain could be made".to_string()))?;
-        Ok(Self { client, rpc_url })
+        Ok(Self { client, rpc_url, run_end: crate::run_end::RunEnd::default() })
+    }
+
+    /// This reader, serving a run that ends at `run_end`.
+    pub fn until(mut self, run_end: crate::run_end::RunEnd) -> Self {
+        self.run_end = run_end;
+        self
     }
 }
 
@@ -383,6 +394,7 @@ impl RpcChain {
         let response = self
             .client
             .post(&self.rpc_url)
+            .timeout(self.run_end.cap(CHAIN_READ_TIMEOUT))
             .json(&request)
             .send()
             .map_err(|_| ChainUnavailable("the chain did not answer".to_string()))?;

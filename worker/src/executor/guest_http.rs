@@ -151,7 +151,7 @@ impl WasiHttpHooks for GuestHttp {
             &self.egress_log,
         ) {
             Counted::once(&self.counted.egress_not_allowed, crate::ops_events::Code::GuestEgressNotAllowed);
-            tracing::warn!(host = %host, "WASI HTTP blocked (not in manifest allowlist)");
+            tracing::warn!(reason = %reason, "WASI HTTP blocked (not in manifest allowlist)");
             return refused(Error::InternalError(Some(reason)));
         }
 

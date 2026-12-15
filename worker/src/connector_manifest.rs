@@ -760,11 +760,19 @@ pub fn decide_egress(
     timeout_secs: u64,
     log: &std::sync::Mutex<Vec<EgressRecord>>,
 ) -> Option<String> {
+    // Everything recorded or answered names the host cut to a DNS name's
+    // length: the guest chooses it, and a reason built from the whole of it
+    // would hold the guest's bytes in the worker. A longer host is no host.
+    let shown: Option<String> = host.map(|h| h.chars().take(MAX_EGRESS_HOST_CHARS).collect());
     let reason = match host {
         None | Some("") => Some("request has no host".to_string()),
+        Some(h) if h.len() > MAX_EGRESS_HOST_CHARS => Some(format!(
+            "host is {} bytes, longer than a DNS name",
+            h.len()
+        )),
         Some(h) if !policy.allows(h) => Some(format!(
             "host {:?} is not in the project's manifest network allowlist",
-            h
+            shown.as_deref().unwrap_or_default()
         )),
         Some(_) => None,
     };
@@ -780,7 +788,7 @@ pub fn decide_egress(
             return reason;
         }
         log.push(EgressRecord {
-            host: host.unwrap_or_default().chars().take(MAX_EGRESS_HOST_CHARS).collect(),
+            host: shown.unwrap_or_default(),
             bytes,
             allowed: reason.is_none(),
             reason: reason.clone(),
@@ -1525,6 +1533,7 @@ mod tests {
     #[test]
     fn the_egress_log_of_a_run_is_bounded() {
         let policy = NetworkPolicy::Allowlist(vec!["a.example".into()]);
+        let unrestricted = log();
         let log = log();
         let long_host = "h".repeat(70_000);
         for _ in 0..(MAX_EGRESS_RECORDS + 500) {
@@ -1534,6 +1543,15 @@ mod tests {
         let records = log.lock().unwrap();
         assert_eq!(records.len(), MAX_EGRESS_RECORDS + 1);
         assert!(records.iter().all(|r| r.host.len() == 253));
+        assert!(
+            records.iter().all(|r| r.reason.as_deref().is_some_and(|reason| reason.len() < 100)),
+            "a refusal's reason does not carry the guest's host"
+        );
+
+        assert!(
+            decide_egress(&NetworkPolicy::Unrestricted, Some(&long_host), None, 30, &unrestricted).is_some(),
+            "a host longer than a DNS name is refused under every policy"
+        );
     }
 
     #[test]

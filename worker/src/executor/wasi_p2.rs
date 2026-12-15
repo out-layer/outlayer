@@ -59,8 +59,10 @@ const HOSTCALL_FUEL_BYTES: usize = 128 << 20;
 ///   measured) has at most 2 tables of at most 9,185 elements.
 /// * Host objects (streams, pollables, HTTP headers and bodies, files):
 ///   16,384 alive at once.
-/// * Core instances: 256. Each holds its context in host memory, outside the
-///   memory limit. The most any deployed component creates is 51 (testnet).
+/// * Core instances: 128. Each holds its context in host memory, outside the
+///   memory limit; how large a context is depends on its module, and
+///   [`check_core_modules`] bounds that. The most any deployed component
+///   creates is 51 (testnet).
 /// * A growth past a limit is REFUSED as the wasm spec has it — `memory.grow`
 ///   returns -1 and the guest's allocator fails in its own words — never
 ///   trapped.
@@ -69,7 +71,7 @@ pub(crate) const STORE_LIMITS: StoreLimitsConfig = StoreLimitsConfig {
     tables: 16,
     table_elements: 20_000,
     resources: 16_384,
-    instances: 256,
+    instances: 128,
     trap_on_grow_failure: false,
 };
 
@@ -156,6 +158,37 @@ fn refused_import(name: &str, ctx: Option<&ExecutionContext>) -> Option<String> 
     None
 }
 
+/// Globals one core module may define: each instance of the module holds
+/// them in host memory. The most any deployed module defines is 133.
+const MAX_MODULE_GLOBALS: u32 = 10_000;
+
+/// Functions one core module may define: an instance holds a reference per
+/// function in host memory. The most any deployed module defines is 18,609.
+const MAX_MODULE_FUNCTIONS: u32 = 200_000;
+
+/// Refuses a component whose core modules define more globals or functions
+/// than [`MAX_MODULE_GLOBALS`] / [`MAX_MODULE_FUNCTIONS`]: with up to
+/// `STORE_LIMITS.instances` instances of each, their contexts would hold host
+/// memory far past the run's memory limit. Read before anything is compiled.
+fn check_core_modules(wasm_bytes: &[u8]) -> Result<()> {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
+        match payload {
+            Ok(wasmparser::Payload::GlobalSection(globals)) if globals.count() > MAX_MODULE_GLOBALS => anyhow::bail!(
+                "Not supported: a core module of this component defines {} globals, more than {MAX_MODULE_GLOBALS}",
+                globals.count()
+            ),
+            Ok(wasmparser::Payload::FunctionSection(functions)) if functions.count() > MAX_MODULE_FUNCTIONS => anyhow::bail!(
+                "Not supported: a core module of this component defines {} functions, more than {MAX_MODULE_FUNCTIONS}",
+                functions.count()
+            ),
+            // A binary the parser cannot read is the compiler's to refuse, in its own words.
+            Err(_) => return Ok(()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The compiled component for `wasm_bytes`: from the compiled cache when the
 /// job's hash is the bytes' own, compiled (and stored) otherwise.
 fn compile(
@@ -229,6 +262,7 @@ pub async fn execute(
     let super::RunKeys { signing: signing_keys, encryption: encryption_keys, tasks: tasks_run } = keys;
     let runtime = runtime();
 
+    check_core_modules(wasm_bytes)?;
     let compiled = compile(wasm_bytes, wasm_content_sha256, compiled_cache)?;
     debug!("Loaded as WASI Preview 2 component");
 
@@ -332,7 +366,7 @@ pub async fn execute(
         .then(|| EncryptionKeysHostState::new(encryption_keys.unwrap_or_else(EncryptionKeys::none)));
     // A component that imports tasks without declaring any, or on a run that
     // holds nothing for them, is told why by every call.
-    let tasks = imports_any("outlayer:tasks/api").then(|| TasksHostState::new(tasks_run));
+    let tasks = imports_any("outlayer:tasks/api").then(|| TasksHostState::until(tasks_run, run_end));
 
     let mut env: Vec<(String, String)> = env_vars.into_iter().flatten().collect();
     if rpc_available {
@@ -385,7 +419,13 @@ pub async fn execute(
         cli: std::mem::take(wasi.cli()),
         filesystem: std::mem::take(wasi.filesystem()),
         sockets: std::mem::take(wasi.sockets()),
-        http: wasmtime_wasi_http::WasiHttpCtx::new(),
+        http: {
+            // A header map the guest builds is held in the worker: 32 KiB each,
+            // a quarter of the crate's default, which every real request fits.
+            let mut http = wasmtime_wasi_http::WasiHttpCtx::new();
+            http.set_field_size_limit(32 * 1024);
+            http
+        },
         hooks,
         rpc,
         storage,
@@ -436,23 +476,22 @@ pub async fn execute(
         Ok(Ok(outcome)) => outcome,
         Ok(Err(ExecuteError::Instantiate(e))) => {
             // Instantiation runs the guest's `start` functions under the run's
-            // fuel and time limit; a store that fails there is dropped with
-            // its fuel. Stopped there: a penalty, as anywhere else. Trapped
-            // there: guest code ran for an unknown count, and the run is
-            // charged its whole limit. Otherwise nothing of the guest ran.
+            // fuel and time limit, and a store that fails there is dropped
+            // with its fuel: whatever ran before the failure, a trap, an exit
+            // or a limit the store refused, has no count. Stopped there: a
+            // penalty, as anywhere else. Otherwise the run is charged its
+            // whole limit: the component linked, so only its own instances
+            // could fail here, and no honest component fails here.
             if let Some(reason) = stop.reason() {
                 return Err(penalty(reason, timeout_secs, &http_timeouts, limits.max_instructions));
             }
             tracing::error!("Failed to instantiate component: {:#}", e);
-            if e.chain().any(|cause| cause.is::<wasmtime::Trap>()) {
-                return Err(super::sandbox::RunFailed {
-                    message: format!("Failed to instantiate component: {e:#}"),
-                    instructions: limits.max_instructions,
-                    penalty: false,
-                }
-                .into());
+            return Err(super::sandbox::RunFailed {
+                message: format!("Failed to instantiate component: {e:#}"),
+                instructions: limits.max_instructions,
+                penalty: false,
             }
-            return Err(e.context("Failed to instantiate component"));
+            .into());
         }
         Ok(Err(e)) => return Err(anyhow::Error::new(e).context("Failed to start the component")),
         Err(_) => return Err(penalty(StopReason::TimeLimit, timeout_secs, &http_timeouts, limits.max_instructions)),
@@ -913,6 +952,23 @@ mod run_tests {
         assert_eq!(failed.instructions, limits(10).max_instructions, "{}", failed.message);
         assert!(failed.message.starts_with("Failed to instantiate component"), "{}", failed.message);
 
+        // A start function that runs, then a module the store refuses without a
+        // trap: the work before the refusal has no count, so the whole limit.
+        let tables: String = (0..17).map(|_| "(table 1 funcref)").collect();
+        let refused_after = wat::parse_str(format!(
+            r#"(component
+                (core module $worker (func $s {BURN}) (start $s))
+                (core instance (instantiate $worker))
+                (core module $m {tables} (func (export "run") (result i32) (i32.const 0)))
+                (core instance $i (instantiate $m))
+                (func $run (result (result)) (canon lift (core func $i "run")))
+                (instance $iface (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.0" (instance $iface)))"#
+        ))
+        .expect("the test component assembles");
+        let failed = failure(run(&refused_after, &limits(10)).await);
+        assert_eq!(failed.instructions, limits(10).max_instructions, "{}", failed.message);
+
         let busy = component(r#"(func $s (loop $l (br $l))) (start $s) (func (export "run") (result i32) (i32.const 0))"#);
         let failed = failure(run(&busy, &limits(5)).await);
         assert!(failed.penalty, "{}", failed.message);
@@ -942,6 +998,68 @@ mod run_tests {
         let allowed = super::STORE_LIMITS.instances;
         run(&instances(allowed - 1), &limits(5)).await.expect("as many instances as allowed run");
         assert!(run(&instances(allowed), &limits(5)).await.is_err());
+    }
+
+    /// Sets one outgoing request's method to `len` bytes of 'A' (an `other`
+    /// method) and succeeds only if the host accepted it.
+    fn sets_a_method_of(len: u32) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(component
+              (import "wasi:http/types@0.2.0" (instance $t
+                (export "fields" (type $fields (sub resource)))
+                (export "outgoing-request" (type $req (sub resource)))
+                (type $m (variant (case "get") (case "head") (case "post") (case "put") (case "delete")
+                  (case "connect") (case "options") (case "trace") (case "patch") (case "other" string)))
+                (export "method" (type $method (eq $m)))
+                (export "[constructor]fields" (func (result (own $fields))))
+                (export "[constructor]outgoing-request" (func (param "headers" (own $fields)) (result (own $req))))
+                (export "[method]outgoing-request.set-method"
+                  (func (param "self" (borrow $req)) (param "method" $method) (result (result))))))
+              (core module $libc (memory (export "memory") 192))
+              (core instance $libc (instantiate $libc))
+              (core func $fields (canon lower (func $t "[constructor]fields")))
+              (core func $request (canon lower (func $t "[constructor]outgoing-request")))
+              (core func $set (canon lower (func $t "[method]outgoing-request.set-method")
+                (memory (core memory $libc "memory"))))
+              (core instance $host
+                (export "fields" (func $fields)) (export "request" (func $request)) (export "set" (func $set)))
+              (core module $m
+                (import "libc" "memory" (memory 192))
+                (import "host" "fields" (func $fields (result i32)))
+                (import "host" "request" (func $request (param i32) (result i32)))
+                (import "host" "set" (func $set (param i32 i32 i32 i32) (result i32)))
+                (func (export "run") (result i32)
+                  (memory.fill (i32.const 1048576) (i32.const 65) (i32.const {len}))
+                  (call $set (call $request (call $fields)) (i32.const 9) (i32.const 1048576) (i32.const {len}))))
+              (core instance $i (instantiate $m (with "libc" (instance $libc)) (with "host" (instance $host))))
+              (func $run (result (result)) (canon lift (core func $i "run")))
+              (instance $iface (export "run" (func $run)))
+              (export "wasi:cli/run@0.2.0" (instance $iface)))"#
+        ))
+        .expect("the test component assembles")
+    }
+
+    /// A method is a guest string held in the worker until the request is
+    /// sent: a short custom one is taken, one of megabytes is refused.
+    #[tokio::test]
+    async fn a_method_longer_than_a_method_is_refused() {
+        run(&sets_a_method_of(6), &limits(5)).await.expect("a short custom method is taken");
+        assert!(run(&sets_a_method_of(8 << 20), &limits(5)).await.is_err());
+    }
+
+    /// A core module past the globals bound is refused before it is compiled,
+    /// and one within it runs.
+    #[tokio::test]
+    async fn a_module_with_too_many_globals_is_refused() {
+        let globals = |n: u32| -> String { (0..n).map(|_| "(global i32 (i32.const 0))").collect() };
+        let run_ok = r#"(func (export "run") (result i32) (i32.const 0))"#;
+        run(&component(&format!("{} {run_ok}", globals(super::MAX_MODULE_GLOBALS))), &limits(5))
+            .await
+            .expect("as many globals as allowed run");
+        let error = run(&component(&format!("{} {run_ok}", globals(super::MAX_MODULE_GLOBALS + 1))), &limits(5))
+            .await
+            .expect_err("one more is refused");
+        assert!(format!("{error:#}").contains("globals"), "{error:#}");
     }
 
     /// Tables live outside the run's memory limit: more of them, or larger,

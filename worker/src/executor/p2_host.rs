@@ -29,7 +29,9 @@ use wasmtime::component::{Linker, Resource, ResourceTable};
 use wasmtime_wasi::cli::{WasiCli, WasiCliCtx, WasiCliCtxView};
 use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemCtx, WasiFilesystemCtxView};
 use wasmtime_wasi::sockets::{WasiSockets, WasiSocketsCtx, WasiSocketsCtxView};
+use wasmtime_wasi_http::p2::bindings::http::types::Method;
 use wasmtime_wasi_http::p2::body::HostOutgoingBody;
+use wasmtime_wasi_http::p2::types::HostOutgoingRequest;
 use wasmtime_wasi_http::{WasiHttp, WasiHttpCtx, WasiHttpCtxView};
 
 use super::guest_clock::{GuestClock, HasGuestClock};
@@ -104,6 +106,12 @@ fn sockets(state: &mut State) -> WasiSocketsCtxView<'_> {
 /// The `wasi:http/types` instance as `wasmtime-wasi-http` links it.
 const HTTP_TYPES: &str = "wasi:http/types@0.2.12";
 
+/// The longest method a guest may set: the longest standard one is 7 bytes.
+const MAX_METHOD_BYTES: usize = 32;
+
+/// The longest authority a guest may set: a DNS name, a colon and a port.
+const MAX_AUTHORITY_BYTES: usize = 253 + 6;
+
 /// Links what the worker adds to the runtime; see the module docs.
 pub(crate) fn link_imports(linker: &mut Linker<State>) -> anyhow::Result<()> {
     use wasmtime_wasi::p2::bindings::{cli::environment, clocks::monotonic_clock, filesystem as fs, sockets as net};
@@ -119,6 +127,30 @@ pub(crate) fn link_imports(linker: &mut Linker<State>) -> anyhow::Result<()> {
     // A request body's stream, held to the run's request-body bytes
     // (`guest_http::BudgetedBody`): the one function of `wasi:http/types`
     // defined again, under the name the bindings above gave it.
+    // A request's method and authority are strings the guest chooses, held
+    // in the worker until the request is sent: no longer than a method or a
+    // host name can be. Defined again over the bindings' own, which they then
+    // call.
+    linker.instance(HTTP_TYPES)?.func_wrap(
+        "[method]outgoing-request.set-method",
+        |mut store: wasmtime::StoreContextMut<'_, State>, (request, method): (Resource<HostOutgoingRequest>, Method)| {
+            use wasi_http::types::HostOutgoingRequest as _;
+            if matches!(&method, Method::Other(name) if name.len() > MAX_METHOD_BYTES) {
+                return Ok((Err(()),));
+            }
+            Ok((http(store.data_mut()).set_method(request, method)?,))
+        },
+    )?;
+    linker.instance(HTTP_TYPES)?.func_wrap(
+        "[method]outgoing-request.set-authority",
+        |mut store: wasmtime::StoreContextMut<'_, State>, (request, authority): (Resource<HostOutgoingRequest>, Option<String>)| {
+            use wasi_http::types::HostOutgoingRequest as _;
+            if authority.as_ref().is_some_and(|a| a.len() > MAX_AUTHORITY_BYTES) {
+                return Ok((Err(()),));
+            }
+            Ok((http(store.data_mut()).set_authority(request, authority)?,))
+        },
+    )?;
     linker.instance(HTTP_TYPES)?.func_wrap(
         "[method]outgoing-body.write",
         |mut store: wasmtime::StoreContextMut<'_, State>, (body,): (Resource<HostOutgoingBody>,)| {
@@ -134,6 +166,10 @@ pub(crate) fn link_imports(linker: &mut Linker<State>) -> anyhow::Result<()> {
             Ok((stream,))
         },
     )?;
+
+    // Nothing below replaces anything: a second definition of a name is a
+    // mistake from here on, and the linker says so.
+    linker.allow_shadowing(false);
 
     // Beside them.
     fs::types::add_to_linker::<State, WasiFilesystem>(linker, filesystem)?;

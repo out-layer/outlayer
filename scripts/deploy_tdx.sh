@@ -329,7 +329,8 @@ elif [ -z "$DIGEST" ]; then
   [ -n "$DIGEST" ] || { echo "  Could not resolve digest via gh — pass --digest sha256:..." >&2; exit 1; }
 fi
 [ -n "$OS_IMAGE" ] || echo "  digest: $DIGEST"
-if [ -z "$OS_IMAGE" ] && command -v gh >/dev/null 2>&1; then
+if [ -z "$OS_IMAGE" ]; then
+  command -v gh >/dev/null 2>&1 || { echo "  gh is needed to verify the image's attestation before it is deployed" >&2; exit 1; }
   # Releases up to v0.1.58 are attested under the fastnear GitHub organization (the
   # repository former home), so fall back to --owner fastnear when the repo lookup fails.
   if gh attestation verify "oci://docker.io/$IMAGE@$DIGEST" -R out-layer/outlayer >/dev/null 2>&1; then
@@ -337,8 +338,9 @@ if [ -z "$OS_IMAGE" ] && command -v gh >/dev/null 2>&1; then
   elif gh attestation verify "oci://docker.io/$IMAGE@$DIGEST" --owner fastnear >/dev/null 2>&1; then
     echo "  Sigstore attestation: verified (owner fastnear, pre-v0.1.59 release)"
   else
-    echo "  Sigstore attestation: NOT verified (continuing — verify manually before trusting)"
-    [ "$COMPONENT" = worker ] && echo "    the worker image is private: gh reads it after a docker login with read access to $IMAGE"
+    echo "  Sigstore attestation: NOT verified — nothing is deployed from an image whose build is not proven" >&2
+    [ "$COMPONENT" = worker ] && echo "    the worker image is private: gh reads it after a docker login with read access to $IMAGE" >&2
+    exit 1
   fi
 fi
 fi  # worker --resume deploys nothing

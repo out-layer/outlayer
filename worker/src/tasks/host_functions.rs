@@ -142,8 +142,14 @@ impl TasksHostState {
     /// The state of a run, from what the job path established. A run with no
     /// context is one whose manifest declares no tasks.
     pub fn new(run: Option<TasksRun>) -> Self {
+        Self::until(run, crate::run_end::RunEnd::default())
+    }
+
+    /// The state of a run that ends at `run_end`: every request to the task
+    /// store and every chain read waits no longer than the run has left.
+    pub fn until(run: Option<TasksRun>, run_end: crate::run_end::RunEnd) -> Self {
         let access = match run {
-            Some(run) if run.declared => Self::access_of(run),
+            Some(run) if run.declared => Self::access_of(run, run_end),
             _ => Access::Refused(
                 wit::Reason::NotDeclared,
                 "this component's manifest does not declare tasks: add \"tasks\": true".to_string(),
@@ -158,7 +164,7 @@ impl TasksHostState {
         }
     }
 
-    fn access_of(run: TasksRun) -> Access {
+    fn access_of(run: TasksRun, run_end: crate::run_end::RunEnd) -> Access {
         let no_owner = |why: &str| Access::Refused(wit::Reason::NoOwner, why.to_string());
         let (Some(project_id), Some(project_uuid)) = (run.project_id, run.project_uuid) else {
             return no_owner("this run does not go through a project, and a task belongs to one");
@@ -225,11 +231,11 @@ impl TasksHostState {
             return Access::Refused(wit::Reason::Unavailable, "this worker has no task store configured".to_string());
         };
         let store = match HttpStore::new(store) {
-            Ok(store) => store,
+            Ok(store) => store.until(run_end),
             Err(_) => return Access::Refused(wit::Reason::Unavailable, "the task store cannot be reached".to_string()),
         };
         let rpc = match RpcChain::new(chain.rpc_url) {
-            Ok(rpc) => rpc,
+            Ok(rpc) => rpc.until(run_end),
             Err(_) => return Access::Refused(wit::Reason::Unavailable, "the chain cannot be reached".to_string()),
         };
         // Every row the call named, keyed or not: the voucher's list must be
