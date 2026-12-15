@@ -484,9 +484,11 @@ after funds have arrived means a new, empty address.
 
 Two things a sub-key is not. It is not a separate authority: the owner's
 `evm_sign` policy governs every sub-key exactly as it governs the wallet's own
-key, and whoever holds the wallet's API key can sign for any path from outside
-the enclave — the isolation runs one way: a connector cannot reach the wallet's
-key, the wallet's owner can reach every connector's. And it is not stored anywhere: the address is derived on request,
+key. And it is not a key the wallet's API key signs with: a `connector.*` path
+signs only on the worker's internal lane, for the connector whose verified
+manifest names it, so the owner's connector policy is enforced on every
+signature; over the API key such a path is refused (its address stays
+readable). And it is not stored anywhere: the address is derived on request,
 so the only record of which sub-keys a wallet ever used is the coordinator's
 log. Pick labels by purpose and keep them stable — a renamed label is a new
 address with an empty balance.

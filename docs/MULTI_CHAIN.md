@@ -36,9 +36,11 @@ The model is deliberately narrow: **the client builds and broadcasts; the keysto
 secp256k1 key of the same wallet — seed `subkey:{id}:evm:{sub_path}`, under its
 own root so that no key-exporting endpoint of the keystore can spell it. It is
 a separate **address** under the wallet's one authority, not a separate
-authority: whoever holds the wallet's API key can sign for any path, and the
-owner's policy governs every path alike, through the same `evm_sign`
-capability. What a path buys is separation of balances — a connector's trading
+authority: the owner's policy governs every path alike, through the same
+`evm_sign` capability. The wallet's API key signs for any path but a
+connector's (`connector.*`): those sign only for the connector, on the
+worker's internal lane, so its connector policy applies; over the API key they
+are refused, and their address stays readable. What a path buys is separation of balances — a connector's trading
 key and its bridge key are different addresses, and neither is the wallet's;
 which path an integration may use is decided by whoever forwards it. The empty
 path is the wallet's own key — from the HTTPS API; a WASI guest never reaches

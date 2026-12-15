@@ -14,7 +14,7 @@ consent: each is a contract on NEAR, the NEAR MPC network, and a tool you run yo
 | **Wait before the keys leave** | — | 24–48 hours, chosen by the owner | 1–30 days, chosen at deployment |
 | **What leaves** | — | the keys of every wallet of the owner | the keys of the vault's wallets and every secret bound to the vault |
 | **Addresses afterwards** | — | the same addresses, signed for with keys you derive | the same addresses, signed for with keys you derive |
-| **Coming back** | — | the same account gets new wallets, at new addresses | the vault is out for good; a new vault is a new one |
+| **Coming back** | — | the same account gets new wallets, at new addresses | the vault is out; its master stays the parent's, also if the same vault id is created again |
 | **Works if OutLayer stops** | no | yes: the escrow of the keys is in the DAO contract, the key that opens it comes from NEAR MPC | yes; and a cessation declared by the DAO opens recovery on its own |
 | **Can it be taken away** | — | by an upgrade of the DAO contract, which runs no earlier than the governance delay after its vote — time to leave first | no: a vault's code is fixed when it is deployed |
 | **Who can hold it back** | — | the exit approvers, if the owner named any (a locked policy needs them) | nobody: the parent stands above every policy |

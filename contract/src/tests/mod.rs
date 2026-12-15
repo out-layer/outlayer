@@ -3916,3 +3916,140 @@ mod storage_refund_to_tests {
         store(&mut c, &big(), without, Some(sponsor()));
     }
 }
+
+#[cfg(test)]
+mod project_storage_tests {
+    use super::*;
+    use near_sdk::test_utils::get_logs;
+
+    fn ctx(predecessor: AccountId, deposit: NearToken) -> VMContextBuilder {
+        let mut b = VMContextBuilder::new();
+        b.predecessor_account_id(predecessor).attached_deposit(deposit);
+        b
+    }
+
+    /// A new call's context that keeps the storage the calls before it used:
+    /// `testing_env!` otherwise starts the count again.
+    fn next_call(predecessor: AccountId, deposit: NearToken) -> near_sdk::VMContext {
+        ctx(predecessor, deposit).storage_usage(env::storage_usage()).build()
+    }
+
+    /// The longest GitHub source the contract accepts, with commit `n`.
+    fn long_source(n: u32) -> CodeSource {
+        CodeSource::GitHub {
+            repo: format!("https://github.com/{}", "r".repeat(480)),
+            commit: format!("{n:0>256}"),
+            build_target: Some("wasm32-wasip2".to_string()),
+        }
+    }
+
+    /// The refund the last `delete_project` logged.
+    fn logged_refund() -> u128 {
+        get_logs()
+            .iter()
+            .find_map(|l| l.split("refund=").nth(1))
+            .expect("delete_project logs its refund")
+            .parse()
+            .expect("a number")
+    }
+
+    /// A project and its versions pay for every byte they write, measured
+    /// rather than estimated, and deleting the project frees every one of
+    /// them and gives back every deposit: nothing is left at the contract's
+    /// cost.
+    #[test]
+    fn a_project_pays_for_every_byte_and_frees_them_all_when_deleted() {
+        testing_env!(ctx(accounts(0), NearToken::from_near(0)).build());
+        let mut c = Contract::new(accounts(0), Some(accounts(0)), None, None);
+
+        testing_env!(ctx(accounts(1), NearToken::from_near(1)).build());
+        let before = env::storage_usage();
+        c.create_project("app".to_string(), long_source(0));
+        for n in 1..=3 {
+            c.add_version("app".to_string(), long_source(n), false);
+        }
+        let written = env::storage_usage() - before;
+
+        c.delete_project("app".to_string());
+        assert_eq!(env::storage_usage(), before, "every byte the project wrote is freed");
+        assert!(
+            logged_refund() >= written as u128 * STORAGE_PRICE_PER_BYTE,
+            "the deposits held, and given back, cover every byte written"
+        );
+    }
+
+    /// Making a version with a longer key active grows the project record by
+    /// no more than the key, which the version's deposit already holds: the
+    /// call needs no deposit, and the contract holds at least what it stores.
+    #[test]
+    fn a_longer_active_version_key_is_already_paid_for() {
+        testing_env!(ctx(accounts(0), NearToken::from_near(0)).build());
+        let mut c = Contract::new(accounts(0), Some(accounts(0)), None, None);
+
+        testing_env!(ctx(accounts(1), NearToken::from_near(1)).build());
+        let before = env::storage_usage();
+        c.create_project(
+            "app".to_string(),
+            CodeSource::WasmUrl {
+                url: "https://example.invalid/app.wasm".to_string(),
+                hash: "ab".repeat(32),
+                build_target: None,
+            },
+        );
+        c.add_version("app".to_string(), long_source(1), false);
+        let key = c
+            .list_versions(format!("{}/app", accounts(1)), None, None)
+            .into_iter()
+            .map(|v| v.wasm_hash)
+            .max_by_key(|k| k.len())
+            .unwrap();
+
+        testing_env!(next_call(accounts(1), NearToken::from_near(0)));
+        c.set_active_version("app".to_string(), key);
+        let stored = (env::storage_usage() - before) as u128 * STORAGE_PRICE_PER_BYTE;
+
+        c.delete_project("app".to_string());
+        assert!(logged_refund() >= stored, "the deposits held cover every byte stored");
+    }
+
+    /// A version made active over a longer key shrinks the project record;
+    /// the shrink pays for nothing. Switching back and forth between a long
+    /// active key and new short versions leaves every byte paid for.
+    #[test]
+    fn a_shrinking_project_record_does_not_pay_for_a_version() {
+        testing_env!(ctx(accounts(0), NearToken::from_near(0)).build());
+        let mut c = Contract::new(accounts(0), Some(accounts(0)), None, None);
+
+        testing_env!(ctx(accounts(1), NearToken::from_near(1)).build());
+        let before = env::storage_usage();
+        c.create_project("app".to_string(), long_source(0));
+        let long_key = c
+            .list_versions(format!("{}/app", accounts(1)), None, None)
+            .into_iter()
+            .map(|v| v.wasm_hash)
+            .max_by_key(|k| k.len())
+            .unwrap();
+        for n in 1..=20u32 {
+            testing_env!(next_call(accounts(1), NearToken::from_near(1)));
+            c.add_version(
+                "app".to_string(),
+                CodeSource::WasmUrl {
+                    url: "https://example.invalid/app.wasm".to_string(),
+                    hash: format!("{n:0>64}"),
+                    build_target: None,
+                },
+                true,
+            );
+            testing_env!(next_call(accounts(1), NearToken::from_near(0)));
+            c.set_active_version("app".to_string(), long_key.clone());
+        }
+        let stored = (env::storage_usage() - before) as u128 * STORAGE_PRICE_PER_BYTE;
+
+        c.delete_project("app".to_string());
+        assert!(
+            logged_refund() >= stored,
+            "the deposits held ({}) cover every byte stored ({stored})",
+            logged_refund()
+        );
+    }
+}

@@ -228,14 +228,17 @@ control of the vault:
    it every wallet key and every secret encrypted under that vault.
 
 That is the sovereignty feature working as designed. For end-users:
+**the vault's parent can take every key of the vault's wallets
+whenever it chooses, and OutLayer does not protect you from that.**
+Deposit into a vault's wallet only as far as you trust its parent, as
+you would trust a custodian.
 
-- Treat the customer as you would if they ran custody themselves:
-  after the exit window they CAN move the funds.
-- Read `unilateral_exit_window_secs` via `outlayer vault status
-  <vault_id>` BEFORE depositing. A long window is a promise not to
-  exit for that long; the 1-day minimum reserves a quick exit.
-- `get_recovery_state()` is observable in real time; a watcher gets
-  the full exit window of warning before the customer gains control.
+- The exit window and `get_recovery_state()` do not change this. A
+  parent that has exited once can delete the vault account and create
+  it again under the same id, with the same approved code and the same
+  TEE key: the DAO still answers `is_vault_verified == true`, `outlayer
+  vault status` shows it locked with no recovery, and the keystore
+  serves it with the master the parent already holds.
 - A `parent` controlled by a multisig or a contract shifts the trust
   from "the customer" to "the customer's signers".
 
@@ -264,7 +267,9 @@ exit — name it only from `parent`'s own account.
 ### Who can derive a vault's master
 
 Only the keystore, while the vault is locked, and the parent, after
-it has finalized a recovery:
+it has finalized a recovery. The parent keeps the master after that:
+a vault deleted and created again under the same id is served again,
+with the same master ([For end-users](#what-it-does-not-guarantee-at-this-stage)).
 
 * `request_master` is the vault's only path to MPC, and it is a
   self-call: a transaction from any other account is refused

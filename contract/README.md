@@ -367,13 +367,19 @@ caller is the owner.
   (`WasmUrl` or `GitHub`, held to the same rules as in `request_execution`);
   it becomes the active version. Attach the storage deposit; the panic names
   the figure and the excess is refunded.
-- `add_version(project_name, source, set_active)` (payable).
-- `set_active_version(project_name, version_key)`.
+- `add_version(project_name, source, set_active)` (payable) — charges the
+  bytes the version writes plus its key's bytes, which pay for the project
+  record growing when the version becomes active; the excess is refunded.
+- `set_active_version(project_name, version_key)` — no deposit.
 - `remove_version(project_name, version_key)` — not the active one; refunds
   the version's deposit.
-- `delete_project(project_name)` — refunds the project's deposit and emits
-  `system_event` `ProjectStorageCleanup { project_id, project_uuid, timestamp }`
-  so workers erase its storage.
+- `delete_project(project_name)` — removes every version, refunds the
+  project's and the versions' deposits and emits `system_event`
+  `ProjectStorageCleanup { project_id, project_uuid, timestamp }` so workers
+  erase its storage.
+
+Every deposit is the storage the write measurably took
+(`env::storage_usage` before and after), at `STORAGE_PRICE_PER_BYTE`.
 
 A version key is the wasm hash for a `WasmUrl` source and `{repo}@{commit}`
 for a `GitHub` one.

@@ -2811,6 +2811,17 @@ async fn update_user_secrets_handler(
     // would remove it. Refusing what is being written is the whole rule; what
     // is already written is the worker's second lock to neutralize.
     reject_reserved_secret_keys(req.secrets.keys().map(String::as_str))?;
+    // As on `/add_generated_secret`: each spec is generated inline.
+    if let Some(specs) = &req.generate_protected {
+        if specs.len() > MAX_GENERATED_SECRETS {
+            return Err(ApiError::BadRequest(format!(
+                "too many generated secrets in one request: {} (limit {}). \
+                 Split them across several calls.",
+                specs.len(),
+                MAX_GENERATED_SECRETS
+            )));
+        }
+    }
 
     // The vault the request names for the new write. A request that names
     // none keeps the row under the scope it is stored with (read from the
@@ -2854,9 +2865,10 @@ async fn update_user_secrets_handler(
     }
 
     if req.signed_message != expected_message {
+        // Lengths only: the request is unauthenticated here, and its text is the caller's.
         tracing::warn!(
-            expected = %expected_message,
-            received = %req.signed_message,
+            expected_len = expected_message.len(),
+            received_len = req.signed_message.len(),
             "Message format mismatch"
         );
         return Err(ApiError::BadRequest(format!(
@@ -2867,10 +2879,8 @@ async fn update_user_secrets_handler(
 
     // 2. Verify NEAR signature (NEP-413)
     tracing::info!(
-        message = %req.signed_message,
+        message_len = req.signed_message.len(),
         public_key = %crate::near::key_for_display(&req.public_key),
-        nonce = %req.nonce,
-        recipient = %req.recipient,
         signature_len = req.signature.len(),
         "Verifying NEP-413 signature"
     );
@@ -2886,10 +2896,8 @@ async fn update_user_secrets_handler(
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                message = %req.signed_message,
+                message_len = req.signed_message.len(),
                 public_key = %crate::near::key_for_display(&req.public_key),
-                nonce = %req.nonce,
-                recipient = %req.recipient,
                 "❌ NEP-413 signature verification failed"
             );
             // A signature that does not verify is a refusal, not a keystore
