@@ -60,7 +60,7 @@ const HOSTCALL_FUEL_BYTES: usize = 128 << 20;
 /// * Host objects (streams, pollables, HTTP headers and bodies, files):
 ///   16,384 alive at once.
 /// * Core instances: 256. Each holds its context in host memory, outside the
-///   memory limit. The most any deployed component creates is 36.
+///   memory limit. The most any deployed component creates is 51 (testnet).
 /// * A growth past a limit is REFUSED as the wasm spec has it — `memory.grow`
 ///   returns -1 and the guest's allocator fails in its own words — never
 ///   trapped.
