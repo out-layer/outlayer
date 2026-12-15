@@ -746,6 +746,13 @@ pub fn manifest_from_wasm(wasm: &[u8]) -> Result<Option<ProjectManifest>, String
 ///
 /// Kept separate from the wasmtime plumbing that calls it so the decision and
 /// its audit side-effect can be tested without standing up a runtime.
+/// The egress records the coordinator keeps for one execution; the worker
+/// holds one more, so the coordinator sees that the run went past them.
+pub const MAX_EGRESS_RECORDS: usize = 1_000;
+
+/// The longest host an egress record carries: a DNS name's limit.
+const MAX_EGRESS_HOST_CHARS: usize = 253;
+
 pub fn decide_egress(
     policy: &NetworkPolicy,
     host: Option<&str>,
@@ -764,9 +771,16 @@ pub fn decide_egress(
 
     // A poisoned log must not take the decision with it: refusing is still
     // refusing even if we cannot write the line, and allowing is still allowing.
+    // The log lives in the worker's memory while the guest runs, and a refused
+    // request costs the guest nothing: it holds what the coordinator keeps
+    // (`MAX_EGRESS_RECORDS`) and one more, which tells the coordinator the run
+    // went past it, with every host cut to the length of a DNS name.
     if let Ok(mut log) = log.lock() {
+        if log.len() > MAX_EGRESS_RECORDS {
+            return reason;
+        }
         log.push(EgressRecord {
-            host: host.unwrap_or_default().to_string(),
+            host: host.unwrap_or_default().chars().take(MAX_EGRESS_HOST_CHARS).collect(),
             bytes,
             allowed: reason.is_none(),
             reason: reason.clone(),
@@ -1503,6 +1517,23 @@ mod tests {
             assert_eq!(records.len(), 2);
             assert!(records.iter().all(|r| !r.allowed));
         }
+    }
+
+    /// A guest that loops on refused requests holds the log at what the
+    /// coordinator keeps plus one, every host cut to a DNS name's length, and
+    /// every decision past that is still made.
+    #[test]
+    fn the_egress_log_of_a_run_is_bounded() {
+        let policy = NetworkPolicy::Allowlist(vec!["a.example".into()]);
+        let log = log();
+        let long_host = "h".repeat(70_000);
+        for _ in 0..(MAX_EGRESS_RECORDS + 500) {
+            assert!(decide_egress(&policy, Some(&long_host), None, 30, &log).is_some());
+        }
+        assert!(decide_egress(&policy, Some("a.example"), None, 30, &log).is_none());
+        let records = log.lock().unwrap();
+        assert_eq!(records.len(), MAX_EGRESS_RECORDS + 1);
+        assert!(records.iter().all(|r| r.host.len() == 253));
     }
 
     #[test]

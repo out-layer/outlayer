@@ -28,6 +28,8 @@ pub struct VrfHostState {
     sender_id: String,
     /// Blocking HTTP client for keystore calls
     http_client: reqwest::blocking::Client,
+    /// When the run this state serves ends: no request waits past it.
+    run_end: crate::run_end::RunEnd,
     /// Keystore base URL
     keystore_url: String,
     /// Auth token for keystore
@@ -41,6 +43,9 @@ pub struct VrfHostState {
     /// Max VRF calls per execution
     max_calls: u32,
 }
+
+/// How long one keystore request may take, unless the run ends sooner.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl VrfHostState {
     /// Create VRF host state
@@ -56,7 +61,7 @@ impl VrfHostState {
         job_ticket: Option<String>,
     ) -> Self {
         let http_client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(REQUEST_TIMEOUT)
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
             .expect("failed to build VRF HTTP client");
@@ -65,6 +70,7 @@ impl VrfHostState {
             request_id,
             sender_id: sender_id.to_string(),
             http_client,
+            run_end: crate::run_end::RunEnd::default(),
             keystore_url: keystore_url.to_string(),
             auth_token: auth_token.to_string(),
             tee_session_id,
@@ -72,6 +78,12 @@ impl VrfHostState {
             call_count: 0,
             max_calls: 10,
         }
+    }
+
+    /// This state, serving a run that ends at `run_end`.
+    pub fn until(mut self, run_end: crate::run_end::RunEnd) -> Self {
+        self.run_end = run_end;
+        self
     }
 }
 
@@ -115,6 +127,7 @@ impl near::vrf::api::Host for VrfHostState {
         let mut request = self
             .http_client
             .post(&url)
+            .timeout(self.run_end.cap(REQUEST_TIMEOUT))
             .header("Authorization", format!("Bearer {}", self.auth_token))
             .json(&serde_json::json!({
                 "alpha": alpha,
@@ -173,7 +186,7 @@ impl near::vrf::api::Host for VrfHostState {
 
         let url = format!("{}/vrf/pubkey", self.keystore_url);
 
-        match self.http_client.get(&url).send() {
+        match self.http_client.get(&url).timeout(self.run_end.cap(REQUEST_TIMEOUT)).send() {
             Ok(response) => {
                 if !response.status().is_success() {
                     let status = response.status();
@@ -213,6 +226,7 @@ mod tests {
             request_id,
             sender_id: sender_id.to_string(),
             http_client: reqwest::blocking::Client::new(),
+            run_end: crate::run_end::RunEnd::default(),
             keystore_url: "http://localhost:0".to_string(),
             auth_token: String::new(),
             tee_session_id: None,

@@ -15,6 +15,7 @@ mod callers;
 mod connector_manifest;
 mod outlayer_rpc;
 mod outlayer_storage;
+mod run_end;
 mod outlayer_payment;
 mod outlayer_vrf;
 mod outlayer_wallet;

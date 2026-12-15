@@ -59,6 +59,8 @@ const HOSTCALL_FUEL_BYTES: usize = 128 << 20;
 ///   measured) has at most 2 tables of at most 9,185 elements.
 /// * Host objects (streams, pollables, HTTP headers and bodies, files):
 ///   16,384 alive at once.
+/// * Core instances: 256. Each holds its context in host memory, outside the
+///   memory limit. The most any deployed component creates is 36.
 /// * A growth past a limit is REFUSED as the wasm spec has it — `memory.grow`
 ///   returns -1 and the guest's allocator fails in its own words — never
 ///   trapped.
@@ -67,6 +69,7 @@ pub(crate) const STORE_LIMITS: StoreLimitsConfig = StoreLimitsConfig {
     tables: 16,
     table_elements: 20_000,
     resources: 16_384,
+    instances: 256,
     trap_on_grow_failure: false,
 };
 
@@ -248,6 +251,13 @@ pub async fn execute(
         e
     }).context("Failed to instantiate component")?;
 
+    // When the run's time is up. Guest HTTP and every host call made for the
+    // run wait for an answer no longer than this (`run_end`).
+    let timeout_secs = limits.max_execution_seconds.max(5);
+    let time_limit = std::time::Duration::from_secs(timeout_secs);
+    let run_deadline = std::time::Instant::now() + time_limit;
+    let run_end = crate::run_end::RunEnd::at(run_deadline);
+
     // Each service's client is built only for a component that imports it:
     // a client is a thread, a runtime and a TLS setup.
     let rpc_available = exec_ctx.and_then(|ctx| ctx.outlayer_rpc.as_ref()).is_some();
@@ -259,7 +269,8 @@ pub async fn execute(
                 100,  // max_calls
                 true, // allow_transactions
                 None, // No default signer - WASM provides signing keys
-            )?;
+            )?
+            .until(run_end);
             Some(RpcHostState::new(proxy))
         }
         _ => None,
@@ -267,7 +278,7 @@ pub async fn execute(
 
     let storage = match exec_ctx.and_then(|ctx| ctx.storage_config.as_ref()) {
         Some(storage_config) if imports_any("near:storage/api") => Some(StorageHostState::from_client(
-            StorageClient::new(storage_config.clone()).context("Failed to create storage client")?,
+            StorageClient::new(storage_config.clone()).context("Failed to create storage client")?.until(run_end),
         )),
         _ => None,
     };
@@ -290,7 +301,7 @@ pub async fn execute(
             &vrf_cfg.keystore_auth_token,
             vrf_cfg.tee_session_id.clone(),
             vrf_cfg.job_ticket.clone(),
-        )),
+        ).until(run_end)),
         _ => None,
     };
 
@@ -306,7 +317,8 @@ pub async fn execute(
             &wallet_cfg.wallet_auth_token,
             wallet_cfg.tee_session_id.clone(),
             wallet_cfg.connector_id.as_deref(),
-        ),
+        )
+        .until(run_end),
         None => WalletHostState::absent(),
     });
 
@@ -339,12 +351,10 @@ pub async fn execute(
         debug!("🔒 Outbound allowlist active: {:?}", network_policy);
     }
 
-    let timeout_secs = limits.max_execution_seconds.max(5);
-    let time_limit = std::time::Duration::from_secs(timeout_secs);
     let (stop, cancel) = RunStop::new();
     let memory_limit = limits.max_memory_mb as usize * 1024 * 1024;
     // The run's request bodies together are held to its memory limit.
-    let hooks = GuestHttp::new(network_policy, egress_log, std::time::Instant::now() + time_limit, stop.clone(), cancel.clone(), memory_limit);
+    let hooks = GuestHttp::new(network_policy, egress_log, run_deadline, stop.clone(), cancel.clone(), memory_limit);
     let http_timeouts = hooks.timeouts();
 
     // No raw sockets, ever: the guest's only way to the network is
@@ -907,6 +917,31 @@ mod run_tests {
         let failed = failure(run(&busy, &limits(5)).await);
         assert!(failed.penalty, "{}", failed.message);
         assert!(failed.message.contains("timed out after 5 seconds"), "{}", failed.message);
+    }
+
+    /// A component that instantiates `extra` empty core modules besides the
+    /// one that exports `run`.
+    fn instances(extra: usize) -> Vec<u8> {
+        let empties: String = (0..extra).map(|_| "(core instance (instantiate $empty))").collect();
+        wat::parse_str(format!(
+            r#"(component
+                (core module $empty)
+                {empties}
+                (core module $m (func (export "run") (result i32) (i32.const 0)))
+                (core instance $i (instantiate $m))
+                (func $run (result (result)) (canon lift (core func $i "run")))
+                (instance $iface (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.0" (instance $iface)))"#
+        ))
+        .expect("the test component assembles")
+    }
+
+    /// Core instances live in host memory: no more than the store limits allow.
+    #[tokio::test]
+    async fn core_instances_past_the_store_limit_are_refused() {
+        let allowed = super::STORE_LIMITS.instances;
+        run(&instances(allowed - 1), &limits(5)).await.expect("as many instances as allowed run");
+        assert!(run(&instances(allowed), &limits(5)).await.is_err());
     }
 
     /// Tables live outside the run's memory limit: more of them, or larger,

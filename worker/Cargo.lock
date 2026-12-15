@@ -1958,7 +1958,7 @@ dependencies = [
 [[package]]
 name = "defuse-outlayer-host"
 version = "0.0.0-dev"
-source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=c69ab9a2ca13aee061012e17318a9c5c192e831f#c69ab9a2ca13aee061012e17318a9c5c192e831f"
+source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=5ca2aaf5ccfd753830731e895079dff737752079#5ca2aaf5ccfd753830731e895079dff737752079"
 dependencies = [
  "defuse-crypto",
  "defuse-kdf",
@@ -1972,7 +1972,7 @@ dependencies = [
 [[package]]
 name = "defuse-outlayer-kdf"
 version = "0.0.0-dev"
-source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=c69ab9a2ca13aee061012e17318a9c5c192e831f#c69ab9a2ca13aee061012e17318a9c5c192e831f"
+source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=5ca2aaf5ccfd753830731e895079dff737752079#5ca2aaf5ccfd753830731e895079dff737752079"
 dependencies = [
  "defuse-kdf",
  "digest 0.11.3",
@@ -1983,7 +1983,7 @@ dependencies = [
 [[package]]
 name = "defuse-outlayer-kdf-app"
 version = "0.0.0-dev"
-source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=c69ab9a2ca13aee061012e17318a9c5c192e831f#c69ab9a2ca13aee061012e17318a9c5c192e831f"
+source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=5ca2aaf5ccfd753830731e895079dff737752079#5ca2aaf5ccfd753830731e895079dff737752079"
 dependencies = [
  "borsh",
  "defuse-kdf",
@@ -1995,7 +1995,7 @@ dependencies = [
 [[package]]
 name = "defuse-outlayer-primitives"
 version = "0.0.0-dev"
-source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=c69ab9a2ca13aee061012e17318a9c5c192e831f#c69ab9a2ca13aee061012e17318a9c5c192e831f"
+source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=5ca2aaf5ccfd753830731e895079dff737752079#5ca2aaf5ccfd753830731e895079dff737752079"
 dependencies = [
  "borsh",
  "derive_more",
@@ -2007,7 +2007,7 @@ dependencies = [
 [[package]]
 name = "defuse-outlayer-signer"
 version = "0.0.0-dev"
-source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=c69ab9a2ca13aee061012e17318a9c5c192e831f#c69ab9a2ca13aee061012e17318a9c5c192e831f"
+source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=5ca2aaf5ccfd753830731e895079dff737752079#5ca2aaf5ccfd753830731e895079dff737752079"
 dependencies = [
  "async-trait",
  "defuse-kdf",
@@ -2021,7 +2021,7 @@ dependencies = [
 [[package]]
 name = "defuse-outlayer-vm-runner"
 version = "0.0.0-dev"
-source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=c69ab9a2ca13aee061012e17318a9c5c192e831f#c69ab9a2ca13aee061012e17318a9c5c192e831f"
+source = "git+ssh://git@github.com/zavodil/defuse-outlayer-upstream.git?rev=5ca2aaf5ccfd753830731e895079dff737752079#5ca2aaf5ccfd753830731e895079dff737752079"
 dependencies = [
  "anyhow",
  "defuse-outlayer-host",
@@ -7188,7 +7188,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

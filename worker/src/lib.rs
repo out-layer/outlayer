@@ -12,6 +12,7 @@ pub mod callers;
 pub mod connector_manifest;
 pub mod outlayer_rpc;
 pub mod outlayer_storage;
+pub mod run_end;
 pub mod outlayer_payment;
 pub mod outlayer_vrf;
 pub mod outlayer_wallet;

@@ -115,18 +115,29 @@ fn default_true() -> bool {
 pub struct StorageClient {
     client: reqwest::blocking::Client,
     config: StorageConfig,
+    /// When the run this client serves ends: no request waits past it.
+    run_end: crate::run_end::RunEnd,
 }
+
+/// How long one request may take, unless the run ends sooner.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl StorageClient {
     /// Create a new storage client
     pub fn new(config: StorageConfig) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(REQUEST_TIMEOUT)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("Failed to create HTTP client")?;
 
-        Ok(Self { client, config })
+        Ok(Self { client, config, run_end: crate::run_end::RunEnd::default() })
+    }
+
+    /// This client, serving a run that ends at `run_end`.
+    pub fn until(mut self, run_end: crate::run_end::RunEnd) -> Self {
+        self.run_end = run_end;
+        self
     }
 
     /// Build a keystore request with auth headers (Bearer token + optional X-TEE-Session)
@@ -134,6 +145,7 @@ impl StorageClient {
         let mut req = self
             .client
             .request(method, format!("{}{}", self.config.keystore_url, path))
+            .timeout(self.run_end.cap(REQUEST_TIMEOUT))
             .header("Authorization", format!("Bearer {}", self.config.keystore_token))
             .header("Content-Type", "application/json");
         if let Some(ref session_id) = self.config.keystore_tee_session_id {
@@ -152,6 +164,7 @@ impl StorageClient {
         let mut req = self
             .client
             .request(method, format!("{}{}", self.config.coordinator_url, path))
+            .timeout(self.run_end.cap(REQUEST_TIMEOUT))
             .header("Authorization", format!("Bearer {}", self.config.coordinator_token))
             .header("Content-Type", "application/json");
         if let Some(ref session_id) = self.config.coordinator_tee_session_id {

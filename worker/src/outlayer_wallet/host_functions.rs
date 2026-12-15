@@ -146,6 +146,8 @@ pub struct WalletHostState {
     /// Blocking HTTP client for coordinator wallet API calls; none on a run
     /// with no wallet, which makes no request.
     http_client: Option<reqwest::blocking::Client>,
+    /// When the run this state serves ends: no request waits past it.
+    run_end: crate::run_end::RunEnd,
     /// Coordinator base URL (e.g. "http://localhost:8080")
     coordinator_url: String,
     /// Wallet signature for authenticating requests
@@ -162,6 +164,9 @@ pub struct WalletHostState {
     /// an ordinary project, which then has no sub-keys.
     connector_id: Option<String>,
 }
+
+/// How long one coordinator request may take, unless the run ends sooner.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl WalletHostState {
     /// Create wallet host state
@@ -180,7 +185,7 @@ impl WalletHostState {
         connector_id: Option<&str>,
     ) -> Self {
         let http_client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(REQUEST_TIMEOUT)
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
             .expect("failed to build wallet HTTP client");
@@ -189,6 +194,7 @@ impl WalletHostState {
             wallet_id: wallet_id.to_string(),
             absent: false,
             http_client: Some(http_client),
+            run_end: crate::run_end::RunEnd::default(),
             coordinator_url: coordinator_url.to_string(),
             wallet_auth_token: wallet_auth_token.to_string(),
             tee_session_id,
@@ -196,6 +202,12 @@ impl WalletHostState {
             max_calls: MAX_CALLS,
             connector_id: connector_id.map(str::to_string),
         }
+    }
+
+    /// This state, serving a run that ends at `run_end`.
+    pub fn until(mut self, run_end: crate::run_end::RunEnd) -> Self {
+        self.run_end = run_end;
+        self
     }
 
     /// The state of a run that has no wallet. It holds no wallet id and no
@@ -206,6 +218,7 @@ impl WalletHostState {
             wallet_id: String::new(),
             absent: true,
             http_client: None,
+            run_end: crate::run_end::RunEnd::default(),
             coordinator_url: String::new(),
             wallet_auth_token: String::new(),
             tee_session_id: None,
@@ -349,6 +362,7 @@ impl WalletHostState {
 
         // Add internal auth headers
         request_builder = request_builder
+            .timeout(self.run_end.cap(REQUEST_TIMEOUT))
             .header("X-Wallet-Id", &self.wallet_id)
             .header("X-Internal-Wallet-Auth", &self.wallet_auth_token);
         if let Some(session_id) = &self.tee_session_id {
@@ -749,6 +763,7 @@ mod tests {
             wallet_id: "ed25519:abc123".to_string(),
             absent: false,
             http_client: Some(reqwest::blocking::Client::new()),
+            run_end: crate::run_end::RunEnd::default(),
             coordinator_url: "http://localhost:9999".to_string(),
             wallet_auth_token: "test-token".to_string(),
             tee_session_id: None,
