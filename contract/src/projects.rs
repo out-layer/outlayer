@@ -175,12 +175,13 @@ impl Contract {
             version_key
         );
 
-        // Measured as in `create_project`: the version, and the project record
-        // when it becomes active, with the deposit written over a placeholder.
-        // On top, the bytes of the version's key: what the project record may
-        // grow by when this version becomes active later, which
-        // `set_active_version` then needs no deposit for. All of it comes back
-        // with the version.
+        // Measured as in `create_project`: the version's own bytes, with the
+        // deposit written over a placeholder. On top, the bytes of the
+        // version's key: what the project record grows by at most when this
+        // version becomes active, now or later through `set_active_version`,
+        // which then needs no deposit. The record's rewrite is not measured
+        // here: a shorter key would shrink it and pay for the version's bytes.
+        // All of it comes back with the version.
         let before = env::storage_usage();
         let mut version_info = VersionInfo {
             source: source.clone(),
@@ -189,11 +190,11 @@ impl Contract {
         };
         versions.insert(&version_key, &version_info);
         self.project_versions.insert(&project.uuid, &versions);
+        let bytes = env::storage_usage().saturating_sub(before) + version_key.len() as u64;
         if set_active {
             project.active_version = version_key.clone();
             self.projects.insert(&project_id, &project);
         }
-        let bytes = env::storage_usage().saturating_sub(before) + version_key.len() as u64;
         let required_deposit = bytes as u128 * STORAGE_PRICE_PER_BYTE;
         version_info.storage_deposit = required_deposit;
         versions.insert(&version_key, &version_info);
