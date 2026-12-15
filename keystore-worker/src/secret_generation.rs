@@ -38,6 +38,10 @@ pub fn is_generation_directive(value: &str) -> bool {
 /// let pass = generate_secret("generate_outlayer_secret:password:64")?;
 /// // Returns: "Abc123XyZ..." (64 alphanumeric chars)
 /// ```
+/// The longest password `password:N` generates: the request names the
+/// length, and the keystore builds it in memory before anything is checked.
+const MAX_PASSWORD_LENGTH: usize = 1024;
+
 pub fn generate_secret(spec: &str) -> Result<String> {
     // Remove prefix
     let spec_without_prefix = spec
@@ -62,6 +66,10 @@ pub fn generate_secret(spec: &str) -> Result<String> {
             } else {
                 32 // default
             };
+            anyhow::ensure!(
+                (1..=MAX_PASSWORD_LENGTH).contains(&length),
+                "Invalid password length: {length} (from 1 to {MAX_PASSWORD_LENGTH})"
+            );
             generate_password(length)
         }
         _ => Err(anyhow::anyhow!("Unknown secret type: {}", secret_type)),
@@ -103,6 +111,14 @@ fn generate_password(length: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_length_past_the_bound_is_refused() {
+        assert_eq!(generate_secret(&format!("{GENERATION_PREFIX}password:{MAX_PASSWORD_LENGTH}")).unwrap().len(), MAX_PASSWORD_LENGTH);
+        assert!(generate_secret(&format!("{GENERATION_PREFIX}password:{}", MAX_PASSWORD_LENGTH + 1)).is_err());
+        assert!(generate_secret(&format!("{GENERATION_PREFIX}password:18446744073709551615")).is_err());
+        assert!(generate_secret(&format!("{GENERATION_PREFIX}password:0")).is_err());
+    }
 
     #[test]
     fn test_is_generation_directive() {
