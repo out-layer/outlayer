@@ -467,7 +467,10 @@ A copy of the master taken before the exit is not affected by it — see
   the wallet's NEAR key comes only from the master this exit recovers:
   Phase A, then B.1 and B.2, then the same close and claim.
 - **The dashboard** shows the vault as `UNLOCKED (recovered)`. Unlock
-  is one-way: no method re-locks a vault.
+  is one-way for this account: no method re-locks it. An account
+  deleted and created again under the same id is a vault the DAO
+  still counts as verified, and OutLayer serves it again — with the
+  master you already hold.
 
 You can deploy a **new** vault under the same parent at any time, on
 another sub-account name (`outlayer vault init --name <other>`).

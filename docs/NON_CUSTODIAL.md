@@ -297,13 +297,14 @@ create, and that contract becomes the issuer of your master secret:
 | The vault has no full-access key from the moment it is deployed | It is created in a single atomic transaction; its only key is a function-call key restricted to the MPC derivation call. That key cannot add keys, deploy code, or call anything else |
 | The code is a version the DAO approved | The contract is referenced by hash as a published global contract. `outlayer vault verify <vault_id>` runs five independent on-chain checks, including that the hash is on the DAO's whitelist and that no unexpected access key exists |
 | Your master is derived through the MPC network from **your** account | The derivation is a transaction on your vault, so its identity, and every issuance of it, are yours to audit |
-| You can take it over unilaterally | Your parent account starts recovery; after an exit window you chose at deployment and that is readable on chain before anyone deposits, `finalize_recovery` deletes every OutLayer key and installs your key as the vault's only full-access key |
+| You can take it over unilaterally | Your parent account starts recovery; after an exit window you chose at deployment, `finalize_recovery` deletes every OutLayer key and installs your key as the vault's only full-access key |
 | You can take it over if we stop | If the DAO declares cessation, the same recovery opens on a fixed delay without any further action from us |
 
-The trade-off is stated plainly on the vaults documentation: after the
-exit window, the vault's parent can move the funds. That is the escape
-hatch working as designed, and it is why the window is on chain for
-counterparties to read before they deposit.
+The trade-off is stated plainly on the vaults documentation: the
+vault's parent can take the keys of the vault's wallets whenever it
+chooses, and OutLayer does not protect the vault's users from that.
+That is the escape hatch working as designed; whoever deposits into a
+vault's wallet trusts its parent as a custodian.
 
 ## 8. Leaving OutLayer
 
