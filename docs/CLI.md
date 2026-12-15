@@ -220,7 +220,8 @@ outlayer secrets access --project alice.near/oracle --drop-callers              
 outlayer secrets update '{"NEW_KEY":"val"}' --project alice.near/my-agent
 outlayer secrets update --generate PROTECTED_NEW:ed25519
 
-# Generation types: hex16, hex32, hex64, ed25519, ed25519_seed, password, password:N
+# Generation types: hex16, hex32, hex64, ed25519, ed25519_seed, password, password:N (N = 1–1024)
+# At most 16 generated secrets per request
 
 # List / delete
 outlayer secrets list
