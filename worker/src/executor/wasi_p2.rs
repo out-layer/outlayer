@@ -166,10 +166,12 @@ const MAX_MODULE_GLOBALS: u32 = 10_000;
 /// function in host memory. The most any deployed module defines is 18,609.
 const MAX_MODULE_FUNCTIONS: u32 = 200_000;
 
-/// Refuses a component whose core modules define more globals or functions
-/// than [`MAX_MODULE_GLOBALS`] / [`MAX_MODULE_FUNCTIONS`]: with up to
+/// Refuses a component whose core modules define, or import, more globals or
+/// functions than [`MAX_MODULE_GLOBALS`] / [`MAX_MODULE_FUNCTIONS`]: with up to
 /// `STORE_LIMITS.instances` instances of each, their contexts would hold host
-/// memory far past the run's memory limit. Read before anything is compiled.
+/// memory far past the run's memory limit. Read before anything is compiled,
+/// with the parser version wasmtime itself uses, so a binary it cannot read is
+/// one the compiler refuses too.
 fn check_core_modules(wasm_bytes: &[u8]) -> Result<()> {
     for payload in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
         match payload {
@@ -181,6 +183,24 @@ fn check_core_modules(wasm_bytes: &[u8]) -> Result<()> {
                 "Not supported: a core module of this component defines {} functions, more than {MAX_MODULE_FUNCTIONS}",
                 functions.count()
             ),
+            Ok(wasmparser::Payload::ImportSection(imports)) => {
+                let (mut functions, mut globals) = (0u32, 0u32);
+                for import in imports.into_imports() {
+                    // A binary the parser cannot read is the compiler's to refuse, in its own words.
+                    let Ok(import) = import else { return Ok(()) };
+                    match import.ty {
+                        wasmparser::TypeRef::Func(_) => functions += 1,
+                        wasmparser::TypeRef::Global(_) => globals += 1,
+                        _ => {}
+                    }
+                }
+                if functions > MAX_MODULE_FUNCTIONS {
+                    anyhow::bail!("Not supported: a core module of this component imports {functions} functions, more than {MAX_MODULE_FUNCTIONS}");
+                }
+                if globals > MAX_MODULE_GLOBALS {
+                    anyhow::bail!("Not supported: a core module of this component imports {globals} globals, more than {MAX_MODULE_GLOBALS}");
+                }
+            }
             // A binary the parser cannot read is the compiler's to refuse, in its own words.
             Err(_) => return Ok(()),
             _ => {}
@@ -1060,6 +1080,17 @@ mod run_tests {
             .await
             .expect_err("one more is refused");
         assert!(format!("{error:#}").contains("globals"), "{error:#}");
+    }
+
+    /// Imported globals count against the same bound, before anything is compiled.
+    #[tokio::test]
+    async fn a_module_importing_too_many_globals_is_refused() {
+        let imports: String = (0..=super::MAX_MODULE_GLOBALS).map(|i| format!("(import \"x\" \"g{i}\" (global i32))")).collect();
+        let run_ok = r#"(func (export "run") (result i32) (i32.const 0))"#;
+        let error = run(&component(&format!("{imports} {run_ok}")), &limits(5))
+            .await
+            .expect_err("refused");
+        assert!(format!("{error:#}").contains("imports"), "{error:#}");
     }
 
     /// Tables live outside the run's memory limit: more of them, or larger,

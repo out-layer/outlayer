@@ -52,7 +52,7 @@ http-body-util = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 webpki-roots = "1"
-wasmparser = "0.220"
+wasmparser = "0.263"
 
 # Docker client
 bollard = "0.17"
