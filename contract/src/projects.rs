@@ -18,12 +18,6 @@ use crate::*;
 use near_sdk::collections::UnorderedMap;
 use near_sdk::{env, log, near_bindgen, Promise};
 
-/// Base storage overhead for a project entry
-const PROJECT_BASE_STORAGE: u64 = 200;
-
-/// Base storage overhead for a version entry
-const VERSION_BASE_STORAGE: u64 = 150;
-
 #[near_bindgen]
 impl Contract {
     // =========================================================================
@@ -75,52 +69,54 @@ impl Contract {
         // Get version key from source
         let version_key = Self::get_version_key(&source);
 
-        // Calculate storage cost for project + first version
-        let project_storage = self.calculate_project_storage_size(&project_id, &uuid);
-        let version_storage = self.calculate_version_storage_size(&source);
-        let total_storage = project_storage + version_storage;
-        let required_deposit = total_storage as u128 * STORAGE_PRICE_PER_BYTE;
-        let attached_deposit = env::attached_deposit().as_yoctonear();
+        // The storage is measured, not estimated: each record is written with
+        // its deposit field holding a placeholder of the same width (a u128),
+        // so the bytes it takes are known before the deposit is settled, and
+        // the real figure overwrites the placeholder at the same size.
+        let before = env::storage_usage();
 
-        assert!(
-            attached_deposit >= required_deposit,
-            "Insufficient storage deposit. Required: {} yoctoNEAR, attached: {} yoctoNEAR",
-            required_deposit,
-            attached_deposit
-        );
-
-        // Create project with first version as active
-        let project = Project {
+        let mut project = Project {
             uuid: uuid.clone(),
             owner: caller.clone(),
             name: name.clone(),
             active_version: version_key.clone(),
             created_at: env::block_timestamp(),
-            storage_deposit: project_storage as u128 * STORAGE_PRICE_PER_BYTE,
+            storage_deposit: 0,
         };
-
         self.projects.insert(&project_id, &project);
-
-        // Initialize versions map and add first version
-        let mut versions: UnorderedMap<String, VersionInfo> = UnorderedMap::new(
-            StorageKey::ProjectVersions { project_uuid: uuid.clone() }
-        );
-
-        let version_info = VersionInfo {
-            source: source.clone(),
-            added_at: env::block_timestamp(),
-            storage_deposit: version_storage as u128 * STORAGE_PRICE_PER_BYTE,
-        };
-        versions.insert(&version_key, &version_info);
-        self.project_versions.insert(&uuid, &versions);
-
-        // Add to user index
         let mut user_projects = self
             .user_projects_index
             .get(&caller)
             .unwrap_or_else(|| UnorderedSet::new(StorageKey::UserProjectsList { account_id: caller.clone() }));
         user_projects.insert(&project_id);
         self.user_projects_index.insert(&caller, &user_projects);
+        let project_bytes = env::storage_usage().saturating_sub(before);
+
+        let mut versions: UnorderedMap<String, VersionInfo> = UnorderedMap::new(
+            StorageKey::ProjectVersions { project_uuid: uuid.clone() }
+        );
+        let mut version_info = VersionInfo {
+            source: source.clone(),
+            added_at: env::block_timestamp(),
+            storage_deposit: 0,
+        };
+        versions.insert(&version_key, &version_info);
+        self.project_versions.insert(&uuid, &versions);
+        let version_bytes = env::storage_usage().saturating_sub(before).saturating_sub(project_bytes);
+
+        project.storage_deposit = project_bytes as u128 * STORAGE_PRICE_PER_BYTE;
+        self.projects.insert(&project_id, &project);
+        version_info.storage_deposit = version_bytes as u128 * STORAGE_PRICE_PER_BYTE;
+        versions.insert(&version_key, &version_info);
+
+        let required_deposit = project.storage_deposit + version_info.storage_deposit;
+        let attached_deposit = env::attached_deposit().as_yoctonear();
+        assert!(
+            attached_deposit >= required_deposit,
+            "Insufficient storage deposit. Required: {} yoctoNEAR, attached: {} yoctoNEAR",
+            required_deposit,
+            attached_deposit
+        );
 
         // Refund excess deposit
         let excess = attached_deposit - required_deposit;
@@ -168,18 +164,6 @@ impl Contract {
 
         let version_key = Self::get_version_key(&source);
 
-        // Calculate storage cost
-        let version_storage = self.calculate_version_storage_size(&source);
-        let required_deposit = version_storage as u128 * STORAGE_PRICE_PER_BYTE;
-        let attached_deposit = env::attached_deposit().as_yoctonear();
-
-        assert!(
-            attached_deposit >= required_deposit,
-            "Insufficient storage deposit. Required: {} yoctoNEAR, attached: {} yoctoNEAR",
-            required_deposit,
-            attached_deposit
-        );
-
         // Get versions map
         let mut versions = self.project_versions.get(&project.uuid)
             .expect("Project versions not found");
@@ -191,20 +175,36 @@ impl Contract {
             version_key
         );
 
-        // Add version
-        let version_info = VersionInfo {
+        // Measured as in `create_project`: the version, and the project record
+        // when it becomes active, with the deposit written over a placeholder.
+        // On top, the bytes of the version's key: what the project record may
+        // grow by when this version becomes active later, which
+        // `set_active_version` then needs no deposit for. All of it comes back
+        // with the version.
+        let before = env::storage_usage();
+        let mut version_info = VersionInfo {
             source: source.clone(),
             added_at: env::block_timestamp(),
-            storage_deposit: required_deposit,
+            storage_deposit: 0,
         };
         versions.insert(&version_key, &version_info);
         self.project_versions.insert(&project.uuid, &versions);
-
-        // Update active version if requested
         if set_active {
             project.active_version = version_key.clone();
             self.projects.insert(&project_id, &project);
         }
+        let bytes = env::storage_usage().saturating_sub(before) + version_key.len() as u64;
+        let required_deposit = bytes as u128 * STORAGE_PRICE_PER_BYTE;
+        version_info.storage_deposit = required_deposit;
+        versions.insert(&version_key, &version_info);
+
+        let attached_deposit = env::attached_deposit().as_yoctonear();
+        assert!(
+            attached_deposit >= required_deposit,
+            "Insufficient storage deposit. Required: {} yoctoNEAR, attached: {} yoctoNEAR",
+            required_deposit,
+            attached_deposit
+        );
 
         // Refund excess deposit
         let excess = attached_deposit - required_deposit;
@@ -228,6 +228,10 @@ impl Contract {
     // =========================================================================
 
     /// Set active version for a project
+    ///
+    /// Free: the project record grows by at most the new key's length, and
+    /// every version's deposit already holds the bytes of its key for this
+    /// (`add_version`).
     ///
     /// # Arguments
     /// * `project_name` - Name of the project
@@ -337,8 +341,15 @@ impl Contract {
             "Only project owner can delete project"
         );
 
-        // Remove versions map
-        self.project_versions.remove(&project.uuid);
+        // Remove every version, then the map: removing only the map would
+        // leave each version's entry in storage, at the contract's cost, and
+        // keep its deposit. Each version's deposit comes back with the
+        // project's.
+        let mut refund = project.storage_deposit;
+        if let Some(mut versions) = self.project_versions.remove(&project.uuid) {
+            refund += versions.values().map(|v| v.storage_deposit).sum::<u128>();
+            versions.clear();
+        }
 
         // Remove from user index
         if let Some(mut user_projects) = self.user_projects_index.get(&caller) {
@@ -350,10 +361,9 @@ impl Contract {
             }
         }
 
-        // Refund storage deposit
-        if project.storage_deposit > 0 {
+        if refund > 0 {
             Promise::new(caller.clone())
-                .transfer(NearToken::from_yoctonear(project.storage_deposit));
+                .transfer(NearToken::from_yoctonear(refund));
         }
 
         // Emit event for storage cleanup (worker will delete all data for this project)
@@ -361,7 +371,7 @@ impl Contract {
 
         log!(
             "Project deleted: project={}, uuid={}, refund={}",
-            project_id, project.uuid, project.storage_deposit
+            project_id, project.uuid, refund
         );
     }
 
@@ -733,30 +743,6 @@ impl Contract {
         }
     }
 
-    fn calculate_project_storage_size(&self, project_id: &str, uuid: &str) -> u64 {
-        PROJECT_BASE_STORAGE
-            + project_id.len() as u64  // Map key
-            + uuid.len() as u64        // uuid field
-            + 8                        // created_at
-            + 16                       // storage_deposit
-    }
-
-    fn calculate_version_storage_size(&self, source: &CodeSource) -> u64 {
-        let source_size = match source {
-            CodeSource::GitHub { repo, commit, build_target } => {
-                repo.len() + commit.len() + build_target.as_ref().map(|t| t.len()).unwrap_or(0)
-            }
-            CodeSource::WasmUrl { url, hash, build_target } => {
-                url.len() + hash.len() + build_target.as_ref().map(|t| t.len()).unwrap_or(0)
-            }
-        };
-
-        VERSION_BASE_STORAGE
-            + source_size as u64
-            + 64  // version_key
-            + 8   // added_at
-            + 16  // storage_deposit
-    }
 }
 
 /// Longest `WasmUrl.url` accepted.
