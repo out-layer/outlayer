@@ -329,6 +329,9 @@ contract; `ft_on_transfer` refuses any other token. `msg` is one of:
   `attached_usd` (at least 10000 = $0.01; less refuses the whole transfer).
 - `{"action": "top_up_payment_key", "nonce": N, "owner": "<optional>"}` — tops
   up a payment key (at least 10000 = $0.01; `owner` defaults to the sender).
+  A custody wallet funds its own keys through `POST /wallet/v1/payment-key/top-up`;
+  while its policy sets `rules.execution_deposits`, a call that names this
+  contract as `receiver_id` is refused, `deposit_balance` included.
   The worker re-encrypts the key's balance and resumes; a failure or a timeout
   returns the tokens. A top-up that cannot land — no such key, a closing key,
   a failure, a timeout — goes back to its SENDER, whoever that is: that is

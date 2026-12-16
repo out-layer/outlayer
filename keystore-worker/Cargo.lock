@@ -3639,7 +3639,7 @@ dependencies = [
 [[package]]
 name = "outlayer-custody"
 version = "0.1.0"
-source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#37fc8fe600b3bb779567d12658b6cf8d862343ec"
+source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#804584e95805eddabe76f762fd5548e06db6ccf5"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -4799,7 +4799,7 @@ dependencies = [
 [[package]]
 name = "shared-tee-helpers"
 version = "0.1.0"
-source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#37fc8fe600b3bb779567d12658b6cf8d862343ec"
+source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#804584e95805eddabe76f762fd5548e06db6ccf5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

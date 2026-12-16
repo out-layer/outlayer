@@ -44,6 +44,7 @@ nothing makes both locked.
 | Kinds | transfer, contract call, swap, withdrawal to another chain |
 | Tokens | which tokens each kind may move |
 | Limits | per transaction, and per hour, day and month, per token |
+| Money for calls | what the agent may put on its own payment keys, per transaction and per hour, day and month, apart from the limits |
 | Receivers | an allowlist or a blocklist; a payment on NEAR to an address marked exempt is not counted in the limits |
 | Approvals | M of N approvers sign the exact operation above an amount; an amount per period runs without them; a payment to an unlisted address can wait for them instead of being refused |
 | Lock | a change of the policy, the lifting of a freeze and the owner's exit need the same approvers, of whom the owner is not one (checked when the lock is stored) |
@@ -74,6 +75,38 @@ agent's token list: under the site's protected start, NEAR and the tokens with
 a limit row, so a token without one cannot be returned until the owner adds a
 row. A token on the working account's NEAR account (outside NEAR Intents)
 returns by an `ft_transfer` call, which is counted and needs calls allowed.
+
+Money the agent puts on its own payment keys to pay for calls is its own kind
+of operation, `execution_deposit`. The enclave builds its transaction: the
+OutLayer contract is its own, the stablecoin is the one that contract names,
+the swap account for NEAR is fixed in its code, and the key credited is the
+agent's own. It is held to `rules.execution_deposits` and not to the limits,
+which neither count it nor cap it; without that rule it is not capped. A kinds
+list that names `call` or `execution_deposit` permits it, the token list
+applies to the token it moves, and the address list judges it as a payment to
+the OutLayer contract: a whitelist has to name that contract, a blacklist that
+names it refuses it. It counts toward the hourly number of
+transactions. A deposit the approvers would have to sign is refused: a payment
+key is not funded through an approval, and the owner exempts deposits with
+`approval.excluded_types: ["execution_deposit"]`.
+
+While a policy sets `rules.execution_deposits`, a contract call that may pay
+into the OutLayer contract is refused, so that the cap cannot be stepped
+around: a call whose arguments name the contract as `receiver_id` (an
+`ft_transfer_call` of any token, `deposit_balance` for `attached_usd` among
+them, or an intents `ft_withdraw`), in named or positional form, and the
+contract's own `top_up_payment_key*` methods. An owner who wants such calls
+removes the cap. Without it they are judged like any other call. A contract
+call is measured by the NEAR it attaches, so a token moved inside one
+(`ft_transfer`) is not held to that token's limits: an owner who caps a token
+restricts calls by kind or by address. The same holds for a deposit made in
+two steps, through an account the agent controls: the cap on execution
+deposits is a ceiling only while calls to the token contract are closed, by
+a kinds list that names `execution_deposit` without `call` or by an address
+whitelist without the token contract. It never covers the wallet contract's
+calls, which its own policy judges, a `request_execution` with NEAR attached,
+held to the NEAR limits, or an open `intents_call`, which hands the intents
+balance over.
 
 ## 3. Roles
 

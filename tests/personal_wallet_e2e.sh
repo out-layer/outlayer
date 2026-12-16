@@ -13,6 +13,10 @@
 # which probe P2 turns into evidence: the hash our allowlist pins is the hash
 # the CHAIN reports for this artifact.
 #
+# The bytes are the global contract the chain already holds under the pinned
+# hash (`view_global_contract_code`), checked against that hash before any
+# deploy; WASM=<path> deploys a local reproducible build instead.
+#
 # Probes:
 #   P1  the kit's transaction shape works: install + w_init(1y) +
 #       w_execute_extension(AddExtension(executor), 1y) — ONE tx, three actions
@@ -47,7 +51,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/rpc.sh"
 FUNDER="${FUNDER:-}"
 EXECUTOR="${EXECUTOR:-}"
 RECIPIENT="${RECIPIENT:-}"
-WASM="${WASM:-$HOME/projects/defuse_wallet/target/near/defuse_wallet_no_sign/defuse_wallet_no_sign.wasm}"
+WASM="${WASM:-}"
 # sha256 of the reproducible no-sign build @6095765f, base58 — MUST match
 # WALLET_NO_SIGN_6095765F in shared-tee-helpers/src/binding.rs.
 PINNED_HASH_B58="BwjDnyemmBhrCyuviDGpoQAm9mdjTfrX7ZjqgZB4MHvM"
@@ -92,7 +96,28 @@ fi
 [[ -n "$FUNDER" ]]    || { echo "FUNDER=<account> is required" >&2; exit 1; }
 [[ -n "$EXECUTOR" ]]  || { echo "EXECUTOR=<account with a key> is required" >&2; exit 1; }
 [[ -n "$RECIPIENT" ]] || { echo "RECIPIENT=<account> is required" >&2; exit 1; }
-[[ -f "$WASM" ]]      || { echo "wasm not found at $WASM (WASM=<path> to override)" >&2; exit 1; }
+if [[ -z "$WASM" ]]; then
+  WASM_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pw-wasm.XXXXXX")
+  trap 'rm -rf "$WASM_DIR"' EXIT # until cleanup_created takes the trap over
+  WASM="$WASM_DIR/defuse_wallet_no_sign.wasm"
+  curl -s "$RPC_URL" -X POST -H 'Content-Type: application/json' \
+    -d "$(jq -nc --arg h "$PINNED_HASH_B58" \
+      '{jsonrpc:"2.0",id:1,method:"query",params:{request_type:"view_global_contract_code",finality:"final",code_hash:$h}}')" \
+    | jq -r '.result.code_base64 // empty' | base64 -d > "$WASM" 2>/dev/null
+  [[ -s "$WASM" ]] || { echo "the chain holds no global contract $PINNED_HASH_B58 on $NETWORK (WASM=<path> to deploy a local build)" >&2; exit 1; }
+fi
+[[ -f "$WASM" ]] || { echo "wasm not found at $WASM" >&2; exit 1; }
+WASM_HASH_B58=$(python3 -I -c '
+import hashlib, sys
+n = int.from_bytes(hashlib.sha256(open(sys.argv[1], "rb").read()).digest(), "big")
+a = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+s = ""
+while n:
+    n, r = divmod(n, 58)
+    s = a[r] + s
+print(s)' "$WASM")
+[[ "$WASM_HASH_B58" == "$PINNED_HASH_B58" ]] \
+  || { echo "the wasm at $WASM hashes to $WASM_HASH_B58, not the pinned $PINNED_HASH_B58" >&2; exit 1; }
 
 RAND=$(openssl rand -hex 3)
 ACC_A="pwa-$RAND.$FUNDER"
@@ -113,6 +138,7 @@ cleanup_created() {
     near account delete-account "$acc" beneficiary "$FUNDER" \
       network-config "$NETWORK" sign-with-keychain send >/dev/null 2>&1 || true
   done
+  [[ -n "${WASM_DIR:-}" ]] && rm -rf "$WASM_DIR"
 }
 trap cleanup_created EXIT
 

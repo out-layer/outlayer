@@ -50,6 +50,10 @@ Any account may mint for any other: `account_id` need not be the signer.
   one `ft_transfer_call` of the token.
 - **CLI**: `OUTLAYER_NETWORK=testnet outlayer keys topup <nonce> --usd 5`
   (see [CLI.md](CLI.md)).
+- **Custody wallet** (`wk_`): `POST /wallet/v1/payment-key/top-up`
+  `{"nonce": N, "amount_usdc": "5"}`, onto the wallet's own key, held to its
+  policy's `rules.execution_deposits`. While that cap is set, the raw
+  transfer below, sent as a wallet call, is refused.
 - **Raw**: `ft_transfer_call` on `usdc.fakes.testnet` with
   `receiver_id: "outlayer.testnet"`, 1 yoctoNEAR attached, and
   `msg: {"action":"top_up_payment_key","nonce":N,"owner":"<optional>"}`.

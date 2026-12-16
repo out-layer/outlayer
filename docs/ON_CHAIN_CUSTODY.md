@@ -871,7 +871,10 @@ releases nothing of the wallet contract, and the other way round.
   and a freeze does not undo it. The owner looks at what the account has
   granted before funding it. Four things no policy opens: a call to a NEAR
   Intents contract, to the keystore DAO, to the OutLayer contract, and to a
-  vault's parent-only method.
+  vault's parent-only method. While the wallet contract's policy sets
+  `rules.execution_deposits`, a call naming the OutLayer contract as
+  `receiver_id` (such as `ft_transfer_call`) is refused too. A payment key is
+  funded from the working account, under the agent's `rules.execution_deposits`.
 - **Each policy counts its own.** A policy's limits per transaction, hour,
   day and month count its own counters: an operation of the wallet contract,
   a move to the working account included, counts in the wallet contract's;

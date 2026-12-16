@@ -224,6 +224,7 @@ refused, asking or not:
 | `limit_order` (the recipient) | refused |
 | `intents_storage_deposit` (the token contract) | refused |
 | `confidential` (the recipient) | refused |
+| `execution_deposit` (the OutLayer contract, for the wallet's own payment key) | refused |
 
 A payment that asks is held to everything else first — its type, its token,
 the limits — and neither rule raises a limit.
@@ -238,6 +239,28 @@ chain, and the same string elsewhere is another holder — and so is a call or
 any other kind aimed at it: a NEP-141 token sent back from the wallet's NEAR
 account is an `ft_transfer` call. An entry does not list an address: the policy
 is refused when stored if it names an address the address list refuses.
+
+`rules.execution_deposits` caps what the wallet puts on its own payment keys
+to pay for calls (`POST /wallet/v1/create-payment-key`, `POST
+/wallet/v1/payment-key/top-up`): per transaction, hour, day and month, per
+token (`native`, `nep141:<stablecoin>`, `*`), counted apart from `limits`,
+which neither count nor cap a deposit. Absent, a deposit is not capped. The
+deposit is its own kind, `execution_deposit`, which a kinds list naming `call`
+permits too; the keystore builds it, so it lands on the wallet's own key.
+The address list judges it as a payment to the OutLayer contract.
+`allowed_tokens` applies to the token it moves, it counts toward
+`rate_limit.max_per_hour`, and one the approvers would have to sign is refused
+(exempt it with `approval.excluded_types: ["execution_deposit"]`). While the
+cap is set, a call that may pay into the OutLayer contract is refused: one whose
+arguments name it as `receiver_id`, named or positional (`ft_transfer_call`,
+`deposit_balance` for `attached_usd` among them, an intents `ft_withdraw`), or
+the contract's `top_up_payment_key*` methods; the refusal says the owner removes
+the cap to allow such a call. Without the cap such a call is judged like any
+other. A call is measured by the NEAR it attaches: a token moved by
+`ft_transfer` inside one is not held to the token's limits, so an owner who caps
+a token restricts `call` by kind or by address. The same holds for the cap on
+deposits: it is a ceiling only while calls to the token contract are closed,
+or the agent sends the token to an account of its own and deposits from there.
 
 The coordinator records every payment under its recipient as well as in the
 total of the policy that judged it, whatever the rules say (a wallet contract's
