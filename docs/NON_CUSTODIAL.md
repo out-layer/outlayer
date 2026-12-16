@@ -200,8 +200,10 @@ and waits past it. A token other than NEAR is covered only when it leaves the
 intents balance: sent from the wallet's NEAR account it is a contract call,
 which always waits. NEAR on the account is `native` and NEAR inside intents is
 `nep141:wrap.near`; each needs its own entry, in the limits as well. A
-withdrawal of NEAR leaves the intents balance, so it is `nep141:wrap.near`
-whether it is delivered as native NEAR or as wNEAR. A `delete` carries no
+withdrawal of NEAR leaves the intents balance, so it is `nep141:wrap.near` —
+in the token list, the limits, the counters and `auto_up_to` — whether it is
+delivered as native NEAR or as wNEAR; a token list that names only `native`
+does not admit it. A `delete` carries no
 amount and hands the account's whole NEAR balance to its beneficiary, so under
 any limit on `native` (or on `*`) it is refused. It reads the spend counters the daily limit reads, so it has
 that limit's standing (see [Limits we state plainly](#11-limits-we-state-plainly)),
