@@ -75,7 +75,9 @@ in that file in plain text.
 
 `--wallet-key` logs in as a custody wallet: the account and public key come from the
 wallet, the `wk_` key is stored in `credentials.json`, and contract calls are signed
-through the wallet API. `vault` commands refuse a wallet-key login.
+through the wallet API. `vault` commands refuse a wallet-key login. `keys topup` under
+a wallet-key login asks the wallet API for the top-up rather than sending a call: a
+deposit into OutLayer as a call is refused under a policy that sets `rules.execution_deposits`.
 
 ```bash
 outlayer whoami             # Account, network, contract, public key, auth type
@@ -273,7 +275,7 @@ Payment keys pay for HTTPS API calls.
 | `outlayer keys show <nonce>` | Print a key this machine created |
 | `outlayer keys list` | List keys with balances |
 | `outlayer keys balance <nonce>` | Balance, spent, reserved, initial |
-| `outlayer keys topup <nonce> --usd <amount>` | Top up with the stablecoin (any network) |
+| `outlayer keys topup <nonce> --usd <amount>` | Top up with the stablecoin (any network). Under a wallet-key login the agent's wallet pays it through `POST /wallet/v1/payment-key/top-up`, onto its own key and held to its policy's `rules.execution_deposits` |
 | `outlayer keys close <nonce>` | Stop the key and start its refund: no new calls, a 24 h settlement wait, then `keys claim`. Not while a NEAR top-up of the key is in progress: the swapped stablecoin would go back to the swap account |
 | `outlayer keys claim <nonce>` | Claim a closed key's refund: the unspent stablecoin deposited on chain after the ledger's release comes back to the owner, the key is deleted and its storage deposit refunded |
 | `outlayer keys delete <nonce>` | Delete key: the storage deposit is refunded, the remaining balance is forfeited (use `keys close` to get it back) |

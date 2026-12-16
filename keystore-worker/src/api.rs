@@ -5953,6 +5953,81 @@ fn trusted_artifact_refusal(
         })
 }
 
+/// The account NEAR is swapped through on a NEAR top-up, for the OutLayer contract that
+/// offers one: NEAR Intents exist on mainnet only.
+const NEAR_TOP_UP_SWAP_ACCOUNTS: &[(&str, &str)] = &[("outlayer.near", "v1.publishintent.near")];
+
+/// The one function call an [`Op::ExecutionDeposit`] becomes.
+#[derive(Debug, PartialEq, Eq)]
+struct DepositCall {
+    receiver: String,
+    method: String,
+    args: Vec<u8>,
+    gas: u64,
+    deposit: u128,
+}
+
+/// The function call that puts `amount` of `token` on the signer's payment key `nonce`
+/// at `outlayer`, the contract this keystore is configured with; `named`, the contract
+/// the op names and the policy judged, must be that one. NEAR:
+/// `top_up_payment_key_with_near` with the amount attached and the swap account fixed
+/// for that contract. The payment token (`nep141:<payment_token>`): its
+/// `ft_transfer_call` to `outlayer` with a msg naming no owner. Anything else is
+/// refused.
+fn execution_deposit_call(
+    outlayer: &str,
+    named: &str,
+    payment_token: Option<&str>,
+    token: &str,
+    amount: &str,
+    nonce: u32,
+) -> Result<DepositCall, ApiError> {
+    if named != outlayer {
+        return Err(ApiError::BadRequest(format!(
+            "An execution deposit goes to {outlayer}, not to '{}'",
+            crate::signing_keys::bounded(named, crate::signing_keys::MOST_QUOTED_ERROR)
+        )));
+    }
+    let units: u128 = amount
+        .parse()
+        .map_err(|e| ApiError::BadRequest(format!("Invalid amount: {}", e)))?;
+    if units == 0 {
+        return Err(ApiError::BadRequest("A deposit of nothing is not a deposit".to_string()));
+    }
+    if token == "native" {
+        let swap = NEAR_TOP_UP_SWAP_ACCOUNTS
+            .iter()
+            .find(|(contract, _)| *contract == outlayer)
+            .map(|(_, swap)| *swap)
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "{outlayer} takes no deposit in NEAR here: NEAR is swapped through NEAR Intents, \
+                     which exist on mainnet only. Deposit the payment token"
+                ))
+            })?;
+        return Ok(DepositCall {
+            receiver: outlayer.to_string(),
+            method: "top_up_payment_key_with_near".to_string(),
+            args: serde_json::json!({ "nonce": nonce, "swap_contract_id": swap }).to_string().into_bytes(),
+            gas: 200_000_000_000_000,
+            deposit: units,
+        });
+    }
+    let paid = payment_token.filter(|t| token.strip_prefix("nep141:") == Some(*t)).ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "'{token}' is not what {outlayer} takes: a deposit is native or nep141:<its payment token>"
+        ))
+    })?;
+    let msg = serde_json::json!({ "action": "top_up_payment_key", "nonce": nonce }).to_string();
+    Ok(DepositCall {
+        receiver: paid.to_string(),
+        method: "ft_transfer_call".to_string(),
+        args: serde_json::json!({ "receiver_id": outlayer, "amount": amount, "msg": msg }).to_string().into_bytes(),
+        gas: 150_000_000_000_000,
+        deposit: 1,
+    })
+}
+
 /// SECURITY: refuse to sign an `Op::Call` to the intents contract whose method is in
 /// `GATE_ONLY_INTENTS_METHODS`. The policy lets such an op through because the
 /// coordinator only EVALUATES it (a deposit quote); a signature for it is never
@@ -6395,6 +6470,55 @@ async fn sign_built(
                             args,
                             gas: Gas::from_gas(gas),
                             deposit: Balance::from_yoctonear(deposit),
+                        }))],
+                    ))
+                },
+            )
+            .await?;
+            Ok(Json(resp))
+        }
+        Op::ExecutionDeposit { contract_id, token, amount, nonce } => {
+            // Built from this keystore's own accounts: the OutLayer contract it reads
+            // secrets from, which the op must name (the policy judged that address), the
+            // payment token that contract names, the swap account fixed here. The
+            // beneficiary is the signer: the msg names no owner, and the NEAR top-up
+            // credits its caller.
+            let near_client = state.near_client.as_ref().ok_or_else(|| {
+                ApiError::InternalError("NEAR client not configured".to_string())
+            })?;
+            let outlayer = near_client.contract_id().to_string();
+            let payment_token = if token == "native" {
+                None
+            } else {
+                let named = near_client
+                    .view_call_json(near_client.contract_id(), "get_payment_token_contract", serde_json::json!({}))
+                    .await
+                    .map_err(|e| {
+                        ApiError::InternalError(format!(
+                            "get_payment_token_contract on {outlayer}: {}",
+                            crate::signing_keys::bounded(&format!("{e:#}"), crate::signing_keys::MOST_QUOTED_ERROR)
+                        ))
+                    })?;
+                Some(named.as_str().map(str::to_string).ok_or_else(|| {
+                    ApiError::BadRequest(format!("{outlayer} names no payment token: it takes no deposit"))
+                })?)
+            };
+            let call = execution_deposit_call(&outlayer, contract_id, payment_token.as_deref(), token, amount, *nonce)?;
+            let resp = sign_near_transaction(
+                state,
+                customer,
+                &req.wallet_id,
+                request_hash,
+                move |_signer| {
+                    let receiver = AccountId::from_str(&call.receiver)
+                        .map_err(|e| ApiError::BadRequest(format!("Invalid receiver: {}", e)))?;
+                    Ok((
+                        receiver,
+                        vec![Action::FunctionCall(Box::new(FunctionCallAction {
+                            method_name: call.method,
+                            args: call.args,
+                            gas: Gas::from_gas(call.gas),
+                            deposit: Balance::from_yoctonear(call.deposit),
                         }))],
                     ))
                 },

@@ -8873,3 +8873,99 @@ mod a_generated_secret_refusal_names_nothing_the_blob_holds {
         generate(&state, &manual_only, &["PROTECTED_NEW"]).await.expect("manual secrets and a new generated one");
     }
 }
+
+#[cfg(test)]
+mod execution_deposits {
+    use super::*;
+    use shared_tee_helpers::wallet_policy::{bind_mode, evaluate, BindMode, Decision, Op};
+
+    fn args(call: &DepositCall) -> serde_json::Value {
+        serde_json::from_slice(&call.args).expect("JSON args")
+    }
+
+    /// The payment token's `ft_transfer_call` to the contract, with a msg that names no
+    /// owner: the key credited is the signer's.
+    #[test]
+    fn a_stablecoin_deposit_is_the_tokens_transfer_to_the_signers_key() {
+        let call = execution_deposit_call("outlayer.near", "outlayer.near", Some("usdc.near"), "nep141:usdc.near", "2500000", 7).unwrap();
+        assert_eq!(call.receiver, "usdc.near");
+        assert_eq!(call.method, "ft_transfer_call");
+        assert_eq!(call.deposit, 1);
+        let a = args(&call);
+        assert_eq!(a["receiver_id"], "outlayer.near");
+        assert_eq!(a["amount"], "2500000");
+        let msg: serde_json::Value = serde_json::from_str(a["msg"].as_str().unwrap()).unwrap();
+        assert_eq!(msg, serde_json::json!({ "action": "top_up_payment_key", "nonce": 7 }));
+    }
+
+    /// NEAR goes to the contract's own top-up with the swap account fixed here, and only
+    /// where one is fixed.
+    #[test]
+    fn a_near_deposit_swaps_through_the_fixed_account_on_mainnet_only() {
+        let call = execution_deposit_call("outlayer.near", "outlayer.near", None, "native", "500000000000000000000000", 3).unwrap();
+        assert_eq!(call.receiver, "outlayer.near");
+        assert_eq!(call.method, "top_up_payment_key_with_near");
+        assert_eq!(call.deposit, 500_000_000_000_000_000_000_000);
+        assert_eq!(args(&call), serde_json::json!({ "nonce": 3, "swap_contract_id": "v1.publishintent.near" }));
+        assert!(matches!(
+            execution_deposit_call("outlayer.testnet", "outlayer.testnet", None, "native", "1", 3),
+            Err(ApiError::BadRequest(m)) if m.contains("mainnet only")
+        ));
+    }
+
+    /// A token the contract does not take, a contract that names none, and nothing at all
+    /// are refused before anything is signed.
+    #[test]
+    fn a_deposit_the_contract_does_not_take_is_refused() {
+        for (payment_token, token, amount) in [
+            (Some("usdc.near"), "nep141:usdt.tether-token.near", "1"),
+            (Some("usdc.near"), "usdc.near", "1"),
+            (None, "nep141:usdc.near", "1"),
+            (Some("usdc.near"), "nep141:usdc.near", "0"),
+            (Some("usdc.near"), "nep141:usdc.near", "x"),
+        ] {
+            assert!(
+                matches!(execution_deposit_call("outlayer.near", "outlayer.near", payment_token, token, amount, 1), Err(ApiError::BadRequest(_))),
+                "{payment_token:?} {token} {amount}"
+            );
+        }
+    }
+
+    /// The op names the contract the policy judged; the keystore signs only a deposit to
+    /// the contract it is configured with.
+    #[test]
+    fn a_deposit_naming_another_contract_is_refused() {
+        for named in ["outlayer.testnet", "bob.near", ""] {
+            assert!(
+                matches!(
+                    execution_deposit_call("outlayer.near", named, Some("usdc.near"), "nep141:usdc.near", "1", 1),
+                    Err(ApiError::BadRequest(m)) if m.contains("goes to outlayer.near")
+                ),
+                "{named}"
+            );
+        }
+    }
+
+    /// Built, so the keystore constructs it; allowed with no policy, where the same money
+    /// as a plain call is allowed too, as it always was; under a cap on deposits the call
+    /// is refused.
+    #[test]
+    fn a_deposit_is_built_and_open_by_default_and_the_call_closes_under_a_cap() {
+        let op = Op::ExecutionDeposit { contract_id: "outlayer.near".into(), token: "nep141:usdc.near".into(), amount: "1".into(), nonce: 1 };
+        assert_eq!(bind_mode(&op), BindMode::Built);
+        let default = policy_to_judge_by(None);
+        assert_eq!(evaluate(&default, &op, None, 0), Decision::Allow);
+        let as_call = Op::Call {
+            to: "usdc.near".into(),
+            method: "ft_transfer_call".into(),
+            args_base64: base64::encode(br#"{"receiver_id":"outlayer.near","amount":"1","msg":"{}"}"#),
+            gas: "1".into(),
+            deposit: "1".into(),
+        };
+        assert_eq!(evaluate(&default, &as_call, None, 0), Decision::Allow);
+        let capped: shared_tee_helpers::wallet_policy::Policy =
+            serde_json::from_value(serde_json::json!({ "rules": { "execution_deposits": { "daily": { "*": "1" } } } })).unwrap();
+        assert!(matches!(evaluate(&capped, &as_call, None, 0), Decision::Deny { .. }));
+        assert_eq!(evaluate(&capped, &op, None, 0), Decision::Allow);
+    }
+}

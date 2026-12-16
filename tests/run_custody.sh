@@ -99,6 +99,7 @@ SUITES=(
   "unified-vault|unified_vault_e2e.sh|PARENT|vault isolation and the sovereign exit — V1 is the real multi-customer isolation test"
   "vault-recovery|vault_recovery_e2e.sh|PARENT|recovery procedures"
   "pricing|connector_pricing_e2e.sh|CALLER|connector prices on chain and the coordinator's cache"
+  "execution-deposits|execution_deposits_e2e.sh|PARENT|money onto the wallet's own payment keys: rules.execution_deposits apart from limits, nothing minted over a cap, the same deposit as a call refused under the cap and judged as before without one, the address list judging the OutLayer contract (~3 testnet USDC of PARENT's)"
   "owner-exit|owner_exit_e2e.sh|PARENT|the owner's exit through the DAO: registration, the window, wallets of a generation, the claim through NEAR MPC, and the owner's keys with no OutLayer service"
   "on-chain-custody|on_chain_custody_e2e.sh|PARENT|Agent On-chain custody: the setup, two ML-DSA-65 signatures on every move, the owner's two policies (the wallet contract's and the agent's, each its own entry, purse, vote key and freeze; both stored in one transaction; an exempt return), approvals, the lock, the freezes, the owner's exit (about 4.8 NEAR of PARENT's)"
 )
