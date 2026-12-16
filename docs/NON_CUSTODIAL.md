@@ -151,6 +151,16 @@ Two facts about the policy matter more than any other on this page:
   create rules. Until a policy is stored, whoever holds the API key can
   move the balance within the limits of the primitives enabled by
   default. Storing a policy is the act that creates the constraint.
+- **On a wallet with no policy, the agent can store one itself.** The API
+  key signs a first policy for any account it names, and that account
+  becomes the controller. Such a policy can open what the default keeps
+  closed, a call to the NEAR Intents contract included; a key added to the
+  wallet's NEAR Intents account while it stands keeps working after the
+  policy is deleted, under any policy stored later and a freeze. A deleted
+  policy leaves its version on the contract (`get_wallet_policy_version`),
+  and OutLayer's wallet page warns when a wallet with no policy has a
+  version above zero. An owner who did not store and delete that policy
+  does not fund the wallet.
 
 The controller can also freeze the wallet by sending one transaction
 directly to the contract. That path does not involve our API at all, so a
@@ -189,7 +199,11 @@ wallet already spent in that window plus this amount stays at most the entry,
 and waits past it. A token other than NEAR is covered only when it leaves the
 intents balance: sent from the wallet's NEAR account it is a contract call,
 which always waits. NEAR on the account is `native` and NEAR inside intents is
-`nep141:wrap.near`; each needs its own entry, in the limits as well. It reads the spend counters the daily limit reads, so it has
+`nep141:wrap.near`; each needs its own entry, in the limits as well. A
+withdrawal of NEAR leaves the intents balance, so it is `nep141:wrap.near`
+whether it is delivered as native NEAR or as wNEAR. A `delete` carries no
+amount and hands the account's whole NEAR balance to its beneficiary, so under
+any limit on `native` (or on `*`) it is refused. It reads the spend counters the daily limit reads, so it has
 that limit's standing (see [Limits we state plainly](#11-limits-we-state-plainly)),
 and when the counters cannot be read the operation waits.
 `rules.addresses.unlisted: "ask"` makes a payment to an address off the
