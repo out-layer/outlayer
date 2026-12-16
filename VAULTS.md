@@ -241,6 +241,11 @@ you would trust a custodian.
   serves it with the master the parent already holds.
 - A `parent` controlled by a multisig or a contract shifts the trust
   from "the customer" to "the customer's signers".
+- An OutLayer wallet contract installed on the parent account does not act
+  as the parent: it never calls `unilateral_initiate_recovery`,
+  `finalize_recovery`, `unlocked_add_key` or `set_exit_window`, on any
+  account, whatever its policy says. Those calls are the parent's own,
+  signed with its own key.
 
 ### A vault wallet is bound only to the parent
 
