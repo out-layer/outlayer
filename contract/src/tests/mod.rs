@@ -1056,9 +1056,9 @@ mod project_pricing_tests {
         );
     }
 
-    /// A failed run whose output cannot be held still settles as failed.
+    /// A failed run whose output the payment cannot hold still settles as failed.
     #[test]
-    fn a_failed_run_with_an_output_too_large_stays_failed() {
+    fn a_failed_run_whose_output_cannot_be_held_stays_failed() {
         let mut c = contract_with_project();
         admit_at_the_estimate(&mut c);
 

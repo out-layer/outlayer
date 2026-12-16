@@ -129,7 +129,8 @@ pub const MAX_INPUT_DATA_BYTES: usize = 1_572_864;
 
 /// The largest output a request may store (the 2-call flow), held by the
 /// contract rather than by the worker's transaction size: with the input's
-/// cap it keeps every request readable. A larger output fails the request.
+/// cap it keeps every request readable. A larger output is not stored: a
+/// successful run still settles as one, with no output delivered.
 pub const MAX_STORED_OUTPUT_BYTES: usize = 1_572_864;
 
 /// Starts the error of an output above `MAX_STORED_OUTPUT_BYTES`.
