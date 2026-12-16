@@ -586,6 +586,7 @@ mod tests {
             },
             compilation_note: None,
             refund_usd: None,
+            output_refused: None,
         };
 
         // This would normally call promise_yield_resume, which we can't test directly
@@ -1258,6 +1259,7 @@ mod input_storage_and_callback_tests {
                 resources_used: ResourceMetrics { instructions: 0, time_ms: 0, compile_time_ms: Some(10_000_000) },
                 compilation_note: None,
                 refund_usd: None,
+                output_refused: None,
             }),
         );
 
@@ -1290,6 +1292,7 @@ mod input_storage_and_callback_tests {
             resources_used: resources,
             compilation_note: None,
             refund_usd: None,
+            output_refused: None,
         })
     }
 

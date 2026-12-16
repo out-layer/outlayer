@@ -1555,26 +1555,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "custody-core"
-version = "0.1.0"
-source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#c807739ac2052af154a90ff08f59061f283f34a2"
-dependencies = [
- "aes-gcm",
- "base64 0.22.1",
- "borsh",
- "ed25519-dalek",
- "hex",
- "hkdf",
- "hmac",
- "ml-dsa",
- "serde",
- "sha2",
- "sha3 0.10.9",
- "x-wing",
- "zeroize",
-]
-
-[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3657,6 +3637,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "outlayer-custody"
+version = "0.1.0"
+source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#37fc8fe600b3bb779567d12658b6cf8d862343ec"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "borsh",
+ "ed25519-dalek",
+ "hex",
+ "hkdf",
+ "hmac",
+ "ml-dsa",
+ "serde",
+ "sha2",
+ "sha3 0.10.9",
+ "x-wing",
+ "zeroize",
+]
+
+[[package]]
 name = "pairing"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4799,15 +4799,15 @@ dependencies = [
 [[package]]
 name = "shared-tee-helpers"
 version = "0.1.0"
-source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#c807739ac2052af154a90ff08f59061f283f34a2"
+source = "git+https://github.com/out-layer/shared-tee-helpers?branch=main#37fc8fe600b3bb779567d12658b6cf8d862343ec"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bs58 0.5.1",
- "custody-core",
  "ed25519-dalek",
  "hex",
  "near-crypto",
+ "outlayer-custody",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -5093,7 +5093,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

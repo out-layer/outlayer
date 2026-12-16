@@ -196,7 +196,7 @@ registered key.
 | Unapproved code registers a key | the contract checks the quote and all five measurements | the DAO decides which measurements are approved |
 | Attacker holds a worker token | cannot sign a challenge without a registered key | with enforcement off (`REQUIRE_TEE_SESSION=false`, keystore `TEE_MODE=none`) the token alone is enough |
 | Replayed challenge | one use, 60 s lifetime | — |
-| Compromised coordinator forges a keystore session | the keystore checks the key on chain itself | the coordinator is trusted for custody in other ways (API keys, policies) |
+| Compromised coordinator gets a keystore session | the keystore checks the key on chain itself, so a session is only ever for a registered worker key | not prevented: a worker signs the same session message for the coordinator and for the keystore, naming neither, so a coordinator holding a keystore worker token can pass a keystore challenge to a worker as its own and present the signature to the keystore within the 60 s; the coordinator is trusted for custody in other ways (API keys, policies) |
 | Leaked worker key | owner calls `remove_worker_keys`; no new session and no on-chain result with it after that | sessions already open last until the next check, up to 5 minutes (see Stage 2) |
 | Keys of retired workers | `scripts/revoke_old_worker_keys.sh` removes every registered worker key the coordinator does not list as a worker's | a key file that survives elsewhere stays valid until removed |
 | Full-access key on the operator account | the account holds none; the coordinator and keystore refuse a session to one | the main contract would accept results signed with it |

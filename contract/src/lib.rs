@@ -129,7 +129,8 @@ pub const MAX_INPUT_DATA_BYTES: usize = 1_572_864;
 
 /// The largest output a request may store (the 2-call flow), held by the
 /// contract rather than by the worker's transaction size: with the input's
-/// cap it keeps every request readable. A larger output fails the request.
+/// cap it keeps every request readable. A larger output is not stored: a
+/// successful run still settles as one, with no output delivered.
 pub const MAX_STORED_OUTPUT_BYTES: usize = 1_572_864;
 
 /// Starts the error of an output above `MAX_STORED_OUTPUT_BYTES`.
@@ -516,6 +517,11 @@ pub struct ExecutionResponse {
     /// Set by WASM via refund_usd() host function
     #[serde(default)]
     pub refund_usd: Option<u64>,
+    /// Why a successful run's output was not stored. Set by the contract only:
+    /// `resolve_execution` clears what a worker sends. The run stands and is
+    /// paid for; the callback returns `null` and its event carries this reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_refused: Option<String>,
 }
 
 /// Resource usage metrics

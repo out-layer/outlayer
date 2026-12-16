@@ -646,8 +646,11 @@ token's own for a token. A token is its id inside NEAR Intents
 | `cross_chain_withdraw` | `to`, `amount`, `token`, `chain` | `mt_transfer` of the input to the deposit address of a 1Click quote whose recipient is `to` on `chain` and whose refund address is the wallet contract |
 
 - A `call` to a NEAR Intents contract, to the keystore DAO contract or to the
-  OutLayer contract, and a call of a method whose name starts with
-  `w_execute_`, are refused. A wallet contract sends no request to itself.
+  OutLayer contract, a call of a method whose name starts with `w_execute_`,
+  and a call of a vault's parent-only method (`unilateral_initiate_recovery`,
+  `finalize_recovery`, `unlocked_add_key`, `set_exit_window`) on any account
+  are refused. A wallet contract sends no request to itself and never acts as
+  a vault's parent.
 - NEAR Intents is on mainnet only: `intents_transfer`, `withdraw`, `swap` and
   `cross_chain_withdraw` are refused on testnet.
 - The result of a swap arrives in the wallet contract's balance inside NEAR
@@ -866,8 +869,9 @@ releases nothing of the wallet contract, and the other way round.
   what the agent set up on another contract before (an approval of a token or
   an NFT to someone, a role, a delegate) is that contract's record and stays,
   and a freeze does not undo it. The owner looks at what the account has
-  granted before funding it. Three things no policy opens: a call to a NEAR
-  Intents contract, to the keystore DAO, and to the OutLayer contract.
+  granted before funding it. Four things no policy opens: a call to a NEAR
+  Intents contract, to the keystore DAO, to the OutLayer contract, and to a
+  vault's parent-only method.
 - **Each policy counts its own.** A policy's limits per transaction, hour,
   day and month count its own counters: an operation of the wallet contract,
   a move to the working account included, counts in the wallet contract's;
