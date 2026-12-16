@@ -121,11 +121,13 @@ An output of 1024 bytes or more is stored in the contract until the request
 settles, and every byte of it is paid: it must fit in what the payment has
 left above the run's cost and the input's deposit. Its size is known only when
 the run ends, so this is checked then. An output that does not fit is not
-stored, and the request fails with an error starting `output_storage_unpaid:`
-that names the bytes and the deposit they need; the run's cost is charged and
-the rest refunded. A stored output is at most 1.5 MiB
-(`MAX_STORED_OUTPUT_BYTES`); a larger one fails the request with an error
-starting `output_too_large:`. Keep `input_data` and the output together under
+stored: the callback returns `null`, and the `execution_completed` event
+carries an error starting `output_storage_unpaid:` that names the bytes and the
+deposit they need. The run itself stands — a successful run settles as a
+success, so its cost and a priced operation's price are charged — and the rest
+is refunded. A stored output is at most 1.5 MiB (`MAX_STORED_OUTPUT_BYTES`); a
+larger one is refused the same way, with an error starting
+`output_too_large:`. Keep `input_data` and the output together under
 about 2 MB: the worker delivers a stored output in one transaction, and above
 that its gas does not cover writing it, so the request ends at its timeout.
 A caller whose guest may answer 1 KB or more attaches more
@@ -154,7 +156,8 @@ formula on what the worker reports it used, capped the same way; a failure
 before the guest ran reports little or nothing and costs about the base fee. A
 run the chain's yield window (200 blocks) outlived pays the base fee. The
 storage part of a large input always comes back. The stablecoin comes back
-whole when the run fails or times out; on a success the price goes to the
+whole when the run fails or times out; on a success — an output refused for its
+size included — the price goes to the
 project (split with the author for a priced project), less the guest's own
 refund, and any change returns to the caller.
 

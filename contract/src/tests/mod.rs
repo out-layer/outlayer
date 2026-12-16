@@ -930,6 +930,7 @@ mod project_pricing_tests {
                 },
                 compilation_note: None,
                 refund_usd: guest_refund,
+                output_refused: None,
             }),
         );
     }
@@ -995,6 +996,148 @@ mod project_pricing_tests {
             "the author is not paid for a project that no longer exists"
         );
         assert!(c.developer_earnings.get(&accounts(0)).is_none());
+    }
+
+    fn a_run() -> ResourceMetrics {
+        ResourceMetrics { instructions: 100_000_000, time_ms: 2_000, compile_time_ms: None }
+    }
+
+    /// Admit one priced call with exactly the compute estimate attached: no NEAR
+    /// for an output's storage.
+    fn admit_at_the_estimate(c: &mut Contract) {
+        c.set_project_pricing(PROJECT.to_string(), pricing(vec![op("send", 10_000)]));
+        let estimate = c.estimate_execution_cost(None, None, None).0;
+        testing_env!(ctx(accounts(1), NearToken::from_yoctonear(estimate)).build());
+        c.user_stablecoin_balances.insert(&accounts(1), &1_000_000);
+        call_op(c, "send", Some(10_000));
+        assert_eq!(c.user_stablecoin_balances.get(&accounts(1)).unwrap(), 990_000);
+    }
+
+    fn settle_with(c: &mut Contract, response: ExecutionResponse) -> Vec<String> {
+        let request = c.pending_requests.get(&0).expect("nothing pending");
+        testing_env!(ctx(accounts(0), NearToken::from_near(0)).build());
+        c.on_execution_response(
+            0,
+            request.sender_id.clone(),
+            request.resolved_source.clone(),
+            request.resource_limits.clone(),
+            U128(request.payment),
+            Ok(response),
+        );
+        near_sdk::test_utils::get_logs()
+    }
+
+    /// The worker's success stands when the payment cannot hold the output:
+    /// the output is not stored and the run is resolved as a success.
+    #[test]
+    fn an_output_the_payment_cannot_hold_does_not_turn_a_success_into_a_failure() {
+        let mut c = contract_with_project();
+        admit_at_the_estimate(&mut c);
+
+        testing_env!(ctx(accounts(0), NearToken::from_near(0)).build());
+        // The mock cannot resume a yield: the call panics after it resolved and logged.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.submit_execution_output_and_resolve(
+                0,
+                ExecutionOutput::Text("x".repeat(2_000)),
+                true,
+                None,
+                a_run(),
+                None,
+            )
+        }));
+        let logs = near_sdk::test_utils::get_logs();
+        let request = c.pending_requests.get(&0).unwrap();
+        assert!(!request.output_submitted, "the output is not stored");
+        assert!(request.pending_output.is_none());
+        assert!(
+            logs.iter().any(|l| l.contains("success: true")),
+            "resolved as the worker reported it: {logs:?}"
+        );
+    }
+
+    /// A failed run whose output cannot be held still settles as failed.
+    #[test]
+    fn a_failed_run_with_an_output_too_large_stays_failed() {
+        let mut c = contract_with_project();
+        admit_at_the_estimate(&mut c);
+
+        testing_env!(ctx(accounts(0), NearToken::from_near(0)).build());
+        // The mock cannot resume a yield: the call panics after it resolved and logged.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.submit_execution_output_and_resolve(
+                0,
+                ExecutionOutput::Text("x".repeat(2_000)),
+                false,
+                Some("the guest failed".to_string()),
+                a_run(),
+                None,
+            )
+        }));
+        let logs = near_sdk::test_utils::get_logs();
+        assert!(logs.iter().any(|l| l.contains("success: false")), "{logs:?}");
+    }
+
+    /// The operation ran, so its price is paid when its output was refused:
+    /// author and owner are credited as for any success, the caller keeps
+    /// nothing back, the callback returns `null` and the event says why.
+    #[test]
+    fn a_priced_run_whose_output_was_refused_is_paid_for() {
+        let mut c = contract_with_project();
+        admit_at_the_estimate(&mut c);
+        let cost = c.calculate_cost(&a_run());
+        let reason = c.output_refusal(0, 2_000, cost).expect("the estimate cannot hold 2,000 bytes");
+        assert!(reason.starts_with(OUTPUT_STORAGE_UNPAID), "{reason}");
+
+        let logs = settle_with(
+            &mut c,
+            ExecutionResponse {
+                success: true,
+                output: None,
+                error: None,
+                resources_used: a_run(),
+                compilation_note: None,
+                refund_usd: None,
+                output_refused: Some(reason.clone()),
+            },
+        );
+
+        assert_eq!(c.user_stablecoin_balances.get(&accounts(1)).unwrap(), 990_000, "the price is paid");
+        assert_eq!(c.developer_earnings.get(&accounts(3)).unwrap(), 7_000);
+        assert_eq!(c.developer_earnings.get(&accounts(0)).unwrap(), 3_000);
+        assert_eq!(c.total_fees_collected, cost, "the run's NEAR cost is charged as for any run");
+        let event = logs
+            .iter()
+            .find(|l| l.starts_with("EVENT_JSON:") && l.contains("execution_completed"))
+            .expect("an execution_completed event");
+        let event: serde_json::Value = serde_json::from_str(&event["EVENT_JSON:".len()..]).unwrap();
+        assert_eq!(event["data"][0]["success"], true);
+        assert_eq!(event["data"][0]["error_message"], reason.as_str());
+        assert!(
+            logs.iter().any(|l| l.starts_with("Execution completed successfully. Output: none")),
+            "the caller's contract receives no output: {logs:?}"
+        );
+    }
+
+    /// The reason travels in the yield-resume payload, which holds 1024 bytes.
+    #[test]
+    fn a_refused_output_reason_fits_the_resume_payload() {
+        let mut c = contract_with_project();
+        admit_at_the_estimate(&mut c);
+        let reason = c
+            .output_refusal(0, crate::MAX_STORED_OUTPUT_BYTES, c.calculate_cost(&a_run()))
+            .unwrap();
+        let payload = serde_json::to_vec(&ExecutionResponse {
+            success: true,
+            output: None,
+            error: None,
+            resources_used: ResourceMetrics { instructions: u64::MAX, time_ms: u64::MAX, compile_time_ms: Some(u64::MAX) },
+            compilation_note: None,
+            refund_usd: None,
+            output_refused: Some(reason),
+        })
+        .unwrap();
+        assert!(payload.len() <= 1024, "{} bytes", payload.len());
     }
 }
 

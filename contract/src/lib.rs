@@ -516,6 +516,11 @@ pub struct ExecutionResponse {
     /// Set by WASM via refund_usd() host function
     #[serde(default)]
     pub refund_usd: Option<u64>,
+    /// Why a successful run's output was not stored. Set by the contract only:
+    /// `resolve_execution` clears what a worker sends. The run stands and is
+    /// paid for; the callback returns `null` and its event carries this reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_refused: Option<String>,
 }
 
 /// Resource usage metrics

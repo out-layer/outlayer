@@ -429,18 +429,21 @@ impl Contract {
         // Only operator can submit execution data
         self.assert_operator();
 
-        // An output the payment cannot hold is not stored: the request settles as failed, with
-        // what the run cost charged and the rest refunded, and the reason in its event.
+        // An output the payment cannot hold is not stored. A run that succeeded still stands
+        // and settles as one: its cost and a priced operation's price are charged, the callback
+        // returns `null`, and the reason is in its event. A failed run settles as failed.
         let stored = StoredOutput::from(output);
         let cost = self.calculate_cost(&resources_used);
-        // A refusal drops the compilation note: the reason must fit the yield-resume payload.
-        let (success, error, compilation_note) =
+        // A refusal drops the compilation note and the worker's error: the reason must fit the
+        // yield-resume payload.
+        let (success, error, compilation_note, output_refused) =
             match self.output_refusal(request_id, stored.len(), cost) {
-                Some(reason) => (false, Some(reason), None),
+                Some(reason) if success => (true, None, None, Some(reason)),
+                Some(reason) => (false, Some(reason), None, None),
                 None => {
                     // Step 1: Store the large output
                     self.submit_execution_output_internal(request_id, stored);
-                    (success, error, compilation_note)
+                    (success, error, compilation_note, None)
                 }
             };
 
@@ -452,6 +455,7 @@ impl Contract {
             resources_used,
             compilation_note,
             refund_usd: None, // Large output flow doesn't support refund
+            output_refused,
         };
 
         log!(
@@ -474,6 +478,7 @@ impl Contract {
         // Only operator can resolve executions
         self.assert_operator();
 
+        let response = ExecutionResponse { output_refused: None, ..response };
         self.resolve_execution_internal(request_id, response);
     }
 
@@ -707,7 +712,7 @@ impl Contract {
                             &code_source,
                             &exec_response.resources_used,
                             true,
-                            None,
+                            exec_response.output_refused.as_deref(),
                             U128(cost),    // payment_charged
                             U128(refund),  // payment_refunded
                             exec_response.compilation_note.as_deref(),
