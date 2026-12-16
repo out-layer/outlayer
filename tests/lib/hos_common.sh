@@ -331,8 +331,10 @@ sql_row() {
 
 # ── chain ────────────────────────────────────────────────────────────────────
 
+# The keyed RPC URL reaches curl through stdin (`-K -`), never its command line,
+# which `ps` shows to every process on the machine.
 account_field() {
-  curl -s "$RPC_URL" -X POST -H 'Content-Type: application/json' --max-time 30 \
+  printf 'url = "%s"\n' "$RPC_URL" | curl -s -K - -X POST -H 'Content-Type: application/json' --max-time 30 \
     -d "$(jq -nc --arg a "$1" '{jsonrpc:"2.0",id:1,method:"query",params:{request_type:"view_account",finality:"final",account_id:$a}}')" \
     2>/dev/null | jq -r ".result.$2 // \"null\"" 2>/dev/null || echo null
 }
@@ -341,7 +343,7 @@ account_exists() { [[ "$(account_field "$1" amount)" != "null" ]]; }
 
 near_view() {
   local acc=$1 method=$2 args=${3:-'{}'}
-  curl -s "$RPC_URL" -X POST -H 'Content-Type: application/json' --max-time 30 \
+  printf 'url = "%s"\n' "$RPC_URL" | curl -s -K - -X POST -H 'Content-Type: application/json' --max-time 30 \
     -d "$(jq -nc --arg a "$acc" --arg m "$method" --arg g "$(printf '%s' "$args" | base64)" \
         '{jsonrpc:"2.0",id:1,method:"query",params:{request_type:"call_function",finality:"final",account_id:$a,method_name:$m,args_base64:$g}}')" \
     2>/dev/null | jq -r 'if .result.result then (.result.result | implode) else (.error.cause.name // "ERR") end' 2>/dev/null
