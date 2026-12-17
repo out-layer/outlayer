@@ -711,6 +711,32 @@ mod at_the_door {
         assert!(reason.contains("keystore DAO contract"), "{reason}");
     }
 
+    /// A vault's parent-only methods are refused under the default a wallet
+    /// with no policy is judged by, on any receiver: a wallet contract on a
+    /// vault's parent account would call them as the parent. A method that only
+    /// resembles one is a call like any other.
+    #[tokio::test]
+    async fn a_vault_parent_method_is_never_prepared() {
+        let stand = stand().await;
+        stand.chain.lock().unwrap().policy = None;
+        let call = |to: &str, method: &str| {
+            format!(
+                r#"{{"id":"x","op":{{"kind":"call","to":"{to}","method":"{method}","args_base64":"e30=","gas":"30000000000000","deposit":"1"}}}}"#
+            )
+        };
+        for to in ["vault.alice.testnet", "app.testnet"] {
+            for method in shared_tee_helpers::custody_op::VAULT_PARENT_METHODS {
+                let reason = refusal(prepare(&stand, prepare_request(&stand.agent, &call(to, method), now())).await);
+                assert!(reason.contains("only a vault's parent calls"), "{to} {method}: {reason}");
+            }
+        }
+        for method in ["finalize_recovery_x", "Finalize_recovery", "initiate_recovery"] {
+            prepare(&stand, prepare_request(&stand.agent, &call("vault.alice.testnet", method), now()))
+                .await
+                .unwrap_or_else(|e| panic!("{method}: {e:?}"));
+        }
+    }
+
     /// A call to the Intents contract is refused whatever the policy opens:
     /// it would speak as the wallet contract's account inside NEAR Intents and
     /// could register a key that moves its balance with no enclave.

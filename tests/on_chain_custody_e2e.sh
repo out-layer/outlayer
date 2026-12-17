@@ -353,7 +353,9 @@ tx() {
       prepaid-gas '100 Tgas' attached-deposit "$5" sign-as "$1" network-config "$NETWORK" \
       sign-with-keychain send 2>&1); rc=$?
     sleep 3
-    grep -q 'Transaction nonce .* must be account\[access_key\].nonce' <<<"$OUT" || return $rc
+    # Sent again only when the chain refused it before it ran: a nonce another
+    # transaction took, or a block hash the chain no longer accepts.
+    grep -q -e 'Transaction nonce .* must be account\[access_key\].nonce' -e 'Transaction has expired' <<<"$OUT" || return $rc
   done
   return $rc
 }
@@ -518,8 +520,7 @@ create_account() {
 }
 create_account "$OWNER" '3 NEAR' "$OWNER_PUB" "$PARENT" || { echo "✗ $OWNER was not created" >&2; exit 1; }
 FEE="$REG_FEE yoctoNEAR"
-OUT=$(near contract call-function as-transaction "$DAO" register_exit_owner json-args "$(jq -nc --argjson w "$MIN_W" '{exit_window_sec:$w}')" \
-  prepaid-gas '100 Tgas' attached-deposit "$FEE" sign-as "$OWNER" network-config "$NETWORK" sign-with-keychain send 2>&1) \
+tx "$OWNER" "$DAO" register_exit_owner "$(jq -nc --argjson w "$MIN_W" '{exit_window_sec:$w}')" "$FEE" \
   || { echo "✗ register_exit_owner: $(near_why "$OUT")" >&2; exit 1; }
 
 # new_wallet <seed> → WID, WK, WACC: an agent link, and the owner's NEP-413 proof for it.
@@ -802,6 +803,13 @@ else fail "N  without a policy: $HTTP $(why)"; fi
 ask "n-intents-$TS" "$(jq -nc '{kind:"call", to:"intents.near", method:"add_public_key", args_base64:"e30=", gas:"30000000000000", deposit:"1"}')"
 [[ "$HTTP" == 400 ]] && grep -q 'NEAR Intents contract' <<<"$BODY" && pass "N  a call to the Intents contract is refused (400)" \
   || fail "N  a call to the Intents contract answered $HTTP $(why)"
+# and a vault's parent-only methods, on any receiver: a wallet contract on a vault's parent
+# account would call them as the parent
+for m in unilateral_initiate_recovery finalize_recovery unlocked_add_key set_exit_window; do
+  ask "n-vault-$m-$TS" "$(jq -nc --arg m "$m" '{kind:"call", to:"vault.outlayer-alice.testnet", method:$m, args_base64:"e30=", gas:"30000000000000", deposit:"1"}')"
+  [[ "$HTTP" == 400 ]] && grep -q "only a vault's parent calls" <<<"$BODY" && pass "N  $m, a vault's parent-only method, is refused (400)" \
+    || fail "N  $m answered $HTTP $(why)"
+done
 
 # policy_reads <agent|wallet_contract> <jq filter> <want> — GET /wallet/v1/policy?of=… until
 # the filter over the answer is <want>, waited for; BODY is the last answer.
