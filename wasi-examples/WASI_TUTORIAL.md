@@ -521,7 +521,11 @@ it; a P1 module gets none of them. Each published version is a frozen ABI
 Outbound HTTP (`wasi:http`) is open to public addresses only: loopback,
 private, link-local and other internal ranges are refused. A manifest's
 `capabilities.network` turns it into an exact-host allowlist, mandatory for a
-connector.
+connector. A run holds at most 16 connections open at once; a request past
+that waits for one to end, within its own timeout. A response head (status
+line and headers) larger than 64 KiB is refused with
+`HTTP-response-header-section-size`, and the heads of a run's responses
+together count against its memory limit.
 
 ## Important Requirements
 

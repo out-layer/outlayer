@@ -9,7 +9,10 @@
 //! header, so the far side sees an ordinary request.
 //!
 //! The rest follows `wasmtime_wasi_http::types::default_send_request_handler`
-//! (36.0.20): same TLS roots, same HTTP/1 handshake, same timeouts and errors.
+//! (36.0.20): same TLS roots, same HTTP/1 handshake, same timeouts and errors,
+//! with one difference: hyper's read buffer is exactly
+//! [`MAX_RESPONSE_HEAD_BYTES`], so a larger response head is refused while it
+//! is parsed and no connection holds more than that in its buffer.
 
 use std::net::SocketAddr;
 
@@ -21,9 +24,38 @@ use wasmtime_wasi_http::body::HyperOutgoingBody;
 use wasmtime_wasi_http::io::TokioIo;
 use wasmtime_wasi_http::types::{IncomingResponse, OutgoingRequestConfig};
 
+/// The largest response head (status line and headers) a guest's request
+/// accepts, and the size of each connection's read buffer. Hyper's adaptive
+/// buffer otherwise grows to about 400 KB a connection and admits a head as
+/// large, held in the worker for as long as the guest keeps the response.
+pub(crate) const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
+
+/// The HTTP/1 client of every request, with a read buffer of exactly
+/// [`MAX_RESPONSE_HEAD_BYTES`]. Exact, not `max_buf_size`: a read fills the
+/// buffer's spare capacity, which can exceed `max_buf_size` once the buffer has
+/// grown, so a larger head would get through. An exact buffer never grows.
+fn http1() -> hyper::client::conn::http1::Builder {
+    let mut builder = hyper::client::conn::http1::Builder::new();
+    builder.read_buf_exact_size(Some(MAX_RESPONSE_HEAD_BYTES));
+    builder
+}
+
+/// A hyper error as the guest sees it: a response head that does not fit the
+/// read buffer is `HTTP-response-header-section-size`; every other error
+/// converts as it does upstream.
+fn response_error(err: hyper::Error) -> ErrorCode {
+    if err.is_parse_too_large() {
+        tracing::warn!("response head exceeds {MAX_RESPONSE_HEAD_BYTES} bytes");
+        ErrorCode::HttpResponseHeaderSectionSize(None)
+    } else {
+        wasmtime_wasi_http::hyper_request_error(err)
+    }
+}
+
 /// Send `request` over a connection to the first of `addrs` that answers —
 /// all of them already checked, none resolved again — verifying TLS against
-/// `host`.
+/// `host`. `slot` is the run's permit for one open connection: it is held until
+/// the connection ends.
 pub(crate) async fn send_to(
     mut request: hyper::Request<HyperOutgoingBody>,
     OutgoingRequestConfig {
@@ -34,6 +66,7 @@ pub(crate) async fn send_to(
     }: OutgoingRequestConfig,
     host: &str,
     addrs: &[SocketAddr],
+    slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<IncomingResponse, ErrorCode> {
     let mut last = ErrorCode::ConnectionRefused;
     let mut connected = None;
@@ -78,12 +111,13 @@ pub(crate) async fn send_to(
 
         let (sender, conn) = timeout(
             connect_timeout,
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+            http1().handshake(TokioIo::new(stream)),
         )
         .await
         .map_err(|_| ErrorCode::ConnectionTimeout)?
         .map_err(wasmtime_wasi_http::hyper_request_error)?;
         let worker = wasmtime_wasi::runtime::spawn(async move {
+            let _slot = slot;
             if let Err(e) = conn.await {
                 tracing::warn!("dropping error {e}");
             }
@@ -92,12 +126,13 @@ pub(crate) async fn send_to(
     } else {
         let (sender, conn) = timeout(
             connect_timeout,
-            hyper::client::conn::http1::handshake(TokioIo::new(tcp_stream)),
+            http1().handshake(TokioIo::new(tcp_stream)),
         )
         .await
         .map_err(|_| ErrorCode::ConnectionTimeout)?
         .map_err(wasmtime_wasi_http::hyper_request_error)?;
         let worker = wasmtime_wasi::runtime::spawn(async move {
+            let _slot = slot;
             if let Err(e) = conn.await {
                 tracing::warn!("dropping error {e}");
             }
@@ -121,7 +156,7 @@ pub(crate) async fn send_to(
     let resp = timeout(first_byte_timeout, sender.send_request(request))
         .await
         .map_err(|_| ErrorCode::ConnectionReadTimeout)?
-        .map_err(wasmtime_wasi_http::hyper_request_error)?
+        .map_err(response_error)?
         .map(|body| body.map_err(wasmtime_wasi_http::hyper_request_error).boxed());
 
     Ok(IncomingResponse {
@@ -134,6 +169,142 @@ pub(crate) async fn send_to(
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use http_body_util::BodyExt;
+    use wasmtime_wasi_http::body::HyperOutgoingBody;
+    use wasmtime_wasi_http::types::OutgoingRequestConfig;
+
+    /// A server on 127.0.0.1 that answers every request with a head of
+    /// `header_len` bytes of one header's value and an empty body. Returns its
+    /// address.
+    async fn big_head_server(header_len: usize) -> SocketAddr {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nx-big: {}\r\ncontent-length: 0\r\n\r\n",
+            "a".repeat(header_len)
+        )
+        .into_bytes();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let _ = stream.write_all(&answer).await;
+                    let mut rest = [0_u8; 64];
+                    while stream.read(&mut rest).await.unwrap_or(0) > 0 {}
+                });
+            }
+        });
+        addr
+    }
+
+    fn get(addr: SocketAddr) -> hyper::Request<HyperOutgoingBody> {
+        let body = http_body_util::Empty::<hyper::body::Bytes>::new().map_err(|e| match e {}).boxed();
+        hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(hyper::header::HOST, addr.to_string())
+            .body(body)
+            .unwrap()
+    }
+
+    fn plain() -> OutgoingRequestConfig {
+        OutgoingRequestConfig {
+            use_tls: false,
+            connect_timeout: Duration::from_secs(5),
+            first_byte_timeout: Duration::from_secs(5),
+            between_bytes_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// A permit of its own, for a request that shares no run.
+    fn slot() -> tokio::sync::OwnedSemaphorePermit {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap()
+    }
+
+    /// The head around the header's value: the status line, `x-big: `,
+    /// `content-length: 0` and the CRLFs.
+    const FRAMING: usize = "HTTP/1.1 200 OK\r\nx-big: \r\ncontent-length: 0\r\n\r\n".len();
+
+    /// A head of exactly [`super::MAX_RESPONSE_HEAD_BYTES`] is accepted and one
+    /// byte more is refused while it is parsed, as
+    /// `HTTP-response-header-section-size`.
+    #[tokio::test]
+    async fn a_response_head_over_the_limit_is_refused_by_the_parser() {
+        use wasmtime_wasi_http::bindings::http::types::ErrorCode;
+        let at = big_head_server(super::MAX_RESPONSE_HEAD_BYTES - FRAMING).await;
+        let response = super::send_to(get(at), plain(), "127.0.0.1", &[at], slot()).await.expect("a head of the limit");
+        assert_eq!(response.resp.status(), 200);
+
+        let over = big_head_server(super::MAX_RESPONSE_HEAD_BYTES - FRAMING + 1).await;
+        let result = super::send_to(get(over), plain(), "127.0.0.1", &[over], slot()).await;
+        assert!(
+            matches!(result, Err(ErrorCode::HttpResponseHeaderSectionSize(None))),
+            "{:?}",
+            result.map(|r| r.resp.status())
+        );
+    }
+
+    /// The run's permit for a connection is held while the connection is open
+    /// and given back when it ends.
+    #[tokio::test]
+    async fn a_connection_holds_its_slot_until_it_ends() {
+        let addr = big_head_server(10).await;
+        let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = connections.clone().try_acquire_owned().unwrap();
+        let response = super::send_to(get(addr), plain(), "127.0.0.1", &[addr], slot).await.expect("sent");
+        assert_eq!(connections.available_permits(), 0, "held while the connection is open");
+        let worker = response.worker.expect("the connection's task");
+        drop(response.resp);
+        worker.await;
+        assert_eq!(connections.available_permits(), 1, "given back when it ends");
+    }
+
+    /// This process's resident memory, from `ps`.
+    fn rss_bytes() -> usize {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().expect("rss in KiB") * 1024
+    }
+
+    /// Measures what holding responses costs the worker: 200 responses kept,
+    /// with a 400 KB head and with a 60 KB one. Prints how many were accepted
+    /// and how much resident memory grew.
+    /// `cargo test -- --ignored --nocapture holding_large_response_heads`
+    #[tokio::test]
+    #[ignore]
+    async fn holding_large_response_heads_measured() {
+        for header_len in [400_000, 60_000] {
+            let addr = big_head_server(header_len).await;
+            let before = rss_bytes();
+            let mut held = Vec::new();
+            let mut refused = 0;
+            for _ in 0..200 {
+                match super::send_to(get(addr), plain(), "127.0.0.1", &[addr], slot()).await {
+                    Ok(sent) => held.push(sent),
+                    Err(_) => refused += 1,
+                }
+            }
+            let after = rss_bytes();
+            println!(
+                "MEASURED head={header_len} accepted={} refused={} rss_growth_mb={:.1}",
+                held.len(),
+                refused,
+                (after.saturating_sub(before)) as f64 / 1_048_576.0
+            );
+        }
+    }
 
     /// Live: a real HTTPS request over a connection to the checked address,
     /// with TLS verified against the host name. Needs the internet.
@@ -160,7 +331,7 @@ mod tests {
             first_byte_timeout: Duration::from_secs(10),
             between_bytes_timeout: Duration::from_secs(10),
         };
-        let resp = super::send_to(request, config, host, &addrs).await.expect("request succeeds");
+        let resp = super::send_to(request, config, host, &addrs, slot()).await.expect("request succeeds");
         assert!(resp.resp.status().is_success(), "status {}", resp.resp.status());
     }
 }

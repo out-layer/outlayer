@@ -153,6 +153,38 @@ struct HostState {
     /// When the run's time is up: an outbound request is never given more
     /// than what is left.
     run_deadline: std::time::Instant,
+    /// The run's open outbound connections, at most [`MAX_OPEN_CONNECTIONS`]:
+    /// a request waits for a free one within its own timeout, and each
+    /// connection holds its permit until it ends (`pinned_http::send_to`).
+    http_connections: Arc<tokio::sync::Semaphore>,
+    /// What is left of the bytes the run's response heads may hold in the
+    /// worker: its memory limit, spent and never returned.
+    http_head_bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Connections one run may hold open at once. Each is a socket, a TLS session
+/// and a read buffer in the worker, kept until its response body is read or
+/// dropped.
+const MAX_OPEN_CONNECTIONS: usize = 16;
+
+/// Takes a response head's bytes from what the run has left, or refuses the
+/// response. A head stays in the worker, outside the guest's memory, for as
+/// long as the guest keeps the response, so the heads of one run together are
+/// held to the run's memory limit.
+fn take_head(
+    left: &std::sync::atomic::AtomicUsize,
+    headers: &hyper::HeaderMap,
+) -> Result<(), wasmtime_wasi_http::bindings::http::types::ErrorCode> {
+    use std::sync::atomic::Ordering;
+    // Each header's name and value, plus the `": "` and CRLF around them.
+    let head: usize = headers.iter().map(|(name, value)| name.as_str().len() + value.len() + 4).sum();
+    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(head))
+        .map(|_| ())
+        .map_err(|_| {
+            wasmtime_wasi_http::bindings::http::types::ErrorCode::InternalError(Some(
+                "the run's HTTP response heads exceed its memory limit".to_string(),
+            ))
+        })
 }
 
 impl WasiView for HostState {
@@ -248,6 +280,8 @@ impl WasiHttpView for HostState {
         }
 
         let ops_guest_counted = self.ops_guest_counted.clone();
+        let connections = self.http_connections.clone();
+        let head_bytes = self.http_head_bytes.clone();
         let handle = wasmtime_wasi::runtime::spawn(async move {
             // SSRF guard: a guest component must not reach internal / private /
             // link-local / cloud-metadata addresses from inside the keys-bearing
@@ -288,13 +322,19 @@ impl WasiHttpView for HostState {
                 }
             };
 
-            match tokio::time::timeout(
-                timeout_duration,
-                super::pinned_http::send_to(request, config, &h, &addrs),
-            )
-            .await
-            {
-                Ok(result) => Ok(result),
+            // Waiting for a free connection counts against the request's own
+            // timeout.
+            let connect_and_send = async {
+                let slot = connections.acquire_owned().await.map_err(|_| {
+                    wasmtime_wasi_http::bindings::http::types::ErrorCode::InternalError(Some(
+                        "the run's connections are closed".to_string(),
+                    ))
+                })?;
+                super::pinned_http::send_to(request, config, &h, &addrs, slot).await
+            };
+            match tokio::time::timeout(timeout_duration, connect_and_send).await {
+                Ok(Ok(response)) => Ok(take_head(&head_bytes, response.resp.headers()).map(|()| response)),
+                Ok(Err(e)) => Ok(Err(e)),
                 Err(_) => {
                     let count = timeout_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     tracing::warn!(
@@ -755,6 +795,8 @@ pub async fn execute(
         egress_log,
         limits: super::sandbox::store_limits(limits.max_memory_mb),
         run_deadline: std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs),
+        http_connections: Arc::new(tokio::sync::Semaphore::new(MAX_OPEN_CONNECTIONS)),
+        http_head_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(limits.max_memory_mb as usize * 1024 * 1024)),
     };
 
     // Create store with the run's bounds, the fuel limit and the epoch deadline
@@ -968,5 +1010,27 @@ mod loggable_uri_tests {
         ] {
             assert!(!log(uri).contains("bot123"), "{uri} -> {}", log(uri));
         }
+    }
+}
+
+#[cfg(test)]
+mod response_head_budget_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::take_head;
+
+    /// Response heads take the run's bytes: a head past what is left is
+    /// refused, and refusing it takes nothing.
+    #[test]
+    fn response_heads_take_the_runs_bytes() {
+        let mut head = hyper::HeaderMap::new();
+        head.insert("x-a", hyper::header::HeaderValue::from_static("12345")); // 3 + 5 + 4 = 12
+        let left = AtomicUsize::new(30);
+        take_head(&left, &head).expect("the first head fits");
+        take_head(&left, &head).expect("the second head fits");
+        assert_eq!(left.load(Ordering::Relaxed), 6);
+        let refused = take_head(&left, &head).expect_err("a third is past what is left");
+        assert!(format!("{refused:?}").contains("response heads exceed its memory limit"), "{refused:?}");
+        assert_eq!(left.load(Ordering::Relaxed), 6, "a refused head takes nothing");
     }
 }

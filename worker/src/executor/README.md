@@ -23,7 +23,9 @@ executor/
 - **Files**: no directory is preopened while `sandbox::GUEST_FILES_ALLOWED` is
   false; every file call answers an error
 - **Network**: no raw sockets (TCP, UDP and name lookup denied); outbound HTTP
-  only through `wasi:http`, the outbound allowlist and the egress audit
+  only through `wasi:http`, the outbound allowlist and the egress audit; at
+  most 16 open connections a run, a response head of at most 64 KiB, and the
+  run's response heads together held to its memory limit
 
 ### WASI Preview 1 (P1)
 - **Target**: `wasm32-wasip1`, `wasm32-wasi`, core module, entry `_start`
