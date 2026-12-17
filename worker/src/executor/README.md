@@ -45,7 +45,9 @@ executor/
 - **Network**: no raw sockets (TCP, UDP and name lookup denied); outbound HTTP
   only through `wasi:http`, the outbound allowlist and the egress audit. What a
   guest makes the worker hold for its requests is bounded: all the request
-  bodies of one run together by its memory limit (`guest_http::BudgetedBody`),
+  bodies and response heads of one run together by its memory limit
+  (`guest_http::BudgetedBody`, `guest_http::take_head`), open connections by
+  16 a run, a response head by 64 KiB (`pinned_http::MAX_RESPONSE_HEAD_BYTES`),
   a method by 32 bytes, an authority by 259, a header map by 32 KiB, the egress
   log by 1,000 records; a host longer than a DNS name is refused. Every host
   call (RPC, storage, wallet, VRF, tasks) waits no longer than the run has left

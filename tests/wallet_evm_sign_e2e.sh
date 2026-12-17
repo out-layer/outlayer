@@ -10,6 +10,9 @@
 #   3. POST /wallet/v1/evm/sign-message     (EIP-191)    → a 65-byte r‖s‖v sig
 #   4. POST /wallet/v1/evm/sign-transaction (raw tx)     → a 65-byte r‖s‖v sig
 #      (a no-policy wallet is unrestricted, so raw-tx is allowed here)
+#   5. a connector's sub-key (`connector.*`): its address is readable over the
+#      wallet's API key, and each of the three routes refuses to sign with it
+#      (403); any other sub-key signs as its own address
 #   Each signature is checked against the wallet's own address: ecrecover over the EIP-712
 #   digest, the EIP-191 digest and keccak256 of the unsigned typed tx must give the address of
 #   test 1, and the same signature over a changed payload must not (tests/lib/sig_verify.py).
@@ -228,6 +231,58 @@ assert_status "200" "$RESP_CODE" "POST /evm/sign-transaction (no policy ⇒ raw-
 SIG=$(echo "$RESP_BODY" | jq -r '.signature')
 assert_evm_sig "$SIG" "raw-tx signature shape"
 assert_signed_by evmtx "$EVM_ADDR" "$SIG" "$UNSIGNED_TX" "${UNSIGNED_TX%c0}c1" "raw-tx signature is the wallet's"
+echo ""
+
+# ============================================================================
+# Test 5: sub-keys. A connector's sub-key (`connector.*`) signs only for the
+# connector: over the wallet's API key its address is readable and each of the
+# three routes refuses it (403). Any other sub-key signs over the same key, as
+# its own address.
+# ============================================================================
+
+echo "5. Sub-keys: a connector's is not signed for over the API key"
+CONNECTOR_SUB="connector.hyperliquid.trading"
+parse_response "$(curl_get "/wallet/v1/address?chain=ethereum&sub_path=$CONNECTOR_SUB")"
+assert_status "200" "$RESP_CODE" "GET /address of the connector's sub-key"
+CONNECTOR_ADDR=$(echo "$RESP_BODY" | jq -r '.address')
+TOTAL=$((TOTAL + 1))
+lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
+if [[ "$CONNECTOR_ADDR" =~ ^0x[0-9a-fA-F]{40}$ && "$(lower "$CONNECTOR_ADDR")" != "$(lower "$EVM_ADDR")" ]]; then
+    echo -e "  ${GREEN}PASS${NC} the connector's sub-key is an address of its own ($CONNECTOR_ADDR)"
+    PASSED=$((PASSED + 1))
+else
+    echo -e "  ${RED}FAIL${NC} connector sub-key address '$CONNECTOR_ADDR' (wallet $EVM_ADDR)"
+    FAILED=$((FAILED + 1))
+fi
+
+assert_refused_for_connector() {
+    local route="$1" body="$2"
+    parse_response "$(curl_post "$route" "$body")"
+    assert_status "403" "$RESP_CODE" "POST $route with sub_path=$CONNECTOR_SUB"
+    TOTAL=$((TOTAL + 1))
+    if grep -q "a connector's sub-key signs only for the connector" <<<"$RESP_BODY"; then
+        echo -e "  ${GREEN}PASS${NC} $route names the reason"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "  ${RED}FAIL${NC} $route answered: $(head -c 200 <<<"$RESP_BODY")"
+        FAILED=$((FAILED + 1))
+    fi
+}
+assert_refused_for_connector "/wallet/v1/evm/sign-message" \
+    "$(jq -nc --arg p "$CONNECTOR_SUB" '{chain:"polygon",message:"hi",sub_path:$p}')"
+assert_refused_for_connector "/wallet/v1/evm/sign-typed-data" \
+    "$(jq -c --arg p "$CONNECTOR_SUB" '.sub_path = $p' <<<"$TYPED_BODY")"
+assert_refused_for_connector "/wallet/v1/evm/sign-transaction" \
+    "$(jq -nc --arg p "$CONNECTOR_SUB" --arg tx "$UNSIGNED_TX" '{chain:"polygon",unsigned_tx:$tx,sub_path:$p}')"
+
+OWN_SUB="trading"
+parse_response "$(curl_get "/wallet/v1/address?chain=ethereum&sub_path=$OWN_SUB")"
+assert_status "200" "$RESP_CODE" "GET /address of sub-key '$OWN_SUB'"
+OWN_ADDR=$(echo "$RESP_BODY" | jq -r '.address')
+parse_response "$(curl_post "/wallet/v1/evm/sign-message" "$(jq -nc --arg p "$OWN_SUB" '{chain:"polygon",message:"sub-key",sub_path:$p}')")"
+assert_status "200" "$RESP_CODE" "POST /evm/sign-message with sub_path=$OWN_SUB"
+SIG=$(echo "$RESP_BODY" | jq -r '.signature')
+assert_signed_by eip191 "$OWN_ADDR" "$SIG" "sub-key" "sub-key!" "the '$OWN_SUB' signature is its sub-key's"
 echo ""
 
 # ============================================================================
