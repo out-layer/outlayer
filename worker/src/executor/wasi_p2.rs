@@ -407,7 +407,8 @@ pub async fn execute(
 
     let (stop, cancel) = RunStop::new();
     let memory_limit = limits.max_memory_mb as usize * 1024 * 1024;
-    // The run's request bodies together are held to its memory limit.
+    // The run's request bodies and response heads together are held to its
+    // memory limit.
     let hooks = GuestHttp::new(network_policy, egress_log, run_deadline, stop.clone(), cancel.clone(), memory_limit);
     let http_timeouts = hooks.timeouts();
 

@@ -15,6 +15,12 @@
 //! 4. **The connection** goes to a checked address (`pinned_http`), never to a
 //!    second resolution of the name.
 //!
+//! What a run's HTTP can make the worker hold is bounded: at most
+//! [`MAX_OPEN_CONNECTIONS`] connections at once (a request waits for a free
+//! one, within its own timeout); a response head of at most
+//! `pinned_http::MAX_RESPONSE_HEAD_BYTES`; and the request bodies and response
+//! heads of one run together held to the run's memory limit.
+//!
 //! A request gets its host's timeout from the manifest (or the default), cut
 //! to what is left of the run. A request, and the body read after it, ends
 //! when the run is cancelled.
@@ -22,6 +28,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use tokio::sync::Semaphore;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -36,6 +43,11 @@ use super::pinned_http::{self, Sent};
 use super::run_stop::{RunStop, StopReason};
 use crate::connector_manifest::{EgressRecord, NetworkPolicy};
 
+/// Connections one run may hold open at once. Each is a socket, a TLS session
+/// and a read buffer in the worker, kept until its response body is read or
+/// dropped.
+pub(crate) const MAX_OPEN_CONNECTIONS: usize = 16;
+
 /// After this many timed-out HTTP requests the run is stopped, with a penalty.
 pub(crate) const HTTP_TIMEOUT_ABORT_THRESHOLD: u32 = 2;
 
@@ -49,7 +61,10 @@ pub(crate) struct GuestHttp {
     counted: Arc<Counted>,
     stop: RunStop,
     cancel: CancelToken,
-    request_body_bytes: Arc<AtomicUsize>,
+    /// What is left of the bytes the run's request bodies and response heads
+    /// may hold in the worker: its memory limit, spent and never returned.
+    held_bytes: Arc<AtomicUsize>,
+    connections: Arc<Semaphore>,
 }
 
 impl GuestHttp {
@@ -59,7 +74,7 @@ impl GuestHttp {
         run_deadline: std::time::Instant,
         stop: RunStop,
         cancel: CancelToken,
-        request_body_bytes: usize,
+        held_bytes: usize,
     ) -> Self {
         Self {
             network_policy,
@@ -69,14 +84,15 @@ impl GuestHttp {
             counted: Arc::new(Counted::default()),
             stop,
             cancel,
-            request_body_bytes: Arc::new(AtomicUsize::new(request_body_bytes)),
+            held_bytes: Arc::new(AtomicUsize::new(held_bytes)),
+            connections: Arc::new(Semaphore::new(MAX_OPEN_CONNECTIONS)),
         }
     }
 
-    /// `stream`, a request body's, held to what is left of the run's
-    /// request-body bytes.
+    /// `stream`, a request body's, held to what is left of the run's held
+    /// bytes.
     pub(crate) fn budgeted(&self, stream: DynOutputStream) -> DynOutputStream {
-        Box::new(BudgetedBody { inner: stream, left: self.request_body_bytes.clone() })
+        Box::new(BudgetedBody { inner: stream, left: self.held_bytes.clone() })
     }
 
     /// How many of the run's requests timed out.
@@ -159,6 +175,8 @@ impl WasiHttpHooks for GuestHttp {
         let timeouts = self.timeouts.clone();
         let stop = self.stop.clone();
         let cancel = self.cancel.clone();
+        let held = self.held_bytes.clone();
+        let connections = self.connections.clone();
         let send = async move {
             // An IPv6 literal comes bracketed in the URI; the lookup takes it bare.
             let name = host.trim_start_matches('[').trim_end_matches(']');
@@ -177,8 +195,18 @@ impl WasiHttpHooks for GuestHttp {
             };
 
             let limit = std::time::Duration::from_secs(timeout_secs);
-            match tokio::time::timeout(limit, pinned_http::send_to(request, options, &host, &addrs)).await {
+            // Waiting for a free connection counts against the request's own
+            // timeout.
+            let connect_and_send = async {
+                let slot = connections
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::InternalError(Some("the run's connections are closed".to_string())))?;
+                pinned_http::send_to(request, options, &host, &addrs, slot).await
+            };
+            match tokio::time::timeout(limit, connect_and_send).await {
                 Ok(Ok((response, io))) => {
+                    take_head(&held, response.headers())?;
                     let body_cancel = cancel.clone();
                     Ok((response.map(|body| UntilCancelled::new(body, body_cancel).boxed_unsync()), io))
                 }
@@ -219,13 +247,25 @@ impl WasiHttpHooks for GuestHttp {
     }
 }
 
+/// Takes a response head's bytes from what the run has left, or refuses the
+/// response. A head stays in the worker, outside the guest's memory, for as
+/// long as the guest keeps the response, so the heads of one run share the
+/// run's held bytes with its request bodies.
+fn take_head(left: &AtomicUsize, headers: &hyper::HeaderMap) -> Result<(), Error> {
+    // Each header's name and value, plus the `": "` and CRLF around them.
+    let head: usize = headers.iter().map(|(name, value)| name.as_str().len() + value.len() + 4).sum();
+    left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(head))
+        .map(|_| ())
+        .map_err(|_| Error::InternalError(Some("the run's HTTP response heads exceed its memory limit".to_string())))
+}
+
 /// A request body's stream that takes no more bytes than the run has left.
 ///
 /// A body's bytes wait in the worker, outside the guest's memory, until the
 /// request is sent and the far side reads them. So the bytes of all the
-/// request bodies of one run together are held to the run's memory limit, and
-/// a write past it fails: what a run can make the worker hold for its bodies
-/// is bounded by the number it runs under.
+/// request bodies of one run, together with its response heads, are held to
+/// the run's memory limit, and a write past it fails: what a run can make the
+/// worker hold is bounded by the number it runs under.
 struct BudgetedBody {
     inner: DynOutputStream,
     left: Arc<AtomicUsize>,
@@ -447,6 +487,21 @@ mod hook_tests {
         hooks.timeouts.store(HTTP_TIMEOUT_ABORT_THRESHOLD, Ordering::Relaxed);
         let error = send(&mut hooks, "https://example.com/").await;
         assert!(message(&error).contains("HTTP requests exceeded their timeout"), "{error:?}");
+    }
+
+    /// Response heads take the run's held bytes, the same count request bodies
+    /// take: a head past what is left is refused, and refusing it takes nothing.
+    #[test]
+    fn response_heads_take_the_runs_held_bytes() {
+        let mut head = hyper::HeaderMap::new();
+        head.insert("x-a", hyper::header::HeaderValue::from_static("12345")); // 3 + 5 + 4 = 12
+        let left = AtomicUsize::new(30);
+        take_head(&left, &head).expect("the first head fits");
+        take_head(&left, &head).expect("the second head fits");
+        assert_eq!(left.load(Ordering::Relaxed), 6);
+        let error = take_head(&left, &head).expect_err("a third is past what is left");
+        assert!(message(&error).contains("response heads exceed its memory limit"), "{error:?}");
+        assert_eq!(left.load(Ordering::Relaxed), 6, "a refused head takes nothing");
     }
 
     /// A run's request bodies take its bytes and no more: writes share one
