@@ -34,9 +34,17 @@ pub(crate) const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
 /// [`MAX_RESPONSE_HEAD_BYTES`]. Exact, not `max_buf_size`: a read fills the
 /// buffer's spare capacity, which can exceed `max_buf_size` once the buffer has
 /// grown, so a larger head would get through. An exact buffer never grows.
+///
+/// Writes are queued (`writev`): hyper keeps each write of a body as it comes
+/// and writes them out in order, never copying one. Left to choose, hyper picks
+/// by what the IO reports; pinning the queued strategy keeps the worker's count
+/// of what a body holds (`wasi_p2::body_worst_bytes`) independent of that. The
+/// TLS layer's own outgoing buffer (rustls, about 64 KiB a connection) is apart
+/// from that count.
 fn http1() -> hyper::client::conn::http1::Builder {
     let mut builder = hyper::client::conn::http1::Builder::new();
     builder.read_buf_exact_size(Some(MAX_RESPONSE_HEAD_BYTES));
+    builder.writev(true);
     builder
 }
 
@@ -54,8 +62,9 @@ fn response_error(err: hyper::Error) -> ErrorCode {
 
 /// Send `request` over a connection to the first of `addrs` that answers —
 /// all of them already checked, none resolved again — verifying TLS against
-/// `host`. `slot` is the run's permit for one open connection: it is held until
-/// the connection ends.
+/// `host`. `held` is what the connection keeps until it ends — the run's permit
+/// for one open connection and the share of the request's body — and is
+/// dropped with the request when no connection is made.
 pub(crate) async fn send_to(
     mut request: hyper::Request<HyperOutgoingBody>,
     OutgoingRequestConfig {
@@ -66,7 +75,7 @@ pub(crate) async fn send_to(
     }: OutgoingRequestConfig,
     host: &str,
     addrs: &[SocketAddr],
-    slot: tokio::sync::OwnedSemaphorePermit,
+    held: impl Send + 'static,
 ) -> Result<IncomingResponse, ErrorCode> {
     let mut last = ErrorCode::ConnectionRefused;
     let mut connected = None;
@@ -117,7 +126,7 @@ pub(crate) async fn send_to(
         .map_err(|_| ErrorCode::ConnectionTimeout)?
         .map_err(wasmtime_wasi_http::hyper_request_error)?;
         let worker = wasmtime_wasi::runtime::spawn(async move {
-            let _slot = slot;
+            let _held = held;
             if let Err(e) = conn.await {
                 tracing::warn!("dropping error {e}");
             }
@@ -132,7 +141,7 @@ pub(crate) async fn send_to(
         .map_err(|_| ErrorCode::ConnectionTimeout)?
         .map_err(wasmtime_wasi_http::hyper_request_error)?;
         let worker = wasmtime_wasi::runtime::spawn(async move {
-            let _slot = slot;
+            let _held = held;
             if let Err(e) = conn.await {
                 tracing::warn!("dropping error {e}");
             }

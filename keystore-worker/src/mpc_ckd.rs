@@ -110,7 +110,9 @@ pub fn derive_vault_tee_keypair(
     vault_id: &AccountId,
 ) -> Result<(near_crypto::PublicKey, near_crypto::SecretKey)> {
     let seed = vault_tee_keypair_seed(vault_id);
-    let (signing_key, verifying_key) = keystore.derive_keypair(None, &seed)?;
+    // Uncached: the coordinator proxies this derivation for any `vault_id` a
+    // caller names, and a cache entry per name would grow without bound.
+    let (signing_key, verifying_key) = keystore.derive_keypair_uncached(None, &seed)?;
 
     // NEAR's ED25519SecretKey is 64 bytes: [secret(32) | public(32)].
     // Same construction as `tee_registration::generate_keypair`.
@@ -2082,6 +2084,26 @@ mod tests {
         let (pk2, sk2) = derive_vault_tee_keypair(&ks, &v).unwrap();
         assert_eq!(pk1.to_string(), pk2.to_string());
         assert_eq!(sk1.to_string(), sk2.to_string());
+    }
+
+    #[test]
+    fn vault_tee_keypair_is_the_cached_derivation_and_leaves_no_cache_entry() {
+        let ks = Keystore::generate();
+        let v = vault("vault.alice.testnet");
+        let (pk, sk) = derive_vault_tee_keypair(&ks, &v).unwrap();
+        assert_eq!(ks.cached_keypairs(), 0, "the vault TEE key is never cached");
+
+        let (signing_key, verifying_key) =
+            ks.derive_keypair(None, &vault_tee_keypair_seed(&v)).unwrap();
+        let near_crypto::SecretKey::ED25519(sk_bytes) = &sk else {
+            panic!("an ED25519 secret key")
+        };
+        assert_eq!(sk_bytes.0[..32], signing_key.to_bytes());
+        assert_eq!(sk_bytes.0[32..], verifying_key.to_bytes());
+        let near_crypto::PublicKey::ED25519(pk_bytes) = &pk else {
+            panic!("an ED25519 public key")
+        };
+        assert_eq!(pk_bytes.0, verifying_key.to_bytes());
     }
 
     #[test]

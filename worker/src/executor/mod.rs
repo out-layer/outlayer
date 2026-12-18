@@ -75,7 +75,7 @@ pub struct NetworkConfig {
     /// Where the runtime records what the guest actually attempted. The caller
     /// owns the handle so it can read the log back after the guest exits and
     /// submit it to the audit — including for a run that trapped.
-    pub egress_log: Arc<Mutex<Vec<crate::connector_manifest::EgressRecord>>>,
+    pub egress_log: Arc<Mutex<crate::connector_manifest::EgressLog>>,
 }
 
 /// Wallet configuration for host functions
@@ -713,6 +713,185 @@ mod tests {
             .execute(&bytes, None, b"", &limits, None, Some("wasm32-wasip1"), &ResponseFormat::Bytes, None, None, None, None)
             .await
             .expect("the run answers with a result, not a transport error")
+    }
+
+    async fn run_as(wat: &str, target: &str, max_instructions: u64) -> ExecutionResult {
+        let bytes = wat::parse_str(wat).expect("the test binary assembles");
+        let limits = ResourceLimits { max_instructions, max_memory_mb: 16, max_execution_seconds: 5 };
+        Executor::new(max_instructions, false)
+            .with_run_limits(16, 64, 1024 * 1024)
+            .execute(&bytes, None, b"", &limits, None, Some(target), &ResponseFormat::Bytes, None, None, None, None)
+            .await
+            .expect("the run answers with a result, not a transport error")
+    }
+
+    /// A P1 module whose start function burns about sixteen million
+    /// instructions and traps, before `_start` is ever called.
+    const P1_START_TRAPS: &str = r#"(module
+        (memory (export "memory") 1)
+        (func $start
+            (local $i i32)
+            (loop $burn
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $burn (i32.lt_u (local.get $i) (i32.const 2000000))))
+            unreachable)
+        (start $start)
+        (func (export "_start")))"#;
+
+    /// A P1 module whose start function waits an hour in `poll_oneoff` on the
+    /// monotonic clock: suspended in a host call, where the epoch never
+    /// reaches it.
+    const P1_START_WAITS: &str = r#"(module
+        (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func $start
+            ;; one subscription at 0: tag 0 (clock), id 1 (monotonic), a relative hour
+            (i32.store8 (i32.const 8) (i32.const 0))
+            (i32.store (i32.const 16) (i32.const 1))
+            (i64.store (i32.const 24) (i64.const 3600000000000))
+            (i64.store (i32.const 32) (i64.const 0))
+            (i32.store16 (i32.const 40) (i32.const 0))
+            (drop (call $poll (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 128))))
+        (start $start)
+        (func (export "_start")))"#;
+
+    /// A component whose core module's start function burns about sixteen
+    /// million instructions and traps, before `wasi:cli/run` is called.
+    const P2_START_TRAPS: &str = r#"(component
+        (core module $m
+            (func $start
+                (local $i i32)
+                (loop $burn
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $burn (i32.lt_u (local.get $i) (i32.const 2000000))))
+                unreachable)
+            (start $start)
+            (func (export "run") (result i32) (i32.const 0)))
+        (core instance $i (instantiate $m))
+        (func $run (result (result)) (canon lift (core func $i "run")))
+        (instance $cli (export "run" (func $run)))
+        (export "wasi:cli/run@0.2.0" (instance $cli)))"#;
+
+    /// A component whose core module's start function blocks an hour on a
+    /// `subscribe-duration` pollable.
+    const P2_START_WAITS: &str = r#"(component
+        (import "wasi:io/poll@0.2.0" (instance $poll
+            (export "pollable" (type (sub resource)))
+            (export "[method]pollable.block" (func (param "self" (borrow 0))))))
+        (alias export $poll "pollable" (type $pollable))
+        (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clock
+            (alias outer 1 $pollable (type))
+            (export "pollable" (type (eq 0)))
+            (export "subscribe-duration" (func (param "when" u64) (result (own 1))))))
+        (core func $subscribe (canon lower (func $clock "subscribe-duration")))
+        (core func $block (canon lower (func $poll "[method]pollable.block")))
+        (core instance $host
+            (export "subscribe" (func $subscribe))
+            (export "block" (func $block)))
+        (core module $m
+            (import "host" "subscribe" (func $subscribe (param i64) (result i32)))
+            (import "host" "block" (func $block (param i32)))
+            (func $start (call $block (call $subscribe (i64.const 3600000000000))))
+            (start $start)
+            (func (export "run") (result i32) (i32.const 0)))
+        (core instance $i (instantiate $m (with "host" (instance $host))))
+        (func $run (result (result)) (canon lift (core func $i "run")))
+        (instance $cli (export "run" (func $run)))
+        (export "wasi:cli/run@0.2.0" (instance $cli)))"#;
+
+    /// A component whose `run` builds 32,768 headers of distinct four-letter
+    /// names and empty values and hands them to `fields.from-list` in one
+    /// call: past what `http::HeaderMap` can hold, which panics in the host
+    /// before the crate's size check is reached.
+    const P2_FIELDS_PAST_HEADER_MAP: &str = r#"(component
+        (import "wasi:http/types@0.2.0" (instance $http
+            (export "fields" (type (sub resource)))
+            (type $header-error (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
+            (export "header-error" (type (eq $header-error)))
+            (export "[static]fields.from-list"
+                (func (param "entries" (list (tuple string (list u8)))) (result (result (own 0) (error 2)))))))
+        (core module $memory (memory (export "memory") 16))
+        (core instance $memory (instantiate $memory))
+        (alias core export $memory "memory" (core memory $mem))
+        (core func $from_list (canon lower (func $http "[static]fields.from-list") (memory $mem)))
+        (core instance $host
+            (export "memory" (memory $mem))
+            (export "from-list" (func $from_list)))
+        (core module $m
+            (import "host" "memory" (memory 16))
+            (import "host" "from-list" (func $from_list (param i32 i32 i32)))
+            (func (export "run") (result i32)
+                (local $i i32) (local $name i32) (local $entry i32)
+                (loop $fill
+                    ;; the name at 64 KiB + 4i: one letter a-p for each nibble of i
+                    (local.set $name (i32.add (i32.const 65536) (i32.shl (local.get $i) (i32.const 2))))
+                    (i32.store8 (local.get $name) (i32.add (i32.const 97) (i32.and (local.get $i) (i32.const 15))))
+                    (i32.store8 offset=1 (local.get $name)
+                        (i32.add (i32.const 97) (i32.and (i32.shr_u (local.get $i) (i32.const 4)) (i32.const 15))))
+                    (i32.store8 offset=2 (local.get $name)
+                        (i32.add (i32.const 97) (i32.and (i32.shr_u (local.get $i) (i32.const 8)) (i32.const 15))))
+                    (i32.store8 offset=3 (local.get $name)
+                        (i32.add (i32.const 97) (i32.and (i32.shr_u (local.get $i) (i32.const 12)) (i32.const 15))))
+                    ;; the entry at 192 KiB + 16i: name (ptr, len), value (ptr, 0)
+                    (local.set $entry (i32.add (i32.const 196608) (i32.shl (local.get $i) (i32.const 4))))
+                    (i32.store (local.get $entry) (local.get $name))
+                    (i32.store offset=4 (local.get $entry) (i32.const 4))
+                    (i32.store offset=8 (local.get $entry) (i32.const 0))
+                    (i32.store offset=12 (local.get $entry) (i32.const 0))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $fill (i32.lt_u (local.get $i) (i32.const 32768))))
+                (call $from_list (i32.const 196608) (i32.const 32768) (i32.const 16))
+                (i32.const 0)))
+        (core instance $i (instantiate $m (with "host" (instance $host))))
+        (func $run (result (result)) (canon lift (core func $i "run")))
+        (instance $cli (export "run" (func $run)))
+        (export "wasi:cli/run@0.2.0" (instance $cli)))"#;
+
+    /// A panic in a host call ends the run as the guest's failure — billed
+    /// what it consumed, no penalty, the panic's text not passed on — and
+    /// not the worker: the next run in the same process runs.
+    #[tokio::test]
+    async fn a_panic_in_a_host_call_fails_the_run_and_not_the_worker() {
+        let result = run_as(P2_FIELDS_PAST_HEADER_MAP, "wasm32-wasip2", 1_000_000_000).await;
+        assert!(!result.success, "the run fails");
+        let error = result.error.unwrap_or_default();
+        assert!(error.contains(sandbox::HOST_PANIC_REASON), "{error}");
+        assert!(!error.contains("MAX_SIZE") && !error.contains("panicked"), "the panic's own text stays in the log: {error}");
+        assert!(result.instructions > 0, "the loop that built the list is billed");
+        assert!(result.instructions < 1_000_000_000, "no penalty: {}", result.instructions);
+
+        let next = run_as(P2_START_TRAPS, "wasm32-wasip2", 1_000_000_000).await;
+        assert!(!next.success && next.instructions > 8_000_000, "the next run runs and is billed: {}", next.instructions);
+    }
+
+    /// A trap in a start function is the run's: the instructions it burned
+    /// are billed, as for a trap in `_start` or `run`, and it is no penalty.
+    #[tokio::test]
+    async fn a_trap_during_instantiation_is_billed_like_one_in_the_run() {
+        for (wat, target) in [(P1_START_TRAPS, "wasm32-wasip1"), (P2_START_TRAPS, "wasm32-wasip2")] {
+            let result = run_as(wat, target, 1_000_000_000).await;
+            assert!(!result.success, "{target}: a trap is a failure");
+            assert!(result.instructions > 8_000_000, "{target}: the burn is billed: {}", result.instructions);
+            assert!(result.instructions < 1_000_000_000, "{target}: a trap is no penalty: {}", result.instructions);
+            let error = result.error.unwrap_or_default();
+            assert!(!error.contains("Failed to load WASM binary"), "{target}: {error}");
+        }
+    }
+
+    /// A start function waiting in a host call is ended by the run's
+    /// wall-clock bound, and charged as a timeout: the whole compute limit.
+    #[tokio::test]
+    async fn a_wait_during_instantiation_ends_at_the_runs_timeout_with_the_penalty() {
+        for (wat, target) in [(P1_START_WAITS, "wasm32-wasip1"), (P2_START_WAITS, "wasm32-wasip2")] {
+            let started = std::time::Instant::now();
+            let result = run_as(wat, target, 1_000_000_000).await;
+            let took = started.elapsed();
+            assert!(took < std::time::Duration::from_secs(20), "{target}: ended at the run's timeout, took {took:?}");
+            assert!(!result.success, "{target}");
+            assert_eq!(result.instructions, 1_000_000_000, "{target}: the penalty");
+            let error = result.error.unwrap_or_default();
+            assert!(error.contains("timed out"), "{target}: {error}");
+        }
     }
 
     /// `max_memory_mb` bounds the guest's linear memory: growth stops at

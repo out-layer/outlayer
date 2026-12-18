@@ -166,6 +166,14 @@ with it.
 Guests have no raw sockets: both WASI contexts deny TCP, UDP and name lookup
 (`src/executor/wasi_p1.rs`, `wasi_p2.rs`); the only network path is
 `wasi:http`, which runs through the outbound allowlist and the egress audit.
+What a run's response heads and outgoing bodies hold in the worker is counted
+against two budgets, one for the heads and one for the bodies, each equal to
+the run's memory limit (`max_memory_mb` clamped to `WASM_MEMORY_FLOOR_MB` and
+`WASM_MEMORY_CEILING_MB`). Beside the guest's own memory, up to that limit, a
+run's heads and bodies therefore hold up to twice the limit in the worker,
+plus under 75 MiB of body writes past the bodies' budget; the per-run limits
+on connections, headers, bodies and resources are in
+[src/executor/README.md](src/executor/README.md).
 
 ### Routes this node will not run
 

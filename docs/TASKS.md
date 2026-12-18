@@ -585,7 +585,7 @@ a task refused at that door is `failed` with `run_refused:<reason>`.
 | `not-the-preparer` | `not_the_preparer` | `answered` in a run that is not the one the platform started for the task: another account, another payment key, another wallet, another identity, or more compute than the preparing run was allowed |
 | `approval-invalid` | `task_approval_invalid` | the owner's signature does not verify over this task, this hash and these words, is by a key that is not a full-access key of the owner's account, is too old or too far ahead, or the task was never approved |
 | `hash-mismatch` | `task_hash_mismatch` | the hash named is not the task's |
-| `answer-invalid` | `task_answer_invalid` | another operation than the one the task names; or what was supplied, or the note, is not what was asked, or does not open; or the task is a notice, which takes no answer |
+| `answer-invalid` | `task_answer_invalid` | another operation than the one the task names; or what was supplied, or the note, is over its 8 KiB bound, is not what was asked, or does not open; or the task is a notice, which takes no answer |
 | `closed` | `task_closed` | answered, rejected or cancelled already; or approved, and this run is not the one started for it |
 | `expired` | `task_expired` | past its life |
 | `void` | `task_void` | the policy changed, or another build than the one that made the task answers it |

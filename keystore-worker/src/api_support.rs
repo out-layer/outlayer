@@ -840,8 +840,8 @@ pub struct SignSecretDeleteRequest {
     pub project_id: Option<String>,
     #[serde(default)]
     pub wasm_hash: Option<String>,
-    /// The account that will send the transaction, and the one the storage
-    /// deposit comes back to.
+    /// The account that will send the transaction and pay its gas. The
+    /// storage deposit returns to the agent's account, not to this one.
     pub payer: String,
 }
 

@@ -85,8 +85,12 @@ and the worker:
 A run that hits its time limit fails, and so does a run in which two HTTP
 requests each exceed their per-request timeout — 30 seconds, or the
 `timeout_secs` the host's entry in the manifest's `network` list names
-(`CONNECTOR_MANIFEST.md`), never past the run's end; either is charged for
-the instructions and time it consumed.
+(`CONNECTOR_MANIFEST.md`), never past the run's end; either is charged as a
+penalty, the whole `max_instructions`, whatever it consumed. A run that traps
+or exits non-zero is charged the instructions it consumed. The run starts at
+instantiation: a core module's start function is
+metered, timed and charged like `main`, so a trap or a wait in it is billed
+the same way. Only a binary that does not load or link is charged nothing.
 
 ## WASI Preview 1 vs Preview 2
 
@@ -509,7 +513,7 @@ it; a P1 module gets none of them. Each published version is a frozen ABI
 
 | Interface | What it gives | Condition |
 |---|---|---|
-| `near:rpc/api@0.1.0` | NEAR RPC: views, blocks, transactions — a transaction is signed with a key the module supplies, never the worker's | the worker's RPC proxy is on (`NEAR_RPC_PROXY_AVAILABLE=1`); at most `NEAR_RPC_PROXY_MAX_CALLS` calls per run (default 100) |
+| `near:rpc/api@0.1.0` | NEAR RPC: views, blocks, transactions — a transaction is signed with a key the module supplies, never the worker's | the worker's RPC proxy is on (`NEAR_RPC_PROXY_AVAILABLE=1`); at most `NEAR_RPC_PROXY_MAX_CALLS` calls per run (default 100); an RPC answer over 64 MiB comes back as an error |
 | `near:storage/api@0.2.0` (and `@0.1.0` for older builds) | persistent storage — the `outlayer` crate's `storage` module | a run through a project; otherwise refused before it starts |
 | `near:payment/api@0.1.0` | `refund-usd`: give part of `ATTACHED_USD` back | — |
 | `near:vrf/api@0.1.0` | verifiable randomness — `outlayer::vrf` | the worker has a keystore; otherwise refused before it starts |
@@ -521,11 +525,38 @@ it; a P1 module gets none of them. Each published version is a frozen ABI
 Outbound HTTP (`wasi:http`) is open to public addresses only: loopback,
 private, link-local and other internal ranges are refused. A manifest's
 `capabilities.network` turns it into an exact-host allowlist, mandatory for a
-connector. A run holds at most 16 connections open at once; a request past
-that waits for one to end, within its own timeout. A response head (status
-line and headers) larger than 64 KiB is refused with
+connector. A run holds at most 16 connections open at once, the lookups of
+their host names among them; a request past that waits for one to end, within
+its own timeout, and the name's lookup runs within that timeout too. A
+response head (status line and headers) larger than 64 KiB is refused with
 `HTTP-response-header-section-size`, and the heads of a run's responses
 together count against its memory limit.
+
+A `fields` resource the module builds holds request or response headers or
+trailers, and at most 64 KiB of them as the host counts: each name's bytes
+plus 32 bytes once per distinct name, and each value's bytes plus 40 bytes
+for every value. A `from-list`, `set` or `append` that would take it past
+traps the run. A `from-list` of more than 24,576 distinct names is past what
+the host's header map can build at all, and ends the run as a failure before
+the count is reached. The count is not the memory the host spends: a resource
+at the limit made of headers of a few bytes takes about 170 KiB of the
+worker's heap.
+
+A request body takes up to 1 MiB a write while the run's bodies not yet sent
+or still sending, counted at about 19.4 MiB each, fit its memory limit; a
+body made past that takes 4 KiB a write. A body's count is held until its
+connection ends: its response read to the end or dropped. Before
+`outgoing-handler.handle` a body holds 17 writes — up to 17 MiB, or 68 KiB
+past the limit — and a write past them waits for `handle`. A
+`blocking-write-and-flush` (or `blocking-flush`) returns only once a write
+fits again, so 16 flushed writes go in before `handle` and the 17th waits. A
+client whose write waits for room before it calls `handle` blocks until the
+run's execution timeout and is charged the timeout penalty: the whole
+instruction limit. Write a larger body after `handle`, or keep what is
+written before it within 16 flushed writes; wasi-http-client's single write
+of up to 4096 bytes always fits. A run holds at most 1,000 resources
+(requests, bodies, streams, fields, pollables) at once; a call that would
+make one more traps. A host name longer than 253 bytes is refused.
 
 ## Important Requirements
 

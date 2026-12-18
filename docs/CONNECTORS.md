@@ -162,8 +162,11 @@ fail-closed direction, and `build.sh` in `connector-probe` fails the build when
 the section is missing so you find out at your desk.
 
 Every outbound attempt is reported to the coordinator with whether the allowlist
-permitted it. The coordinator stores that trail and decides nothing — the
-allowlist is enforced inside the worker, where the keys are.
+permitted it: one record per host and decision, with the number of requests it
+stands for, up to 1000 records a run; requests to hosts past those are counted,
+not named. A host longer than 253 bytes is refused whatever the allowlist says.
+The coordinator stores that trail and decides nothing — the allowlist is
+enforced inside the worker, where the keys are.
 
 **Each request has 30 seconds, or the time its host's entry names, and two
 that run out end the run.** A request that exceeds its timeout fails; the
@@ -174,8 +177,8 @@ own time in the manifest, `{"host": "cloud-api.near.ai", "timeout_secs":
 120}`, up to 180 s and never past the end of the run; that time is declared
 in the attested code, not chosen per call. The call must ask for a run long
 enough to hold it: `resource_limits.max_execution_seconds`, which is 60 when
-the call names none, so a 120 s entry on such a call is cut to what is left
-of those 60. Waiting is paid like any other second. Poll a slow
+the call names none and never less on a call to a connector, so a 120 s entry
+on such a call is cut to what is left of those 60. Waiting is paid like any other second. Poll a slow
 venue with short requests and your own backoff, not with one long call. The
 execution limit itself is the coordinator's per call; a bridge that needs
 minutes takes a step per call and keeps its checkpoint in project storage.
@@ -208,8 +211,13 @@ that releases itself when dropped unkept — copy that.
 
 **Report an error by answering, not by exiting.** A run that ends with a
 non-zero exit code or a trap is a failed run: its output is discarded, the
-caller sees a bare trap message, and the operation fee is refunded. An
-operation that could not do what was asked answers `ok: false` with a reason
+caller sees a bare trap message, and the operation fee is refunded. A caller
+cannot bring that about by asking for a small run: a call to a connector runs
+with at least the instructions, seconds and compute limit a call naming no
+limits gets. The compute it reserves from the payment key is floored the same
+way, at the default compute limit, so a key whose `max_per_call` is below that
+floor plus the operation fee is refused on every connector call
+(`max_per_call_exceeded`). An operation that could not do what was asked answers `ok: false` with a reason
 and exits 0 — the caller gets the reason, and the operation is paid for,
 because it ran.
 
@@ -442,7 +450,7 @@ From the guest it is four host functions in `outlayer:wallet/api`:
 | function | what it does |
 |---|---|
 | `get-sub-key-address(chain, label)` | the sub-key's `0x` address (empty label = `default`) |
-| `evm-sign-typed-data(chain, typed_data_json, label)` | EIP-712 v4 signature |
+| `evm-sign-typed-data(chain, typed_data_json, label)` | EIP-712 v4 signature; `types` holds at most 64 struct types (`EIP712Domain` included) and at most 1024 fields across them, every struct type name, field name and field type at most 256 bytes, each field name at most once per struct type; otherwise the keystore answers `400` `Invalid EIP-712 typed data: …` before anything is hashed |
 | `evm-sign-message(chain, message, encoding, label)` | EIP-191 `personal_sign`; `encoding: "hex"` for a pre-hashed digest such as an ERC-4337 userOpHash |
 | `evm-sign-transaction(chain, unsigned_tx, label)` | signature over a serialized unsigned transaction, `0x05‖rlp` EIP-7702 preimages included; needs `evm_sign.raw_tx` in the wallet's policy |
 

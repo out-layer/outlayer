@@ -280,7 +280,7 @@ pub fn store_secrets(
 );
 ```
 
-Requires storage deposit (refunded on deletion). Secrets are encrypted client-side with a public key the keystore derives from its master over a seed naming the accessor and owner (`POST /secrets/pubkey`). Off-chain callers pass `vault_id` explicitly (`null` for the default master). `store_agent_secret` stores a secret owned by a custody wallet (proven by the wallet's keystore signature), paid for by the caller; it takes only `Project` and `WasmHash` accessors.
+Requires a storage deposit of 0.00001 NEAR per byte of every record the row brings into being (`estimate_storage_cost`), returned to the row's owner on deletion. Secrets are encrypted client-side with a public key the keystore derives from its master over a seed naming the accessor and owner (`POST /secrets/pubkey`). Off-chain callers pass `vault_id` explicitly (`null` for the default master). `store_agent_secret` stores a secret owned by a custody wallet (proven by the wallet's keystore signature), paid for by the caller; it takes only `Project` and `WasmHash` accessors. The deposit such a row holds is the agent's: a delete returns it to the agent's account whoever sends it, and the caller gets back only what it attached above what its call needed.
 
 ### AccessCondition — Who Can Trigger Decryption
 

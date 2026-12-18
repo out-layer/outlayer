@@ -135,6 +135,59 @@ pub fn store_limits(memory_mb: u32) -> wasmtime::StoreLimits {
         .build()
 }
 
+/// How a guest run's future ended under [`await_run`].
+pub enum Awaited<T> {
+    /// It finished: the guest's result, a trap included.
+    Done(T),
+    /// The wall-clock bound passed first and the future was dropped.
+    TimedOut,
+    /// A host call the guest made panicked. The panic's payload went to the
+    /// worker's log only; the caller is told [`HOST_PANIC_REASON`].
+    Panicked,
+}
+
+/// What the caller of a run ended by a panic in a host call is told: the
+/// panic's own text names the worker's internals and stays in its log.
+pub const HOST_PANIC_REASON: &str = "Execution failed: a host call made by the guest could not be completed";
+
+/// Awaits a guest run for at most `limit`, catching a panic out of it.
+///
+/// A panic in a host function (one in a crate's code that a guest's
+/// arguments can reach, such as `http::HeaderMap` refusing a map past its
+/// capacity) is caught by wasmtime at the host boundary, the guest's frames
+/// are unwound, and the panic is resumed on the stack that polls the run.
+/// The run is awaited inline in the worker's loop, so uncaught it would end
+/// the worker's process and every job it holds. Caught here, it ends the run
+/// as a failure of the guest's: billed what it consumed, no penalty.
+///
+/// `AssertUnwindSafe`: after a panic the run's store is read for its fuel and
+/// atomic counters only, then dropped; none of its state serves another run.
+/// A `std::sync::Mutex` guard held across the panic is released by the
+/// unwind, so nothing is left locked. A lock it poisons is not unwrapped
+/// afterwards: the run's payment state is not read after a panic, the run's
+/// egress log has its poison cleared before the caller reads it
+/// (`wasi_p2::execute`), and the ops tally reads through a poisoned lock.
+///
+/// Not covered: an allocation that fails aborts the process without
+/// unwinding, and only isolating runs in processes of their own would
+/// contain it.
+pub async fn await_run<F: std::future::Future>(run: F, limit: std::time::Duration) -> Awaited<F::Output> {
+    use futures_util::FutureExt as _;
+    match tokio::time::timeout(limit, std::panic::AssertUnwindSafe(run).catch_unwind()).await {
+        Ok(Ok(result)) => Awaited::Done(result),
+        Ok(Err(payload)) => {
+            let text = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("a panic without a message");
+            tracing::error!("a host call panicked in a guest run; the run ends as failed: {text}");
+            Awaited::Panicked
+        }
+        Err(_) => Awaited::TimedOut,
+    }
+}
+
 /// A run that executed and did not succeed, with what it consumed — typed,
 /// never read back from the message: the message begins with the guest's
 /// own stderr, and a number parsed out of it would be the guest's to choose.

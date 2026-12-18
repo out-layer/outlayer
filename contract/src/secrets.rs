@@ -248,7 +248,8 @@ impl Contract {
     /// Store secrets with access control.
     ///
     /// User must attach storage deposit to cover the cost of storing
-    /// secrets. The deposit is refunded when secrets are deleted.
+    /// secrets. The deposit the row holds is returned to its owner when the
+    /// secret is deleted, and its surplus when a smaller one is stored over it.
     ///
     /// # Arguments
     /// * `accessor` - What code can access these secrets (Repo /
@@ -336,9 +337,18 @@ impl Contract {
     /// names the project, so the same bytes filed under another accessor decrypt
     /// to nothing.
     ///
+    /// **The deposit the row holds is the agent's.** The payer stakes it, and
+    /// from then on it belongs to the row and so to its owner: a write over an
+    /// existing row returns what the row holds above its new price to the
+    /// agent's account, and a delete returns all of it there. The payer gets
+    /// back only what it attached in the same transaction above what that
+    /// transaction needed. The payer is named by the caller, so a refund
+    /// following the payer would let any holder of the wallet's `wk_` stake
+    /// the wallet's NEAR and then collect it at an account of their choosing.
+    ///
     /// Everything else — accessor validation, the payment-key write-once rule,
-    /// deposit arithmetic, refunds to the payer, the vault side-table — is the
-    /// same code the ordinary path runs.
+    /// deposit arithmetic, the vault side-table — is the same code the ordinary
+    /// path runs.
     #[payable]
     pub fn store_agent_secret(
         &mut self,
@@ -479,9 +489,11 @@ impl Contract {
     /// they are not required to be any particular account, because an agent has
     /// no NEAR and needs whoever is paying gas to be able to send this.
     ///
-    /// The storage deposit comes BACK to the submitter — the same refund the
-    /// ordinary delete makes, to the party the signature names and, on the path
-    /// this is built for, the one who paid it in.
+    /// The storage deposit the row holds goes back to the row's OWNER, the
+    /// agent's account, whoever submits — the same rule as every delete. The
+    /// submitter pays the gas and gets nothing: a submitter is whoever the
+    /// signature names, and a refund to that name would turn a `wk_` into a
+    /// way to move the wallet's NEAR past its policy.
     ///
     /// NOT `#[payable]`, matching `delete_secrets`. A delete needs no deposit,
     /// and accepting one would mean NEAR attached by mistake settles into the
@@ -543,9 +555,8 @@ impl Contract {
             owner: owner.clone(),
         };
 
-        // The index belongs to the owner; the deposit goes back to whoever is
-        // standing here paying gas, which on this path is who put it in.
-        self.delete_secrets_internal(key, &owner, &payer);
+        // The index and the deposit both belong to the owner.
+        self.delete_secrets_internal(key);
 
         log!(
             "Agent secret deleted: accessor={:?}, profile={}, owner={}, submitted by {}",
@@ -559,7 +570,7 @@ impl Contract {
     /// Delete secrets and refund storage deposit
     ///
     /// # Arguments
-    /// * `accessor` - What code can access these secrets (Repo or WasmHash)
+    /// * `accessor` - What code can access these secrets (Repo, WasmHash or Project)
     /// * `profile` - Profile name
     pub fn delete_secrets(
         &mut self,
@@ -587,8 +598,7 @@ impl Contract {
             owner: caller.clone(),
         };
 
-        // The ordinary door: the caller IS the owner, so both roles are theirs.
-        self.delete_secrets_internal(key, &caller, &caller);
+        self.delete_secrets_internal(key);
 
         log!(
             "Secrets deleted: accessor={:?}, profile={}, owner={}",
@@ -627,7 +637,7 @@ impl Contract {
     /// Update access control rules for existing secrets
     ///
     /// # Arguments
-    /// * `accessor` - What code can access these secrets (Repo or WasmHash)
+    /// * `accessor` - What code can access these secrets (Repo, WasmHash or Project)
     /// * `profile` - Profile name
     /// * `new_access` - New access control rules
     ///
@@ -636,10 +646,10 @@ impl Contract {
     /// fifty kilobytes whichever door it arrives through. Storage that nobody
     /// funds is storage every other account funds.
     ///
-    /// The deposit already held against the row counts towards the new
-    /// requirement, so the common edits cost nothing: narrowing a condition
-    /// refunds the difference, and one that does not change the size needs no
-    /// deposit at all. Only growth asks for more, and only for the growth.
+    /// The row is priced at its size with the new condition, times the byte
+    /// cost, and the deposit it already holds counts towards that: a row
+    /// holding less than its size times the byte cost pays the difference on
+    /// this write, and a row holding more is refunded the difference.
     #[payable]
     pub fn update_access(
         &mut self,
@@ -713,8 +723,9 @@ impl Contract {
 impl Contract {
     /// Estimate storage cost for secrets (before storing).
     ///
-    /// Returns cost in yoctoNEAR. Call this before `store_secrets` to
-    /// know the exact deposit amount required.
+    /// Returns the row's full price in yoctoNEAR. Attaching it is always enough:
+    /// on a row that already exists the deposit it holds counts towards the
+    /// price and the excess comes back in the same transaction.
     ///
     /// # Arguments
     /// * `accessor` - What code can access these secrets
@@ -735,11 +746,16 @@ impl Contract {
         access: types::AccessCondition,
         vault_id: Option<AccountId>,
     ) -> U128 {
-        // A quote for a condition the store would refuse is a quote for
-        // nothing: the client learns the rule here, before it signs.
+        // A quote for a condition or a repository the store would refuse is a
+        // quote for nothing: the client learns those rules here, before it
+        // signs. The store's other checks (the accessor's shape, the project,
+        // the profile) are not repeated in this view.
         assert_condition_bounds(&access);
         // The estimate must price the slot the store will actually use.
         let accessor = canonical_accessor(accessor);
+        if let SecretAccessor::Repo { repo, branch } = &accessor {
+            assert_repo_accessor(repo, branch.as_deref());
+        }
         let profile = canonical_profile(&accessor, profile);
         let key = SecretKey {
             accessor,
@@ -776,7 +792,7 @@ impl Contract {
     /// automatically tries with branch=null to find wildcard secrets.
     ///
     /// # Arguments
-    /// * `accessor` - What code can access these secrets (Repo or WasmHash)
+    /// * `accessor` - What code can access these secrets (Repo, WasmHash or Project)
     /// * `profile` - Profile name
     /// * `owner` - Account that owns the secrets
     pub fn get_secrets(
@@ -926,7 +942,7 @@ impl Contract {
     /// Check if secrets exist for a given key
     ///
     /// # Arguments
-    /// * `accessor` - What code can access these secrets (Repo or WasmHash)
+    /// * `accessor` - What code can access these secrets (Repo, WasmHash or Project)
     /// * `profile` - Profile name
     /// * `owner` - Account that owns the secrets
     pub fn secrets_exist(
@@ -1972,11 +1988,13 @@ impl Contract {
     ///
     /// They are the same account on the ordinary path and different on
     /// [`Contract::store_agent_secret`], where a wallet's signature says who owns
-    /// the secret while somebody else stakes the storage. Everything else — the
-    /// accessor validation, the payment-key write-once rule, the deposit
-    /// arithmetic, the vault side-table, the owner's index — is identical, and
-    /// duplicating it is how two entry points drift apart on the rule that
-    /// matters.
+    /// the secret while somebody else stakes the storage. The deposit a row
+    /// holds is the owner's: an excess of this transaction's attachment goes
+    /// back to the payer, a surplus the row held goes back to the owner.
+    /// Everything else — the accessor validation, the payment-key write-once
+    /// rule, the deposit arithmetic, the vault side-table, the owner's index —
+    /// is identical, and duplicating it is how two entry points drift apart on
+    /// the rule that matters.
     pub(crate) fn store_secrets_internal(
         &mut self,
         owner: AccountId,
@@ -1997,13 +2015,7 @@ impl Contract {
 
         // Validate accessor
         match &accessor {
-            SecretAccessor::Repo { repo, branch } => {
-                assert!(!repo.is_empty(), "Repository cannot be empty");
-                if let Some(ref b) = branch {
-                    assert!(!b.is_empty(), "Branch name cannot be empty if provided");
-                    assert!(b.len() <= 255, "Branch name too long (max 255 chars)");
-                }
-            }
+            SecretAccessor::Repo { repo, branch } => assert_repo_accessor(repo, branch.as_deref()),
             SecretAccessor::WasmHash { hash } => {
                 assert!(!hash.is_empty(), "WASM hash cannot be empty");
                 assert!(hash.len() == 64, "WASM hash must be 64 hex characters (SHA256)");
@@ -2110,7 +2122,7 @@ impl Contract {
         // post-call state of the side-table, not the delta — otherwise
         // an update from `Some(v) → None` (binding survives per the
         // B-3 invariant) would re-quote the size as if the binding
-        // were gone, refund the binding overhead to the caller, and
+        // were gone, refund the binding overhead, and
         // leave the entry sitting on chain unfunded. Same trap on
         // `Some(v1) → Some(v2)` rebinds.
         let vault_bound_after_call =
@@ -2183,18 +2195,52 @@ impl Contract {
                 total_available
             );
 
-            // Refund excess
-            let refund = total_available - required_deposit;
-            if refund > 0 {
-                near_sdk::Promise::new(payer.clone()).transfer(NearToken::from_yoctonear(refund));
-                log!(
-                    "Updating secrets: accessor={:?}, profile={}, old_deposit={}, attached={}, new_required={}, refund={}",
-                    accessor, profile,
-                    existing.storage_deposit,
-                    attached_deposit,
-                    required_deposit,
-                    refund
-                );
+            // The deposit the row holds is the OWNER's, whoever sends this
+            // write; the payer is owed only what it attached above what the
+            // write needs. A row holding less than its new price takes the
+            // difference from the attachment and the rest goes back to the
+            // payer; a row holding more returns the whole attachment to the
+            // payer and its surplus to the owner. The row then holds exactly
+            // `required_deposit`.
+            let held = existing.storage_deposit;
+            let (to_payer, to_owner) = if required_deposit > held {
+                (total_available - required_deposit, 0)
+            } else {
+                (attached_deposit, held - required_deposit)
+            };
+            if payer == owner {
+                let refund = to_payer + to_owner;
+                if refund > 0 {
+                    near_sdk::Promise::new(payer.clone()).transfer(NearToken::from_yoctonear(refund));
+                    log!(
+                        "Updating secrets: accessor={:?}, profile={}, old_deposit={}, attached={}, new_required={}, refund={}",
+                        accessor, profile,
+                        existing.storage_deposit,
+                        attached_deposit,
+                        required_deposit,
+                        refund
+                    );
+                }
+            } else {
+                if to_payer > 0 {
+                    near_sdk::Promise::new(payer.clone()).transfer(NearToken::from_yoctonear(to_payer));
+                }
+                if to_owner > 0 {
+                    near_sdk::Promise::new(owner.clone()).transfer(NearToken::from_yoctonear(to_owner));
+                }
+                if to_payer + to_owner > 0 {
+                    log!(
+                        "Updating secrets: accessor={:?}, profile={}, old_deposit={}, attached={}, new_required={}, refund to payer {}={}, to owner {}={}",
+                        accessor, profile,
+                        existing.storage_deposit,
+                        attached_deposit,
+                        required_deposit,
+                        payer,
+                        to_payer,
+                        owner,
+                        to_owner
+                    );
+                }
             }
         } else {
             // Check attached deposit
@@ -2283,23 +2329,15 @@ impl Contract {
         }
     }
 
-    /// Internal method to delete secrets by key
-    /// pub(crate) to allow access from payment.rs for delete_payment_key
-    /// Remove a secret, clean the OWNER's index, and refund the deposit to
-    /// whoever is owed it.
+    /// Remove a secret, clean its owner's index, and return the deposit the
+    /// row holds to its owner (`key.owner`).
     ///
-    /// Two accounts, because they are two questions and only coincide on the
-    /// ordinary path. The index is keyed by owner, so cleaning it under anyone
-    /// else leaves a dangling entry pointing at a secret that is gone. The
-    /// refund follows the money instead: on an agent secret the deposit was
-    /// paid by a human who is not the owner, and returning it to the agent —
-    /// an account with no keys outside the TEE — would strand it forever.
-    pub(crate) fn delete_secrets_internal(
-        &mut self,
-        key: SecretKey,
-        owner: &AccountId,
-        refund_to: &AccountId,
-    ) {
+    /// The owner, whoever sends the transaction: the deposit belongs to the
+    /// row, and the sender of an agent secret's delete is an account the
+    /// caller names. The owner of an agent secret is the implicit account of
+    /// the wallet's NEAR key, which the wallet spends from under its policy.
+    pub(crate) fn delete_secrets_internal(&mut self, key: SecretKey) {
+        let owner = &key.owner;
         let profile_data = self.secrets_storage.get(&key)
             .expect("Secrets not found");
 
@@ -2323,17 +2361,30 @@ impl Contract {
 
         // Refund storage deposit
         if profile_data.storage_deposit > 0 {
-            near_sdk::Promise::new(refund_to.clone())
+            near_sdk::Promise::new(owner.clone())
                 .transfer(NearToken::from_yoctonear(profile_data.storage_deposit));
             log!("Refunded {} yoctoNEAR", profile_data.storage_deposit);
         }
     }
 
-    /// Calculate storage size for secrets (in bytes).
+    /// The bytes a secret row occupies, every record it brings into being
+    /// counted as it is stored:
     ///
-    /// `vault_bound` toggles the side-table contribution: when true,
-    /// the cost of a `secret_vault_bindings` entry (a duplicate of the
-    /// SecretKey plus an AccountId value) is added to the result.
+    /// * the row in `secrets_storage`: the map's one-byte prefix and the borsh
+    ///   `SecretKey`, mapped to the borsh `SecretProfile`;
+    /// * its element in the owner's index (`user_secrets_index`, a
+    ///   `UnorderedSet<SecretKey>`): two records, each carrying the key again;
+    /// * the index's own record, which exists while the owner holds any row.
+    ///   Every row priced this way pays for it, so it stays funded while any
+    ///   of them is left;
+    /// * with `vault_bound`, the `secret_vault_bindings` entry: the key once
+    ///   more, mapped to a vault account at the longest an account id can be;
+    /// * for a payment key, its refund ledger entry.
+    ///
+    /// The TOTAL a row occupies, not the delta from what is there now:
+    /// `store_secrets` and `update_access` both compare it against the deposit
+    /// the row already holds and settle the difference, and a record that
+    /// exists before the call still exists after it.
     pub(crate) fn calculate_secret_storage_size(
         &self,
         key: &SecretKey,
@@ -2341,70 +2392,20 @@ impl Contract {
         access: &types::AccessCondition,
         vault_bound: bool,
     ) -> u64 {
-        // Storage calculation:
-        // - SecretKey: key_type (enum) + profile + owner (Borsh serialized)
-        // - SecretProfile: encrypted_secrets + access + timestamps + deposit (Borsh serialized)
-        // - User index entry: UnorderedSet overhead (for new entries)
-        // - Base overhead: LookupMap entry overhead
+        let key_bytes = borsh_len(key);
 
-        const BASE_STORAGE_OVERHEAD: u64 = 40; // LookupMap entry overhead (key hash + pointer)
-        const INDEX_ENTRY_OVERHEAD: u64 = 64; // UnorderedSet entry overhead
+        let profile_bytes = (4 + encrypted_secrets.len() as u64) // encrypted_secrets: String
+            + borsh_len(access)
+            + 8 + 8 + 16; // created_at, updated_at, storage_deposit
+        let row = STORAGE_RECORD_OVERHEAD + (1 + key_bytes) + profile_bytes;
 
-        // Accessor size (Borsh serialization adds enum discriminant + data)
-        let accessor_size = match &key.accessor {
-            SecretAccessor::Repo { repo, branch } => {
-                1 + // enum discriminant
-                4 + repo.len() + // String with u32 length prefix
-                1 + branch.as_ref().map(|b| 4 + b.len()).unwrap_or(0) // Option<String>
-            }
-            SecretAccessor::WasmHash { hash } => {
-                1 + // enum discriminant
-                4 + hash.len() // String with u32 length prefix
-            }
-            SecretAccessor::Project { project_id } => {
-                1 + // enum discriminant
-                4 + project_id.len() // String with u32 length prefix
-            }
-            SecretAccessor::System(_secret_type) => {
-                1 + // enum discriminant for System
-                1   // enum discriminant for SystemSecretType (PaymentKey = 0)
-            }
-        };
+        let owner_key = borsh_len(&key.owner);
+        let set_prefix = borsh_len(&StorageKey::UserSecretsList { account_id: key.owner.clone() });
+        let index = unordered_set_element_bytes(set_prefix, key_bytes)
+            + unordered_set_header_bytes(owner_key, set_prefix);
 
-        // Key size
-        let key_size = (accessor_size
-            + 4 + key.profile.len() // String with u32 length prefix
-            + 4 + key.owner.as_str().len()) as u64; // AccountId (String with u32 length prefix)
-
-        // Value size
-        let encrypted_size = (4 + encrypted_secrets.len()) as u64; // String with u32 length prefix
-
-        // AccessCondition size (serialize to estimate actual size)
-        let access_json = serde_json::to_string(access).unwrap_or_default();
-        let access_size = (access_json.len() + 10) as u64; // JSON + Borsh overhead
-
-        let timestamps_and_deposit_size = 8 + 8 + 16; // created_at + updated_at + storage_deposit
-
-        let value_size = encrypted_size + access_size + timestamps_and_deposit_size;
-
-        // The owner's index entry, counted always.
-        //
-        // This function quotes the TOTAL a row occupies, not the delta from
-        // whatever is there now: `store_secrets` and `update_access` both
-        // compare the answer against the deposit already held and settle the
-        // difference. An index entry that exists before the call still exists
-        // after it, so leaving it out on the update paths would refund its 64
-        // bytes to the owner while the entry stays on chain — storage funded
-        // by nobody, which is the very thing the deposit exists to prevent.
-        let index_overhead = INDEX_ENTRY_OVERHEAD;
-
-        // Side-table entry for the optional vault binding. The
-        // `secret_vault_bindings: LookupMap<SecretKey, AccountId>` map
-        // re-stores the full SecretKey as its key plus an AccountId
-        // value, so the contribution mirrors `key_size` plus a small
-        // AccountId payload. Plus its own LookupMap entry overhead.
-        let binding_overhead = if vault_bound {
-            BASE_STORAGE_OVERHEAD + key_size + 4 + 64 // AccountId max ~64 bytes (String length-prefixed)
+        let binding = if vault_bound {
+            STORAGE_RECORD_OVERHEAD + (1 + key_bytes) + (4 + MAX_ACCOUNT_ID_BYTES)
         } else {
             0
         };
@@ -2412,14 +2413,47 @@ impl Contract {
         // A payment key carries its refund ledger entry
         // (`payment_key_refund_ledger`), created with the key and dropped with
         // it, so its bytes are in the key's deposit and come back with it.
-        let ledger_overhead = match &key.accessor {
+        let ledger = match &key.accessor {
             SecretAccessor::System(SystemSecretType::PaymentKey) => {
                 crate::refunds::refund_ledger_entry_bytes(&key.owner)
             }
             _ => 0,
         };
 
-        BASE_STORAGE_OVERHEAD + key_size + value_size + index_overhead + binding_overhead + ledger_overhead
+        row + index + binding + ledger
+    }
+}
+
+/// The longest repository a secret may name, in bytes.
+///
+/// A GitHub owner is at most 39 characters and a repository name at most 100,
+/// so `owner/repo` is at most 140. The longest spelling a client sends,
+/// `ssh://git@github.com/owner/repo.git`, adds 25. Before it compares, the
+/// keystore (`normalize_repo_url`, and the dashboard's `normalizeRepoUrl`
+/// alike) strips the scheme (`https://`, `http://` or `ssh://`), a leading
+/// `git@` (its `:` becoming `/`) and a trailing `.git`; the host stays, so
+/// the compared form is `github.com/owner/repo`, at most 151. 256 holds every
+/// spelling. The repository is part of the row's key, and the key is
+/// stored again in each record of the owner's index and in a vault binding.
+pub(crate) const MAX_SECRET_REPO_BYTES: usize = 256;
+
+/// The longest branch a `Repo` accessor names.
+pub(crate) const MAX_SECRET_BRANCH_BYTES: usize = 255;
+
+/// The bounds of a `Repo` accessor, refused alike by the store and by the
+/// estimate: a repository of 1 to `MAX_SECRET_REPO_BYTES` bytes and, when
+/// given, a branch of 1 to `MAX_SECRET_BRANCH_BYTES`.
+fn assert_repo_accessor(repo: &str, branch: Option<&str>) {
+    assert!(!repo.is_empty(), "Repository cannot be empty");
+    if repo.len() > MAX_SECRET_REPO_BYTES {
+        env::panic_str(&format!(
+            "Repository too long: {} bytes, at most {MAX_SECRET_REPO_BYTES}",
+            repo.len()
+        ));
+    }
+    if let Some(b) = branch {
+        assert!(!b.is_empty(), "Branch name cannot be empty if provided");
+        assert!(b.len() <= MAX_SECRET_BRANCH_BYTES, "Branch name too long (max 255 chars)");
     }
 }
 

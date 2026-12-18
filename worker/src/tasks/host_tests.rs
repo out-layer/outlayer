@@ -1905,6 +1905,31 @@ fn the_owners_note_is_handed_over_as_text_and_one_outside_a_long_texts_bounds_is
     assert_eq!(answer.note.as_deref(), Some(written.as_bytes()));
 }
 
+/// A supply or a note over its bound is refused before the approval is
+/// checked over it: the approval here is signed over other bytes and would be
+/// refused as invalid, and the chain is never asked.
+#[test]
+fn a_supply_or_a_note_over_its_bound_is_refused_before_the_approval_is_checked() {
+    let world = World::new();
+    let file = world.agent("run-a").open(photo()).unwrap();
+    world.store.approve(&file.id, "run-o");
+    let signed_over_other = world.signed(&file.id, &file.hash, Some(b"other"), None);
+    let asked = world.chain.asked.load(Ordering::SeqCst);
+    for (supplied, note, said) in [
+        (Some(vec![0u8; crate::tasks::MAX_SUPPLIED_BYTES + 1]), None, "what the answer supplies is over its bound"),
+        (Some(b"small".to_vec()), Some(vec![0u8; crate::tasks::MAX_NOTE_BYTES + 1]), "the note is over its bound"),
+    ] {
+        let refused = world
+            .agent("run-o")
+            .answered(file.id.clone(), file.hash.clone(), "upload_photo".to_string(), POLICY.to_vec(), signed_over_other.clone(), supplied, note)
+            .unwrap_err();
+        assert_eq!(refused.reason, wit::Reason::AnswerInvalid, "{said}");
+        assert!(refused.message.contains(said), "{said}: {}", refused.message);
+    }
+    assert_eq!(world.chain.asked.load(Ordering::SeqCst), asked, "the chain is not asked");
+    assert_eq!(world.store.row(&file.id).state, State::Approved);
+}
+
 #[test]
 fn a_task_is_answered_through_the_operation_it_names_and_through_no_other() {
     let world = World::new();

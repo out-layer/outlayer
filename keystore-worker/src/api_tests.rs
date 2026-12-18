@@ -2793,6 +2793,63 @@ mod signing_oracle_tests {
         }
     }
 
+    fn delete_request(payer: &str) -> SignSecretDeleteRequest {
+        SignSecretDeleteRequest {
+            wallet_id: "delete-wallet".into(),
+            project_id: Some("a.near/p".into()),
+            wasm_hash: None,
+            payer: payer.into(),
+        }
+    }
+
+    /// A delete is signed for the payer named, whoever it is: the payer sends
+    /// the transaction, and the contract returns the deposit to the agent's
+    /// account whoever sends it.
+    #[tokio::test]
+    async fn a_delete_is_signed_for_the_payer_named() {
+        let state = super::tests::test_state();
+        let Json(resp) = wallet_sign_secret_delete_handler(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(delete_request(" author.near ")),
+        )
+        .await
+        .expect("a delete for a named payer is signed");
+
+        let ks = state.keystore.read().await;
+        let vk = ks.get_public_key_for_seed(None, "wallet:delete-wallet:near").unwrap();
+        let account = hex::encode(vk.as_bytes());
+        assert_eq!(resp.agent_account, account);
+        let message = secret_delete_message(&resp.wallet_pubkey, "a.near/p", &account, "author.near");
+        let hash = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(message.as_bytes())
+        };
+        let sig = ed25519_dalek::Signature::from_slice(&hex::decode(&resp.signature_hex).unwrap()).unwrap();
+        use ed25519_dalek::Verifier;
+        vk.verify(&hash, &sig).expect("the signature covers the payer named");
+    }
+
+    /// A delete with no payer is refused: the signature binds the account that
+    /// sends it, and there is none.
+    #[tokio::test]
+    async fn a_delete_without_a_payer_is_refused() {
+        let state = super::tests::test_state();
+        for payer in ["", "   "] {
+            let err = wallet_sign_secret_delete_handler(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                Json(delete_request(payer)),
+            )
+            .await
+            .expect_err("a delete without a payer is not signed");
+            match err {
+                ApiError::BadRequest(m) => assert!(m.contains("payer is required"), "unexpected message: {m}"),
+                other => panic!("expected BadRequest for payer '{payer}', got {other:?}"),
+            }
+        }
+    }
+
     /// The policy message, byte for byte, as `contract/src/wallet.rs` rebuilds
     /// it: domain, wallet key, the version this write stores, the new policy's
     /// lock, the length-prefixed blob, the sender.

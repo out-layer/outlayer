@@ -28,6 +28,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Struct type definitions: type name → ordered `(field_name, field_type)`.
 type Types = BTreeMap<String, Vec<(String, String)>>;
 
+/// `typeHash` of every struct type, computed once per digest. `encodeType` of
+/// a type spells out all its dependencies, so recomputing it for every struct
+/// value would cost the size of the type definitions per array element.
+type TypeHashes = BTreeMap<String, [u8; 32]>;
+
 fn keccak(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&Keccak256::digest(bytes));
@@ -80,10 +85,11 @@ pub fn eip712_digest(typed_data: &Value) -> Result<[u8; 32]> {
         .context("typed_data.primaryType missing")?;
     let message = typed_data.get("message").context("typed_data.message missing")?;
     let types = parse_types(typed_data.get("types").context("typed_data.types missing")?)?;
+    let hashes = type_hashes(&types)?;
 
-    let domain_separator = hash_struct("EIP712Domain", domain, &types)
+    let domain_separator = hash_struct("EIP712Domain", domain, &types, &hashes)
         .context("computing EIP-712 domain separator")?;
-    let message_hash = hash_struct(primary, message, &types)
+    let message_hash = hash_struct(primary, message, &types, &hashes)
         .with_context(|| format!("computing EIP-712 hashStruct for '{primary}'"))?;
 
     let mut buf = Vec::with_capacity(66);
@@ -94,17 +100,75 @@ pub fn eip712_digest(typed_data: &Value) -> Result<[u8; 32]> {
     Ok(keccak(&buf))
 }
 
+/// Most struct types one typed-data object may define, `EIP712Domain`
+/// included. Real payloads define a handful: Safe `SafeTx` 2, Permit2
+/// `PermitBatchWitnessTransferFrom` with a witness 4-6, Seaport
+/// `OrderComponents` 4, UniswapX orders about 7. The bound also bounds the
+/// recursion depth of [`collect_deps`], which follows type references.
+pub const MAX_STRUCT_TYPES: usize = 64;
+
+/// Longest struct type name, field name and field type, in bytes. Solidity
+/// identifiers in real payloads are under 40, and a field type is a type name
+/// with a few array dimensions. Every name is copied into `encodeType`, and a
+/// field type carries the references between types: it is stripped one array
+/// dimension per level of the value it describes, so its length bounds the
+/// work every element of the message costs.
+pub const MAX_TYPE_NAME_LEN: usize = 256;
+
+/// Most fields across all struct types of one typed-data object. Real payloads
+/// define a few dozen. With [`MAX_TYPE_NAME_LEN`] it bounds the length of every
+/// `encodeType` string, and so the work of [`type_hashes`], which builds one
+/// per struct type.
+pub const MAX_TOTAL_FIELDS: usize = 1024;
+
+/// Parse and bound `types`. Within one struct type every field name is
+/// distinct: `hashStruct` encodes the message's value once per field, so a
+/// name repeated k times at each of d nested levels would encode the same
+/// value k^d times.
 fn parse_types(types: &Value) -> Result<Types> {
     let obj = types.as_object().context("types must be an object")?;
+    if obj.len() > MAX_STRUCT_TYPES {
+        bail!(
+            "types defines {} struct types; at most {MAX_STRUCT_TYPES} are accepted",
+            obj.len()
+        );
+    }
     let mut map = Types::new();
+    let mut total_fields = 0usize;
     for (name, fields) in obj {
+        if name.len() > MAX_TYPE_NAME_LEN {
+            bail!(
+                "struct type name is {} bytes long; at most {MAX_TYPE_NAME_LEN} are accepted",
+                name.len()
+            );
+        }
         let arr = fields
             .as_array()
             .with_context(|| format!("type '{name}' must be an array of fields"))?;
+        total_fields += arr.len();
+        if total_fields > MAX_TOTAL_FIELDS {
+            bail!("types defines more than {MAX_TOTAL_FIELDS} fields across its struct types; at most {MAX_TOTAL_FIELDS} are accepted");
+        }
         let mut out = Vec::with_capacity(arr.len());
+        let mut seen = BTreeSet::new();
         for f in arr {
             let fname = f.get("name").and_then(Value::as_str).context("field.name")?;
             let ftype = f.get("type").and_then(Value::as_str).context("field.type")?;
+            if fname.len() > MAX_TYPE_NAME_LEN {
+                bail!(
+                    "a field of struct type '{name}' has a name {} bytes long; at most {MAX_TYPE_NAME_LEN} are accepted",
+                    fname.len()
+                );
+            }
+            if ftype.len() > MAX_TYPE_NAME_LEN {
+                bail!(
+                    "a field of struct type '{name}' has a type {} bytes long; at most {MAX_TYPE_NAME_LEN} are accepted",
+                    ftype.len()
+                );
+            }
+            if !seen.insert(fname) {
+                bail!("struct type '{name}' names the field '{fname}' more than once");
+            }
             out.push((fname.to_string(), ftype.to_string()));
         }
         map.insert(name.clone(), out);
@@ -122,16 +186,18 @@ fn base_type(t: &str) -> &str {
 
 /// Strip exactly the LAST array dimension: `uint[]`→`Some("uint")`,
 /// `Foo[][2]`→`Some("Foo[]")`, `address`→`None`.
-fn array_inner(t: &str) -> Option<String> {
+fn array_inner(t: &str) -> Option<&str> {
     if t.ends_with(']') {
         let open = t.rfind('[')?;
-        Some(t[..open].to_string())
+        Some(&t[..open])
     } else {
         None
     }
 }
 
 /// Transitively collect struct types referenced by `primary` (incl. itself).
+/// Each struct type is entered once, so the depth is at most
+/// [`MAX_STRUCT_TYPES`].
 fn collect_deps(primary: &str, types: &Types, deps: &mut BTreeSet<String>) {
     if deps.contains(primary) || !types.contains_key(primary) {
         return;
@@ -169,12 +235,29 @@ fn encode_type(primary: &str, types: &Types) -> Result<String> {
 }
 
 fn type_hash(primary: &str, types: &Types) -> Result<[u8; 32]> {
+    #[cfg(test)]
+    tests::TYPE_HASHES_COMPUTED.with(|n| n.set(n.get() + 1));
     Ok(keccak(encode_type(primary, types)?.as_bytes()))
 }
 
+/// `typeHash` of every defined struct type, each computed exactly once.
+fn type_hashes(types: &Types) -> Result<TypeHashes> {
+    types
+        .keys()
+        .map(|name| Ok((name.clone(), type_hash(name, types)?)))
+        .collect()
+}
+
 /// `hashStruct(type, data) = keccak(typeHash(type) ‖ encodeData(type, data))`.
-fn hash_struct(type_name: &str, data: &Value, types: &Types) -> Result<[u8; 32]> {
-    let th = type_hash(type_name, types)?;
+fn hash_struct(
+    type_name: &str,
+    data: &Value,
+    types: &Types,
+    hashes: &TypeHashes,
+) -> Result<[u8; 32]> {
+    let th = hashes
+        .get(type_name)
+        .ok_or_else(|| anyhow!("unknown struct type '{type_name}'"))?;
     let fields = types
         .get(type_name)
         .ok_or_else(|| anyhow!("unknown struct type '{type_name}'"))?;
@@ -183,18 +266,23 @@ fn hash_struct(type_name: &str, data: &Value, types: &Types) -> Result<[u8; 32]>
         .ok_or_else(|| anyhow!("expected an object for struct '{type_name}'"))?;
 
     let mut enc = Vec::with_capacity(32 + fields.len() * 32);
-    enc.extend_from_slice(&th);
+    enc.extend_from_slice(th);
     for (fname, ftype) in fields {
         let value = obj
             .get(fname)
             .ok_or_else(|| anyhow!("missing field '{fname}' in '{type_name}'"))?;
-        enc.extend_from_slice(&encode_field(ftype, value, types)?);
+        enc.extend_from_slice(&encode_field(ftype, value, types, hashes)?);
     }
     Ok(keccak(&enc))
 }
 
 /// `encodeData` for a single field → its 32-byte encoding.
-fn encode_field(ftype: &str, value: &Value, types: &Types) -> Result<[u8; 32]> {
+fn encode_field(
+    ftype: &str,
+    value: &Value,
+    types: &Types,
+    hashes: &TypeHashes,
+) -> Result<[u8; 32]> {
     if let Some(inner) = array_inner(ftype) {
         let arr = value
             .as_array()
@@ -208,12 +296,12 @@ fn encode_field(ftype: &str, value: &Value, types: &Types) -> Result<[u8; 32]> {
         }
         let mut buf = Vec::with_capacity(arr.len() * 32);
         for el in arr {
-            buf.extend_from_slice(&encode_field(&inner, el, types)?);
+            buf.extend_from_slice(&encode_field(inner, el, types, hashes)?);
         }
         return Ok(keccak(&buf));
     }
     if types.contains_key(ftype) {
-        return hash_struct(ftype, value, types);
+        return hash_struct(ftype, value, types, hashes);
     }
     encode_atomic(ftype, value)
 }
@@ -428,6 +516,12 @@ fn parse_int256_be(value: &Value) -> Result<[u8; 32]> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many `typeHash`es this thread has computed.
+        pub(super) static TYPE_HASHES_COMPUTED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
     /// Every digest must match the viem `hashTypedData` / `hashMessage`
     /// reference (`eip712_vectors.json`). Covers nested structs, arrays,
     /// dynamic bytes/string, bool, address, uintN, bytes32, the real
@@ -518,5 +612,242 @@ mod tests {
         for (ft, v) in ok {
             assert!(eip712_digest(&td(ft, v.clone())).is_ok(), "must accept {ft} = {v}");
         }
+    }
+
+    /// Typed data whose `types` is a chain `T0 -> T1 -> ... -> T{n-1}`, plus
+    /// `EIP712Domain`, so `n + 1` struct types in all.
+    fn type_chain(n: usize) -> Value {
+        use serde_json::{json, Map};
+        let mut types = Map::new();
+        types.insert("EIP712Domain".into(), json!([]));
+        for i in 0..n {
+            let fields = if i + 1 < n {
+                json!([{ "name": "next", "type": format!("T{}[]", i + 1) }])
+            } else {
+                json!([{ "name": "v", "type": "uint256" }])
+            };
+            types.insert(format!("T{i}"), fields);
+        }
+        let message = if n == 1 { json!({ "v": "1" }) } else { json!({ "next": [] }) };
+        json!({ "domain": {}, "types": types, "primaryType": "T0", "message": message })
+    }
+
+    /// A chain past the limit is refused while `types` is parsed: no type is
+    /// followed (`collect_deps` recurses once per type in the chain) and no
+    /// `typeHash` is computed.
+    #[test]
+    fn refuses_a_type_chain_past_the_limit_without_hashing() {
+        for n in [20_000, MAX_STRUCT_TYPES] {
+            TYPE_HASHES_COMPUTED.with(|c| c.set(0));
+            let err = eip712_digest(&type_chain(n)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&format!("at most {MAX_STRUCT_TYPES}")),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(TYPE_HASHES_COMPUTED.with(|c| c.get()), 0, "a chain of {n} types is refused before hashing");
+        }
+    }
+
+    #[test]
+    fn accepts_a_type_chain_at_the_limit() {
+        // `EIP712Domain` + 63 chained types = MAX_STRUCT_TYPES.
+        let td = type_chain(MAX_STRUCT_TYPES - 1);
+        assert_eq!(td["types"].as_object().unwrap().len(), MAX_STRUCT_TYPES);
+        eip712_digest(&td).expect("a chain at the limit is hashed");
+    }
+
+    #[test]
+    fn refuses_an_over_long_type_name() {
+        use serde_json::json;
+        let td = |name: String| {
+            let mut types = serde_json::Map::new();
+            types.insert("EIP712Domain".into(), json!([]));
+            types.insert(name.clone(), json!([{ "name": "v", "type": "uint256" }]));
+            json!({ "domain": {}, "types": types, "primaryType": name, "message": { "v": "1" } })
+        };
+        assert!(eip712_digest(&td("N".repeat(MAX_TYPE_NAME_LEN))).is_ok());
+        let err = eip712_digest(&td("N".repeat(MAX_TYPE_NAME_LEN + 1))).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("at most {MAX_TYPE_NAME_LEN}")),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// A field type past the bound is refused while `types` is parsed, before
+    /// any of the message is read: a `uint256` under 300 000 array dimensions
+    /// with 400 000 elements, a 2 MB request, is refused with no `typeHash`
+    /// computed. A field type at the bound is hashed.
+    #[test]
+    fn refuses_an_over_long_field_type_before_hashing() {
+        use serde_json::json;
+        let td = |ftype: String, value: Value| {
+            json!({
+                "domain": {},
+                "types": { "EIP712Domain": [], "T": [{ "name": "f", "type": ftype }] },
+                "primaryType": "T",
+                "message": { "f": value }
+            })
+        };
+
+        let nested = format!("uint256{}", "[]".repeat(300_000));
+        let elements = Value::Array(vec![json!([]); 400_000]);
+        let payload = td(nested, elements);
+        TYPE_HASHES_COMPUTED.with(|c| c.set(0));
+        let err = eip712_digest(&payload).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("at most {MAX_TYPE_NAME_LEN}")),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(TYPE_HASHES_COMPUTED.with(|c| c.get()), 0, "refused before hashing");
+
+        let at_bound = format!("uint256{}", "[]".repeat((MAX_TYPE_NAME_LEN - "uint256".len()) / 2));
+        assert!(at_bound.len() <= MAX_TYPE_NAME_LEN);
+        eip712_digest(&td(at_bound, json!([]))).expect("a field type at the bound is hashed");
+        let past = format!("uint256{}", "[]".repeat((MAX_TYPE_NAME_LEN - "uint256".len()) / 2 + 1));
+        assert!(past.len() > MAX_TYPE_NAME_LEN);
+        assert!(eip712_digest(&td(past, json!([]))).is_err());
+    }
+
+    /// Each struct type's `typeHash` is computed once per digest, however many
+    /// values of it the message holds. Here every one of 5 000 `Item`s
+    /// references `Big`, a type of 1 000 fields, through an empty array:
+    /// recomputing `encodeType(Item)` per element would hash over 60 MB.
+    #[test]
+    fn each_type_hash_is_computed_once_per_digest() {
+        use serde_json::json;
+        let big: Vec<Value> =
+            (0..1_000).map(|i| json!({ "name": format!("f{i}"), "type": "uint256" })).collect();
+        let items: Vec<Value> = (0..5_000).map(|_| json!({ "big": [] })).collect();
+        let td = json!({
+            "domain": {},
+            "types": {
+                "EIP712Domain": [],
+                "Big": big,
+                "Item": [{ "name": "big", "type": "Big[]" }],
+                "Batch": [{ "name": "items", "type": "Item[]" }]
+            },
+            "primaryType": "Batch",
+            "message": { "items": items }
+        });
+
+        TYPE_HASHES_COMPUTED.with(|n| n.set(0));
+        eip712_digest(&td).expect("the batch is hashed");
+        assert_eq!(TYPE_HASHES_COMPUTED.with(|n| n.get()), 4, "one typeHash per struct type");
+    }
+
+    /// `d` nested struct types `L0 .. L{d-1}`, each naming the field `n` `k`
+    /// times with the next level as its type, the last one a `uint256`; the
+    /// message is one `n` per level. Hashed, it would encode the innermost
+    /// value `k^d` times.
+    fn repeated_field_levels(k: usize, d: usize) -> Value {
+        use serde_json::{json, Map};
+        let mut types = Map::new();
+        types.insert("EIP712Domain".into(), json!([]));
+        for i in 0..d {
+            let ftype = if i + 1 < d { format!("L{}", i + 1) } else { "uint256".to_string() };
+            types.insert(format!("L{i}"), Value::Array(vec![json!({ "name": "n", "type": ftype }); k]));
+        }
+        let mut message = json!("1");
+        for _ in 0..d {
+            message = json!({ "n": message });
+        }
+        json!({ "domain": {}, "types": types, "primaryType": "L0", "message": message })
+    }
+
+    #[test]
+    fn refuses_a_repeated_field_name_before_hashing() {
+        for (k, d) in [(16, 5), (32, 7)] {
+            let td = repeated_field_levels(k, d);
+            TYPE_HASHES_COMPUTED.with(|c| c.set(0));
+            let err = eip712_digest(&td).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("names the field 'n' more than once"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(
+                TYPE_HASHES_COMPUTED.with(|c| c.get()),
+                0,
+                "k={k}, d={d}: refused before hashing"
+            );
+        }
+        // The same shape with each name once is hashed.
+        eip712_digest(&repeated_field_levels(1, 7)).expect("distinct field names are hashed");
+    }
+
+    /// Typed data with `EIP712Domain` and one struct type `T` of `n` fields,
+    /// `f0 .. f{n-1}`, every one a `uint256`.
+    fn fields_in_one_type(n: usize) -> Value {
+        use serde_json::{json, Map};
+        let fields: Vec<Value> =
+            (0..n).map(|i| json!({ "name": format!("f{i}"), "type": "uint256" })).collect();
+        let message: Map<String, Value> = (0..n).map(|i| (format!("f{i}"), json!("1"))).collect();
+        json!({
+            "domain": {},
+            "types": { "EIP712Domain": [], "T": fields },
+            "primaryType": "T",
+            "message": message
+        })
+    }
+
+    #[test]
+    fn refuses_fields_past_the_total_limit() {
+        eip712_digest(&fields_in_one_type(MAX_TOTAL_FIELDS)).expect("fields at the limit are hashed");
+        TYPE_HASHES_COMPUTED.with(|c| c.set(0));
+        let err = eip712_digest(&fields_in_one_type(MAX_TOTAL_FIELDS + 1)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("at most {MAX_TOTAL_FIELDS}")),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(TYPE_HASHES_COMPUTED.with(|c| c.get()), 0, "refused before hashing");
+    }
+
+    /// The limit counts the fields of every struct type together: eight types
+    /// of 128 fields each are at it, one more field in any of them is past it.
+    #[test]
+    fn the_field_limit_counts_every_struct_type() {
+        use serde_json::{json, Map};
+        let td = |extra: usize| {
+            let field = |i: usize| json!({ "name": format!("f{i}"), "type": "uint256" });
+            let per_type = MAX_TOTAL_FIELDS / 8;
+            let mut types = Map::new();
+            types.insert("EIP712Domain".into(), json!([]));
+            for t in 1..8 {
+                types.insert(format!("T{t}"), Value::Array((0..per_type).map(field).collect()));
+            }
+            let primary_fields = per_type + extra;
+            types.insert("T0".into(), Value::Array((0..primary_fields).map(field).collect()));
+            let message: Map<String, Value> =
+                (0..primary_fields).map(|i| (format!("f{i}"), json!("1"))).collect();
+            json!({ "domain": {}, "types": types, "primaryType": "T0", "message": message })
+        };
+        eip712_digest(&td(0)).expect("fields at the limit across all types are hashed");
+        let err = eip712_digest(&td(1)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("at most {MAX_TOTAL_FIELDS}")),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn refuses_an_over_long_field_name() {
+        use serde_json::{json, Map};
+        let td = |fname: String| {
+            let mut message = Map::new();
+            message.insert(fname.clone(), json!("1"));
+            json!({
+                "domain": {},
+                "types": { "EIP712Domain": [], "T": [{ "name": fname, "type": "uint256" }] },
+                "primaryType": "T",
+                "message": message
+            })
+        };
+        eip712_digest(&td("n".repeat(MAX_TYPE_NAME_LEN))).expect("a field name at the bound is hashed");
+        TYPE_HASHES_COMPUTED.with(|c| c.set(0));
+        let err = eip712_digest(&td("n".repeat(MAX_TYPE_NAME_LEN + 1))).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("has a name {} bytes long", MAX_TYPE_NAME_LEN + 1)),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(TYPE_HASHES_COMPUTED.with(|c| c.get()), 0, "refused before hashing");
     }
 }

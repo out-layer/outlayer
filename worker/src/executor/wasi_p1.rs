@@ -131,45 +131,66 @@ pub async fn execute(
     // ticker left running would end the next run early.
     let _ticker = super::sandbox::Ticker::start(engine.clone(), timeout_secs + 5);
 
-    // Instantiate module
-    debug!("Instantiating WASI P1 module");
-    let instance = linker
-        .instantiate_async(&mut store, &module)
-        .await
+    // Linked, and checked for its entry point, before any of the guest's
+    // code runs: a module that fails here never ran and consumed nothing.
+    debug!("Linking WASI P1 module");
+    let pre = linker
+        .instantiate_pre(&module)
         .context("Failed to instantiate WASI P1 module")?;
-
-    // Get and call _start function (WASI entry point from main())
-    debug!("Calling _start");
-    let start = instance
-        .get_typed_func::<(), ()>(&mut store, "_start")
-        .context(
+    let has_start = matches!(
+        module.get_export("_start"),
+        Some(ExternType::Func(f)) if f.params().len() == 0 && f.results().len() == 0
+    );
+    if !has_start {
+        anyhow::bail!(
             "Failed to find _start function. \
-             Make sure you're using [[bin]] format with fn main(), not [lib] with cdylib",
-        )?;
+             Make sure you're using [[bin]] format with fn main(), not [lib] with cdylib"
+        );
+    }
+
+    // The run is instantiation and `_start` together: a start function is
+    // the guest's code like `_start`, metered, timed and billed the same.
+    debug!("Instantiating WASI P1 module and calling _start");
+    let run = async {
+        let instance = pre.instantiate_async(&mut store).await?;
+        let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
+        start.call_async(&mut store, ()).await
+    };
 
     // Wall-clock bound on the run itself: the epoch deadline traps only when
     // wasm code executes, and a guest suspended in a host await (`poll_oneoff`
     // on a clock) never returns to wasm. Dropping the future cancels the run;
     // the store is read afterwards as after any trap. Two seconds past the
-    // epoch deadline, so this fires only where the epoch could not.
+    // epoch deadline, so this fires only where the epoch could not. A panic
+    // out of a host call ends the run as a failure (`sandbox::await_run`).
     let mut wall_clock_hit = false;
-    let call_result = match tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs + 2),
-        start.call_async(&mut store, ()),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
+    let mut host_panicked = false;
+    let call_result = match super::sandbox::await_run(run, std::time::Duration::from_secs(timeout_secs + 2)).await {
+        super::sandbox::Awaited::Done(result) => result,
+        super::sandbox::Awaited::TimedOut => {
             wall_clock_hit = true;
             Err(anyhow::anyhow!(
                 "interrupt: wall-clock limit of {}s reached while the guest waited in a host call",
                 timeout_secs
             ))
         }
+        super::sandbox::Awaited::Panicked => {
+            host_panicked = true;
+            Err(anyhow::anyhow!(super::sandbox::HOST_PANIC_REASON))
+        }
     };
     // What the run consumed, whichever way it ended.
     let fuel_consumed = limits.max_instructions - store.get_fuel().unwrap_or(0);
+    if host_panicked {
+        drop(_ticker);
+        drop(store);
+        return Err(super::sandbox::RunFailed {
+            message: format!("{} (consumed {} instructions)", super::sandbox::HOST_PANIC_REASON, fuel_consumed),
+            instructions: fuel_consumed,
+            penalty: false,
+        }
+        .into());
+    }
     // An explicit exit with status 0 is a success like returning from `_start`.
     let call_result = match call_result {
         Err(e) if matches!(super::sandbox::ended(&e, false), super::sandbox::Ended::Exited(0)) => Ok(()),

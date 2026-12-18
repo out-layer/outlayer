@@ -1678,7 +1678,10 @@ impl ApiClient {
     /// carry tokens and recipient addresses, and an audit trail must not become
     /// a store of other people's secrets.
     /// Report what a run reached for, and what its artefact declares about
-    /// itself.
+    /// itself. Each record stands for the requests to one host with one
+    /// decision, and carries their number as `count`; `dropped_records`
+    /// counts the requests past the run's
+    /// recorded hosts (`connector_manifest::MAX_EGRESS_RECORDS`).
     ///
     /// The declared limits ride along here rather than on their own endpoint
     /// because this is already the "what did that execution look like from the
@@ -1692,6 +1695,7 @@ impl ApiClient {
         executed_wasm_sha256: Option<&str>,
         manifest: Option<&crate::connector_manifest::ProjectManifest>,
         records: &[crate::connector_manifest::EgressRecord],
+        dropped_records: u64,
     ) -> Result<()> {
         let url = format!("{}/egress-audit", self.base_url);
 
@@ -1712,6 +1716,7 @@ impl ApiClient {
             connector_id: Option<&'a str>,
             declared_limits: Vec<DeclaredLimit<'a>>,
             records: &'a [crate::connector_manifest::EgressRecord],
+            dropped_records: u64,
         }
 
         let declared_limits: Vec<DeclaredLimit> = manifest
@@ -1739,6 +1744,7 @@ impl ApiClient {
                 connector_id: manifest.and_then(|m| m.connector_id.as_deref()),
                 declared_limits,
                 records,
+                dropped_records,
             })
             .send()
             .await

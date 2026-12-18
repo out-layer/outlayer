@@ -451,7 +451,7 @@ impl Contract {
     fn retire_payment_key(&mut self, owner: &AccountId, nonce: u32) {
         let secret_key = payment_key_secret(owner, nonce);
         if self.secrets_storage.get(&secret_key).is_some() {
-            self.delete_secrets_internal(secret_key, owner, owner);
+            self.delete_secrets_internal(secret_key);
         }
         self.raise_payment_key_nonce_floor(owner, nonce);
     }

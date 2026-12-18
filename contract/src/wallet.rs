@@ -356,11 +356,14 @@ impl Contract {
     /// * `unfreeze` - The write also lifts the contract's freeze, as the keystore
     ///   signed it; absent is `false`. Under a lock the keystore signs it only
     ///   with the approvers' quorum
-    /// * `storage_refund_to` - Who the storage deposit goes back to on a shrink
-    ///   or a delete, for a sponsor that pays it. Set only when the policy is
-    ///   CREATED; on an update it must be absent (the beneficiary changes it
-    ///   with `set_storage_refund_to`). Absent: the owner, as always. Covered by
-    ///   the owner's transaction signature — a NEP-366 relayer cannot change it.
+    /// * `storage_refund_to` - Who receives every refund of the storage
+    ///   deposit, for a sponsor that pays it: the excess of the creating call,
+    ///   the excess of an update (the deposit the policy held plus the
+    ///   attachment, minus the new price), what a shrink frees and the deposit
+    ///   held on delete. Set only when the policy is CREATED; on an update it
+    ///   must be absent (the beneficiary changes it with
+    ///   `set_storage_refund_to`). Absent: the owner, as always. Covered by the
+    ///   owner's transaction signature — a NEP-366 relayer cannot change it.
     #[payable]
     pub fn store_wallet_policy(
         &mut self,
@@ -447,18 +450,18 @@ impl Contract {
         // The beneficiary is named when the policy is created and changed only
         // by itself. An update that names one is refused rather than ignored:
         // ignored, the owner would believe they had changed it.
-        let beneficiary = if existing.is_some() {
+        if existing.is_some() {
             assert!(
                 storage_refund_to.is_none(),
                 "storage_refund_to is set when the policy is created; the beneficiary changes it with set_storage_refund_to"
             );
-            self.storage_refund_to.get(&item)
-        } else {
-            if let Some(b) = &storage_refund_to {
+        }
+        let beneficiary = self.policy_write_beneficiary(&item, existing.is_some(), storage_refund_to);
+        if existing.is_none() {
+            if let Some(b) = &beneficiary {
                 self.storage_refund_to.insert(&item, b);
             }
-            storage_refund_to
-        };
+        }
 
         // Calculate storage cost — the beneficiary's own record included.
         let storage_size = self.calculate_wallet_policy_storage_size(
@@ -812,21 +815,27 @@ impl Contract {
             .collect()
     }
 
-    /// Estimate storage cost for wallet policy (before storing). With
-    /// `storage_refund_to`, the beneficiary's record is included, as
-    /// `store_wallet_policy` will charge it.
+    /// Estimate storage cost for wallet policy (before storing): what
+    /// `store_wallet_policy` charges for the same write. The beneficiary's
+    /// record is included as the store counts it: on a create, when
+    /// `storage_refund_to` names one; on an update, when the policy already
+    /// has one, whatever `storage_refund_to` says.
     pub fn estimate_wallet_policy_cost(
         &self,
         wallet_pubkey: String,
         encrypted_data: String,
         storage_refund_to: Option<AccountId>,
     ) -> near_sdk::json_types::U128 {
+        let wallet_pubkey = lookup_wallet_pubkey(&wallet_pubkey);
+        let item = StorageItem::WalletPolicy { wallet_pubkey: wallet_pubkey.clone() };
+        let policy_exists = self.wallet_policies.contains_key(&wallet_pubkey);
+        let beneficiary = self.policy_write_beneficiary(&item, policy_exists, storage_refund_to);
         let storage_bytes = self.calculate_wallet_policy_storage_size(
             &wallet_pubkey,
             &encrypted_data,
-            storage_refund_to.is_some(),
+            beneficiary.is_some(),
         );
-        let meta_deposit = self.policy_meta_deposit(&lookup_wallet_pubkey(&wallet_pubkey));
+        let meta_deposit = self.policy_meta_deposit(&wallet_pubkey);
         near_sdk::json_types::U128((storage_bytes as u128) * STORAGE_PRICE_PER_BYTE + meta_deposit)
     }
 
@@ -842,53 +851,80 @@ impl Contract {
 }
 
 impl Contract {
-    /// Calculate storage size for wallet policy entry and the beneficiary's
-    /// record when there is one: what a delete refunds.
+    /// The bytes a wallet policy occupies, every record it brings into being
+    /// counted as it is stored — what a delete refunds:
+    ///
+    /// * the entry in `wallet_policies`: the map's one-byte prefix and the
+    ///   wallet key, mapped to the borsh `WalletPolicyEntry`;
+    /// * with a beneficiary, its `storage_refund_to` record;
+    /// * its element in the owner's index (`wallet_owner_index`, a
+    ///   `UnorderedSet<String>`): two records, each carrying the wallet key;
+    /// * the index's own record, which exists while the owner holds any
+    ///   policy. Every policy priced this way pays for it, so it stays funded
+    ///   while any of them is left.
+    ///
+    /// The owner is quoted at the longest an account id can be: the estimate
+    /// does not know who will send the write, and the write charges what the
+    /// estimate quotes.
     fn calculate_wallet_policy_storage_size(
         &self,
         wallet_pubkey: &str,
         encrypted_data: &str,
         with_beneficiary: bool,
     ) -> u64 {
-        const BASE_OVERHEAD: u64 = 40; // LookupMap entry overhead
+        let wallet_key = 4 + wallet_pubkey.len() as u64; // String
+        let account = 4 + MAX_ACCOUNT_ID_BYTES; // an AccountId at its longest
 
-        let key_size = (4 + wallet_pubkey.len()) as u64; // String with length prefix
-
-        // WalletPolicyEntry fields:
-        // owner (AccountId = String): 4 + len
-        // encrypted_data (String): 4 + len
-        // frozen (bool): 1
-        // updated_at (u64): 8
-        // storage_deposit (u128): 16
-        let owner_estimate = 4 + 64; // AccountId max ~64 chars
-        let value_size = (owner_estimate
-            + 4
-            + encrypted_data.len()
+        let entry = STORAGE_RECORD_OVERHEAD
+            + (1 + wallet_key)
+            + account // owner
+            + (4 + encrypted_data.len() as u64)
             + 1  // frozen
             + 8  // updated_at
-            + 16 // storage_deposit
-        ) as u64;
+            + 16; // storage_deposit
 
-        // The beneficiary's record: its map entry, its key (the borsh variant
-        // tag and the wallet key) and an account id at its maximum.
+        // Keyed by `StorageItem::WalletPolicy`: the variant tag and the key.
         let beneficiary = if with_beneficiary {
-            BASE_OVERHEAD + (1 + 4 + wallet_pubkey.len() as u64) + (4 + 64)
+            STORAGE_RECORD_OVERHEAD + (1 + 1 + wallet_key) + account
         } else {
             0
         };
 
-        BASE_OVERHEAD + key_size + value_size + beneficiary
+        // `StorageKey::WalletOwnerList { account_id }`: the variant tag and the
+        // owner.
+        let set_prefix = 1 + account;
+        let index = unordered_set_element_bytes(set_prefix, wallet_key)
+            + unordered_set_header_bytes(account, set_prefix);
+
+        entry + beneficiary + index
     }
 
     /// What a write must add for the wallet's version record (`PolicyMeta`):
-    /// its bytes — map entry, key, a u64 and a bool — when it has none yet,
-    /// nothing after. Not part of the refundable deposit: the record outlives
-    /// the policy.
+    /// its bytes — the record overhead, the map's one-byte prefix and the
+    /// wallet key, a u64 and a bool — when it has none yet, nothing after. Not
+    /// part of the refundable deposit: the record outlives the policy.
     fn policy_meta_deposit(&self, wallet_pubkey: &str) -> u128 {
         if self.policy_meta.contains_key(&wallet_pubkey.to_string()) {
             0
         } else {
-            (40 + (4 + wallet_pubkey.len() as u128) + 8 + 1) * STORAGE_PRICE_PER_BYTE
+            let record = STORAGE_RECORD_OVERHEAD + (1 + 4 + wallet_pubkey.len() as u64) + 8 + 1;
+            record as u128 * STORAGE_PRICE_PER_BYTE
+        }
+    }
+
+    /// The beneficiary a write of the wallet's policy is charged for: on an
+    /// update the record the policy already has, on a create the one the write
+    /// names.
+    fn policy_write_beneficiary(
+        &self,
+        item: &StorageItem,
+        policy_exists: bool,
+        named: Option<AccountId>,
+    ) -> Option<AccountId> {
+        if policy_exists {
+            self.storage_refund_to.get(item)
+        } else {
+            named
         }
     }
 }

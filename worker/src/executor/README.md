@@ -23,9 +23,48 @@ executor/
 - **Files**: no directory is preopened while `sandbox::GUEST_FILES_ALLOWED` is
   false; every file call answers an error
 - **Network**: no raw sockets (TCP, UDP and name lookup denied); outbound HTTP
-  only through `wasi:http`, the outbound allowlist and the egress audit; at
-  most 16 open connections a run, a response head of at most 64 KiB, and the
-  run's response heads together held to its memory limit
+  only through `wasi:http`, the outbound allowlist and the egress audit; a
+  host whose addresses include one `net_guard::is_blocked_ip` blocks is
+  refused (internal IPv4 ranges, and in IPv6 loopback, ULA, link-local,
+  site-local, multicast, Teredo, NAT64 `64:ff9b::/32`, discard-only
+  `100::/64`, documentation `2001:db8::/32` and `3fff::/20`, and a 6to4,
+  IPv4-mapped, IPv4-compatible or IPv4-translated `::ffff:0:a.b.c.d` form of
+  a blocked IPv4 address)
+- **Connections**: at most 16 a run, its names' lookups among them: a
+  request takes its slot before its host is looked up, the lookup runs inside
+  the request's timeout and keeps the slot until the resolver answers, even
+  when the request is dropped, and the connection keeps it until it ends
+- **Response heads**: at most 64 KiB each, and the run's heads together held
+  to a budget of their own equal to its memory limit, apart from the request
+  bodies' budget below
+- **Fields** (a guest's own headers and trailers; one `fields` resource can
+  hold either): at most 64 KiB each as the crate counts them — each name's
+  bytes plus 32 B once per distinct name, each value's bytes plus 40 B per
+  value; a `from-list`, `set` or `append` past it traps the run. A
+  `from-list` of more than 24,576 distinct names, past what `http::HeaderMap`
+  can build, panics in the crate before it counts; the panic ends the run as
+  a failure, billed what it consumed, and not the worker
+  (`sandbox::await_run`). Counted, a run's 1,000 resources hold under 70 MiB
+  of fields; in memory a resource at the limit made of headers of a few
+  bytes takes about 170 KiB of heap, so up to about 166 MiB a run, outside
+  its memory limit. These figures are what a run keeps; while a `fields`
+  call runs, the crate copies the guest's whole argument and builds the map
+  before counting, a transient peak several times the guest's list
+- **Request bodies**: each body takes a share of about 19.4 MiB of the run's
+  memory limit and is granted 1 MiB a write while the shares of the bodies
+  alive fit it, 4 KiB a write past it; a share is held until the connection
+  that sends the body ends (its response read to the end or dropped). A body
+  holds 17 writes before `handle`: 16 flushed writes go in without waiting.
+  Past the budget, unsent bodies hold at most 1,000 × 17 × 4 KiB (66.4 MiB)
+  and connected ones 16 × 484 KiB (7.6 MiB): the memory limit and under
+  75 MiB more. The heads' budget and the bodies' budget are each the run's
+  memory limit (`max_memory_mb` clamped), counted separately: beside the
+  guest's own memory, up to that limit, a run's heads and bodies hold up to
+  twice the limit in the worker, plus under 75 MiB
+- **Resources and hosts**: at most 1,000 live resources a run; a host over
+  253 bytes is refused; the egress audit sends one record per host and
+  decision, up to 1,000, each with the number of requests it stands for, and
+  the count of requests past them
 
 ### WASI Preview 1 (P1)
 - **Target**: `wasm32-wasip1`, `wasm32-wasi`, core module, entry `_start`
@@ -36,7 +75,15 @@ executor/
 Both: JSON input on stdin, output from stdout (capacity `MAX_OUTPUT_BYTES`;
 a write past it fails), secrets as environment variables, fuel metering for
 instructions, the epoch ticker for the time limit, and linear memory between
-`WASM_MEMORY_FLOOR_MB` and `WASM_MEMORY_CEILING_MB`.
+`WASM_MEMORY_FLOOR_MB` and `WASM_MEMORY_CEILING_MB`. The run is instantiation
+and the entry point together: a start function is metered, timed and billed
+like `_start` or `run`, and a trap or timeout in it is charged the same. A
+panic in a host call is caught where the run is awaited
+(`sandbox::await_run`) and ends the run as a failure: billed what it
+consumed, no penalty, the caller told only that a host call could not be
+completed, the panic's text in the worker's log. An allocation failure aborts
+the process without unwinding; only running guests in processes of their own
+would contain it.
 
 ## Dispatch
 
