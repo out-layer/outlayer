@@ -186,7 +186,7 @@ Encrypted client-side, decrypted only inside the TEE.
 | `outlayer secrets list` | List stored secrets (metadata only) |
 | `outlayer secrets delete` | Delete secrets for a profile |
 | `outlayer secrets set-for-agent '{"KEY":"val"}' --project <owner>/<name>` | Leave a secret for a custody agent to use with one connector |
-| `outlayer secrets delete-for-agent --project <owner>/<name>` | Remove it and take the storage deposit back |
+| `outlayer secrets delete-for-agent --project <owner>/<name>` | Remove it: your account sends the delete and pays the gas; the storage deposit returns to the agent's account |
 
 ```bash
 # Set secrets (JSON object, overwrites existing)
@@ -263,6 +263,10 @@ seals the value to the agent's key and stores it under the agent's account. Scop
 `--project <owner>/<name>` or `--wasm-hash <sha256>`. The logged-in account pays the
 storage deposit unless `--agent-pays` is given (the agent's wallet then needs ~0.11 NEAR);
 `--vault-id` refuses unless the secret lands under that vault.
+
+`delete-for-agent` removes it, with the same wallet key and scope. Your logged-in account
+sends the delete and pays its gas; the storage deposit returns to the agent's account,
+whoever paid it at the store.
 
 ### Payment Keys
 

@@ -5,7 +5,9 @@
 use std::net::SocketAddr;
 
 /// True for addresses a sandboxed guest must not reach: loopback, RFC1918
-/// private, link-local (incl. cloud metadata 169.254.169.254), CGNAT, ULA, etc.
+/// private, link-local (incl. cloud metadata 169.254.169.254), CGNAT, ULA,
+/// site-local, Teredo, discard-only, documentation, and an IPv4-mapped,
+/// -compatible, -translated or 6to4 form of a blocked IPv4 address, etc.
 pub fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
@@ -34,13 +36,33 @@ pub fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                 return is_blocked_ip(IpAddr::V4(v4));
             }
             let s = v6.segments();
+            // ::ffff:0:0/96, IPv4-translated (SIIT, RFC 6145): a translator
+            // carries it to the IPv4 address in its last 32 bits, so it is
+            // held to that address's rules.
+            if s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+                let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+                return is_blocked_ip(IpAddr::V4(v4));
+            }
+            // 2002::/16 6to4: the next 32 bits are an IPv4 address, reached
+            // through a relay, so the address is held to that address's rules.
+            if s[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
+                return is_blocked_ip(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
                 || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local
+                || (s[0] == 0x2001 && s[1] == 0x0000) // 2001::/32 Teredo
                 || (s[0] & 0xff00) == 0xff00 // ff00::/8 multicast
-                || (s[0] == 0x0064 && s[1] == 0xff9b) // 64:ff9b::/96 NAT64
+                // 64:ff9b::/32: the NAT64 prefixes, well-known 64:ff9b::/96
+                // (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215), both
+                // translated to an IPv4 address of the network's choosing.
+                || (s[0] == 0x0064 && s[1] == 0xff9b)
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
+                || (s[0] == 0x3fff && (s[1] & 0xf000) == 0) // 3fff::/20 documentation (RFC 9637)
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // 100::/64 discard-only (RFC 6666)
         }
     }
 }
@@ -93,7 +115,25 @@ mod tests {
             "192.88.99.1",        // 6to4 relay
             "ff02::1",            // IPv6 multicast
             "64:ff9b::a9fe:a9fe", // NAT64 → 169.254.169.254
+            "64:ff9b:1::a9fe:a9fe", // local-use NAT64 (RFC 8215) → 169.254.169.254
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff", // the top of 64:ff9b:1::/48
             "2001:db8::1",        // IPv6 documentation
+            "fec0::1",            // site-local
+            "feff:ffff::1",       // site-local, the top of fec0::/10
+            "2001::1",            // Teredo
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo, a real-shaped one
+            "2002:a9fe:a9fe::1",  // 6to4 of 169.254.169.254
+            "2002:7f00:1::",      // 6to4 of 127.0.0.1
+            "2002:c0a8:101::1",   // 6to4 of 192.168.1.1
+            "2002:a00:1::",       // 6to4 of 10.0.0.1
+            "::ffff:0:a9fe:a9fe", // IPv4-translated (SIIT) 169.254.169.254
+            "::ffff:0:127.0.0.1", // IPv4-translated loopback
+            "::ffff:0:10.1.2.3",  // IPv4-translated 10/8
+            "::ffff:0:0",         // IPv4-translated 0.0.0.0
+            "3fff::1",            // documentation 3fff::/20
+            "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", // the top of 3fff::/20
+            "100::",              // discard-only 100::/64
+            "100::ffff:ffff:ffff:ffff", // the top of 100::/64
         ] {
             assert!(is_blocked_ip(ip(s)), "should block {s}");
         }
@@ -108,6 +148,12 @@ mod tests {
             "208.67.222.222",
             "2606:4700:4700::1111",
             "2001:4860:4860::8888",
+            "2002:808:808::1", // 6to4 of 8.8.8.8: held to 8.8.8.8's rules
+            "2001:200::1",     // 2001::/23 outside Teredo's /32
+            "64:ff9a:1::1",    // just below the NAT64 prefixes
+            "::ffff:0:8.8.8.8", // IPv4-translated 8.8.8.8: held to 8.8.8.8's rules
+            "3fff:1000::1",     // just past 3fff::/20
+            "100:0:0:1::1",     // just past 100::/64
         ] {
             assert!(!is_blocked_ip(ip(s)), "should allow {s}");
         }

@@ -290,6 +290,26 @@ impl Compiler {
     ///   from any worker token while builds are on.
     /// - Credentials: nothing in reach of the build that a worker token, or
     ///   anything else, can be read from.
+    /// - Build output read with a bound, in both backends. Today none is: the
+    ///   docker backend collects every stdout/stderr line of the exec
+    ///   (`docker::exec_in_container`) and the whole tar stream of the artifact
+    ///   (`docker::extract_wasm`) into memory; the native backend takes both
+    ///   pipes whole through `wait_with_output` and reads the `.wasm` with
+    ///   `std::fs::read`, whatever its size. A build that prints or links
+    ///   gigabytes runs the worker out of memory.
+    /// - Timeout: a build that runs out of time is killed and cleaned up. Today
+    ///   a timeout only drops the future. In docker mode the timeout in
+    ///   `compile_local_with_options` skips `docker::cleanup_container`: the
+    ///   exec keeps running and the container stays until its `sleep 600`
+    ///   ends, then is never removed. In native mode the cargo child is spawned
+    ///   without `kill_on_drop`, so neither `compile_with_isolation`'s own
+    ///   timeout nor the outer one stops it, and when the outer one fires the
+    ///   work and tools directories are left on disk.
+    /// - Billing: compile time charged on chain for a compile-only request and
+    ///   for a failed build. Today a compile-only request is admitted for the
+    ///   base fee alone and `calculate_cost` is capped at what was attached, so
+    ///   the compile time past it is free; a failed build reaches the contract
+    ///   with `compile_time_ms: None` and is charged the base fee only.
     /// - Narrower alternative: builds only for an allowlist of repositories.
     async fn compile_from_github(&self, repo: &str, commit: &str, build_target: &str) -> Result<Vec<u8>> {
         info!("Compiling {} @ {} for target {}", repo, commit, build_target);

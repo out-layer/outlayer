@@ -61,6 +61,15 @@ request.
 
 Every request names `chain`. All three return a 65-byte `0x` signature `r‖s‖v`, with `v ∈ {27, 28}` and low-s (EIP-2) normalization. The EIP-712 encoder is hand-rolled (no `alloy`/`ethers`) so it adds no dependency to the enclave's attestation surface; it is pinned against viem-generated reference vectors (`keystore-worker/src/eip712_vectors.json`).
 
+The keystore bounds `typed_data.types`:
+
+- at most 64 struct types, `EIP712Domain` included;
+- at most 1024 fields across all struct types together;
+- every struct type name, field name and field type at most 256 bytes;
+- a field name at most once within a struct type.
+
+A request past any of these is refused with `400 bad_request` (`Invalid EIP-712 typed data: …`, naming what was exceeded) before any of the message is hashed.
+
 ### Policy capability: `evm_sign`
 
 `evm_sign` is **default-DENY under a policy**: a policy must set `capabilities.evm_sign.allowed = true` to permit EIP-712 / EIP-191 signing (a wallet with **no policy** is unrestricted). `sign_message` is the only default-allow capability. A `raw_tx` sub-flag is **default-OFF** and separately gates the raw-transaction endpoint. `requires_approval` is **not supported** for `evm_sign`: a policy that sets it is refused rather than silently ignored.

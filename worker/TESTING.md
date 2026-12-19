@@ -23,7 +23,7 @@ The P2 executor's own tests (`executor::wasi_p2::run_tests`,
 `executor::guest_http::hook_tests`, `executor::guest_clock`,
 `executor::run_stop`) run guest components assembled from WAT: a refused
 memory growth, a busy and a sleeping guest stopped at their time limit (5 s
-each), a refused import, two memories, and the HTTP hooks (allowlist, private
+each), a refused import, one memory a run, and the HTTP hooks (allowlist, private
 destinations, a stopped run, the timeout threshold). They need no network.
 
 ## Every deployed component links

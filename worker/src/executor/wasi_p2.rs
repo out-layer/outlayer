@@ -38,10 +38,16 @@ use super::p2_host::RunState;
 use super::run_stop::{RunStop, StopReason};
 use super::ExecutionContext;
 
-/// The runtime's linear-memory ceiling: all of a 32-bit memory. A run's own
-/// limit (`max_memory_mb`, held between the executor's floor and ceiling, at
-/// most 4096 MB) is given per run and never above it.
+/// The runtime's linear-memory ceiling (`MAX_MEMORY_CEILING_MB`). A run's own
+/// limit (`max_memory_mb`, held between the executor's floor and ceiling) is
+/// given per run and never above it.
 const MEMORY_CEILING_BYTES: usize = (super::MAX_MEMORY_CEILING_MB as usize) << 20;
+
+/// The bytes one `fields` resource a guest builds may hold, as the crate counts
+/// them: a response head's bound (`pinned_http::MAX_RESPONSE_HEAD_BYTES`), half
+/// the crate's default. With at most 1,000 resources alive (`STORE_LIMITS`), a
+/// run's fields are held to about 1,000 times that.
+const MAX_FIELDS_BYTES: usize = 64 * 1024;
 
 /// Bytes a guest may hand the host in one call. wasmtime's own default: a
 /// guest writes its whole output, or a large storage value, in one call.
@@ -49,16 +55,21 @@ const HOSTCALL_FUEL_BYTES: usize = 128 << 20;
 
 /// What one run's store may create.
 ///
-/// * Two linear memories: every deployed component has one, a composed one
-///   (two components, `wac compose`) has two. Each is held to the run's
-///   memory limit on its own. The fused adapter between two components with
-///   their own memories needs multi-memory, which the runtime turns on above
-///   one memory.
+/// * One linear memory, held to the run's memory limit: the runtime bounds
+///   each memory on its own, so one memory is how all of a run's memory
+///   together stays within it. A component composed of two components with
+///   their own memories (`wac compose`) does not instantiate; none is deployed
+///   on mainnet. The runtime keeps multi-memory off with one memory, and the
+///   engine has no threads proposal, so no shared memory escapes the limit.
 /// * Tables: 16 of 20,000 elements each. Tables live in host memory, outside
 ///   the run's memory limit. Every deployed component (both networks,
 ///   measured) has at most 2 tables of at most 9,185 elements.
-/// * Host objects (streams, pollables, HTTP headers and bodies, files):
-///   16,384 alive at once.
+/// * Host objects (requests, bodies, streams, fields, pollables, files): 1,000
+///   alive at once. Every host object a guest keeps is one entry, so this
+///   bounds how many it keeps — the outgoing bodies past the run's budget
+///   among them (`guest_http::OutgoingBodies`). A request in flight takes about
+///   a dozen, and at most `guest_http::MAX_OPEN_CONNECTIONS` are connected at
+///   once; a call that would make one past the bound traps the run.
 /// * Core instances: 128. Each holds its context in host memory, outside the
 ///   memory limit; how large a context is depends on its module, and
 ///   [`check_core_modules`] bounds that. The most any deployed component
@@ -67,10 +78,10 @@ const HOSTCALL_FUEL_BYTES: usize = 128 << 20;
 ///   returns -1 and the guest's allocator fails in its own words — never
 ///   trapped.
 pub(crate) const STORE_LIMITS: StoreLimitsConfig = StoreLimitsConfig {
-    memories: 2,
+    memories: 1,
     tables: 16,
     table_elements: 20_000,
-    resources: 16_384,
+    resources: 1_000,
     instances: 128,
     trap_on_grow_failure: false,
 };
@@ -399,7 +410,7 @@ pub async fn execute(
     // resolved fail-closed before we get here.
     let (network_policy, egress_log) = match exec_ctx.and_then(|c| c.network_config.as_ref()) {
         Some(cfg) => (cfg.policy.clone(), cfg.egress_log.clone()),
-        None => (NetworkPolicy::Unrestricted, Arc::new(Mutex::new(Vec::new()))),
+        None => (NetworkPolicy::Unrestricted, Arc::new(Mutex::new(crate::connector_manifest::EgressLog::default()))),
     };
     if network_policy.is_enforced() {
         debug!("🔒 Outbound allowlist active: {:?}", network_policy);
@@ -407,8 +418,10 @@ pub async fn execute(
 
     let (stop, cancel) = RunStop::new();
     let memory_limit = limits.max_memory_mb as usize * 1024 * 1024;
-    // The run's request bodies and response heads together are held to its
-    // memory limit.
+    // Kept to clear a poison a panicking host call leaves, so the caller still
+    // reads the run's egress audit.
+    let audit = egress_log.clone();
+    // The run's response heads together are held to its memory limit.
     let hooks = GuestHttp::new(network_policy, egress_log, run_deadline, stop.clone(), cancel.clone(), memory_limit);
     let http_timeouts = hooks.timeouts();
 
@@ -441,10 +454,8 @@ pub async fn execute(
         filesystem: std::mem::take(wasi.filesystem()),
         sockets: std::mem::take(wasi.sockets()),
         http: {
-            // A header map the guest builds is held in the worker: 32 KiB each,
-            // a quarter of the crate's default, which every real request fits.
             let mut http = wasmtime_wasi_http::WasiHttpCtx::new();
-            http.set_field_size_limit(32 * 1024);
+            http.set_field_size_limit(MAX_FIELDS_BYTES);
             http
         },
         hooks,
@@ -486,13 +497,34 @@ pub async fn execute(
     // A bound past the time limit, for a host call that does not watch the
     // cancellation: dropping the run ends it once that call returns. Two
     // seconds after the deadline, so it fires only where cancellation could
-    // not; the run's fuel is then unknown and the whole limit is charged.
-    let executed = tokio::time::timeout(
-        time_limit + std::time::Duration::from_secs(2),
+    // not; the run's fuel is then unknown and the whole limit is charged. A
+    // panic in a host call the guest made ends the run, not the worker
+    // (`sandbox::await_run`); the runtime drops the run's store with its fuel,
+    // so it is charged the whole limit, as a failure and not a penalty.
+    let executed = super::sandbox::await_run(
         runtime.execute_with(ctx, &component, options),
+        time_limit + std::time::Duration::from_secs(2),
     )
     .await;
     drop(time_limit_timer);
+    audit.clear_poison();
+    let executed = match executed {
+        super::sandbox::Awaited::Done(result) => Ok(result),
+        super::sandbox::Awaited::TimedOut => Err(()),
+        super::sandbox::Awaited::Panicked => {
+            // A run already stopped (its time, or its HTTP timeouts) is that
+            // stop's penalty, whatever ended it after.
+            if let Some(reason) = stop.reason() {
+                return Err(penalty(reason, timeout_secs, &http_timeouts, limits.max_instructions));
+            }
+            return Err(super::sandbox::RunFailed {
+                message: super::sandbox::HOST_PANIC_REASON.to_string(),
+                instructions: limits.max_instructions,
+                penalty: false,
+            }
+            .into());
+        }
+    };
     let outcome = match executed {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(ExecuteError::Instantiate(e))) => {
@@ -902,13 +934,15 @@ mod run_tests {
 )
 "#;
 
-    /// A composed component with two memories runs; three memories do not
-    /// instantiate.
+    /// A run has one memory, so all its memory together is held to its limit:
+    /// a component with one runs; one composed of two components, each with
+    /// its own memory, does not.
     #[tokio::test]
-    async fn a_component_may_have_two_memories() {
+    async fn a_run_has_one_memory() {
+        run(&memories(0), &limits(5)).await.expect("one memory runs");
+        assert!(run(&memories(1), &limits(5)).await.is_err(), "a second memory is refused");
         let composed = wat::parse_str(COMPOSED).expect("the test component assembles");
-        run(&composed, &limits(5)).await.expect("two memories run");
-        assert!(run(&memories(2), &limits(5)).await.is_err());
+        assert!(run(&composed, &limits(5)).await.is_err(), "a composed component with two memories is refused");
     }
 
     /// Two million loop iterations, about 16 million instructions.
@@ -921,6 +955,122 @@ mod run_tests {
         let error = result.expect_err("the run fails");
         let failed = error.downcast_ref::<RunFailed>().unwrap_or_else(|| panic!("a run failure, not {error:#}"));
         RunFailed { message: failed.message.clone(), instructions: failed.instructions, penalty: failed.penalty }
+    }
+
+    /// A component that hands `fields.from-list` 32,768 distinct names: past
+    /// the crate's 4,096 names a map and past the run's field limit.
+    const P2_FIELDS_PAST_HEADER_MAP: &str = r#"(component
+        (import "wasi:http/types@0.2.0" (instance $http
+            (export "fields" (type (sub resource)))
+            (type $header-error (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
+            (export "header-error" (type (eq $header-error)))
+            (export "[static]fields.from-list"
+                (func (param "entries" (list (tuple string (list u8)))) (result (result (own 0) (error 2)))))))
+        (core module $memory (memory (export "memory") 16))
+        (core instance $memory (instantiate $memory))
+        (alias core export $memory "memory" (core memory $mem))
+        (core func $from_list (canon lower (func $http "[static]fields.from-list") (memory $mem)))
+        (core instance $host
+            (export "memory" (memory $mem))
+            (export "from-list" (func $from_list)))
+        (core module $m
+            (import "host" "memory" (memory 16))
+            (import "host" "from-list" (func $from_list (param i32 i32 i32)))
+            (func (export "run") (result i32)
+                (local $i i32) (local $name i32) (local $entry i32)
+                (loop $fill
+                    ;; the name at 64 KiB + 4i: one letter a-p for each nibble of i
+                    (local.set $name (i32.add (i32.const 65536) (i32.shl (local.get $i) (i32.const 2))))
+                    (i32.store8 (local.get $name) (i32.add (i32.const 97) (i32.and (local.get $i) (i32.const 15))))
+                    (i32.store8 offset=1 (local.get $name)
+                        (i32.add (i32.const 97) (i32.and (i32.shr_u (local.get $i) (i32.const 4)) (i32.const 15))))
+                    (i32.store8 offset=2 (local.get $name)
+                        (i32.add (i32.const 97) (i32.and (i32.shr_u (local.get $i) (i32.const 8)) (i32.const 15))))
+                    (i32.store8 offset=3 (local.get $name)
+                        (i32.add (i32.const 97) (i32.and (i32.shr_u (local.get $i) (i32.const 12)) (i32.const 15))))
+                    ;; the entry at 192 KiB + 16i: name (ptr, len), value (ptr, 0)
+                    (local.set $entry (i32.add (i32.const 196608) (i32.shl (local.get $i) (i32.const 4))))
+                    (i32.store (local.get $entry) (local.get $name))
+                    (i32.store offset=4 (local.get $entry) (i32.const 4))
+                    (i32.store offset=8 (local.get $entry) (i32.const 0))
+                    (i32.store offset=12 (local.get $entry) (i32.const 0))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $fill (i32.lt_u (local.get $i) (i32.const 32768))))
+                (call $from_list (i32.const 196608) (i32.const 32768) (i32.const 16))
+                (i32.const 0)))
+        (core instance $i (instantiate $m (with "host" (instance $host))))
+        (func $run (result (result)) (canon lift (core func $i "run")))
+        (instance $cli (export "run" (func $run)))
+        (export "wasi:cli/run@0.2.0" (instance $cli)))"#;
+
+    /// A host call the guest's arguments push past its bounds — here a header
+    /// list past the map's and the run's limits — traps the run, a failure and
+    /// not a penalty, and not the worker: the next run in the same process
+    /// runs. (A panic in a host call takes `sandbox::await_run`, tested there.)
+    #[tokio::test]
+    async fn a_host_call_past_its_bounds_fails_the_run_and_not_the_worker() {
+        let wasm = wat::parse_str(P2_FIELDS_PAST_HEADER_MAP).expect("the test component assembles");
+        let failed = failure(run(&wasm, &limits(10)).await);
+        assert!(!failed.penalty, "{}", failed.message);
+        assert!(!failed.message.contains("panicked"), "the panic's own text stays in the log: {}", failed.message);
+
+        let next = component(r#"(func (export "run") (result i32) (i32.const 0))"#);
+        run(&next, &limits(5)).await.expect("the next run runs");
+    }
+
+    /// A shared memory is outside every store limit, so a component that
+    /// declares one is not run: the engine is built without the threads
+    /// proposal. Its twin with the same memory unshared runs.
+    #[tokio::test]
+    async fn a_component_with_a_shared_memory_is_not_run() {
+        let unshared = component(r#"(memory 1 1) (func (export "run") (result i32) (i32.const 0))"#);
+        run(&unshared, &limits(5)).await.expect("the unshared twin runs");
+        let shared = wat::parse_str(
+            r#"(component
+                (core module $m (memory 1 1 shared) (func (export "run") (result i32) (i32.const 0)))
+                (core instance $i (instantiate $m))
+                (func $run (result (result)) (canon lift (core func $i "run")))
+                (instance $iface (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.0" (instance $iface)))"#,
+        )
+        .expect("the shared twin assembles");
+        let error = run(&shared, &limits(5)).await.expect_err("a shared memory is refused");
+        assert!(format!("{error:#}").contains("thread"), "refused for the threads proposal: {error:#}");
+    }
+
+    /// A component that makes `count` `fields` resources and keeps them all.
+    fn keeps_fields(count: u32) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(component
+                (import "wasi:http/types@0.2.0" (instance $http
+                    (export "fields" (type (sub resource)))
+                    (export "[constructor]fields" (func (result (own 0))))))
+                (core func $new (canon lower (func $http "[constructor]fields")))
+                (core instance $host (export "new" (func $new)))
+                (core module $m
+                    (import "host" "new" (func $new (result i32)))
+                    (func (export "run") (result i32)
+                        (local $i i32)
+                        (loop $l
+                            (drop (call $new))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br_if $l (i32.lt_u (local.get $i) (i32.const {count}))))
+                        (i32.const 0)))
+                (core instance $i (instantiate $m (with "host" (instance $host))))
+                (func $run (result (result)) (canon lift (core func $i "run")))
+                (instance $cli (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.0" (instance $cli)))"#
+        ))
+        .expect("the test component assembles")
+    }
+
+    /// A run keeps at most `STORE_LIMITS.resources` host objects alive: 900
+    /// kept fields run, and making the 1,001st fails the run.
+    #[tokio::test]
+    async fn host_objects_past_the_store_limit_fail_the_run() {
+        run(&keeps_fields(900), &limits(5)).await.expect("900 kept resources run");
+        let failed = failure(run(&keeps_fields(super::STORE_LIMITS.resources as u32 + 1), &limits(5)).await);
+        assert!(!failed.penalty, "{}", failed.message);
     }
 
     /// A panic (`unreachable`) writes the fuel back: the burn before it is
@@ -994,7 +1144,41 @@ mod run_tests {
         let failed = failure(run(&busy, &limits(5)).await);
         assert!(failed.penalty, "{}", failed.message);
         assert!(failed.message.contains("timed out after 5 seconds"), "{}", failed.message);
+        // A start function waiting in a host call, where no epoch check is
+        // reached: the run's time limit ends it, with the penalty.
+        let waits = wat::parse_str(P2_START_WAITS).expect("the test component assembles");
+        let started = std::time::Instant::now();
+        let failed = failure(run(&waits, &limits(5)).await);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "ended at the run's time limit");
+        assert!(failed.penalty, "{}", failed.message);
     }
+
+    /// A component whose core module's start function blocks an hour on a
+    /// `subscribe-duration` pollable.
+    const P2_START_WAITS: &str = r#"(component
+        (import "wasi:io/poll@0.2.0" (instance $poll
+            (export "pollable" (type (sub resource)))
+            (export "[method]pollable.block" (func (param "self" (borrow 0))))))
+        (alias export $poll "pollable" (type $pollable))
+        (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clock
+            (alias outer 1 $pollable (type))
+            (export "pollable" (type (eq 0)))
+            (export "subscribe-duration" (func (param "when" u64) (result (own 1))))))
+        (core func $subscribe (canon lower (func $clock "subscribe-duration")))
+        (core func $block (canon lower (func $poll "[method]pollable.block")))
+        (core instance $host
+            (export "subscribe" (func $subscribe))
+            (export "block" (func $block)))
+        (core module $m
+            (import "host" "subscribe" (func $subscribe (param i64) (result i32)))
+            (import "host" "block" (func $block (param i32)))
+            (func $start (call $block (call $subscribe (i64.const 3600000000000))))
+            (start $start)
+            (func (export "run") (result i32) (i32.const 0)))
+        (core instance $i (instantiate $m (with "host" (instance $host))))
+        (func $run (result (result)) (canon lift (core func $i "run")))
+        (instance $cli (export "run" (func $run)))
+        (export "wasi:cli/run@0.2.0" (instance $cli)))"#;
 
     /// A component that instantiates `extra` empty core modules besides the
     /// one that exports `run`.

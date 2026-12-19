@@ -668,7 +668,8 @@ pub fn resolve_network_policy(
     }
 }
 
-/// One outbound request, as observed inside the TEE.
+/// The outbound requests of one run to one host with one decision, as
+/// observed inside the TEE.
 ///
 /// Recorded for allowed and refused requests alike: a log that only shows
 /// refusals cannot answer "where did this connector actually go", which is the
@@ -679,14 +680,89 @@ pub struct EgressRecord {
     /// they routinely carry tokens and recipient addresses, and an audit trail
     /// is not a place to accumulate other people's secrets.
     pub host: String,
-    /// Request body size in bytes, when the guest declared one.
+    /// The request body sizes the guest declared, summed; `None` when none of
+    /// the requests declared one.
     pub bytes: Option<u64>,
     pub allowed: bool,
-    /// Why it was refused. `None` when allowed.
+    /// Why the first of them was refused. `None` when allowed.
     pub reason: Option<String>,
-    /// The time the request was given: the host's entry, cut to what was
-    /// left of the run. The audit then says why a request could take 100 s.
+    /// The longest time one of them was given: the host's entry, cut to what
+    /// was left of the run. The audit then says why a request could take 100 s.
     pub timeout_secs: u64,
+    /// How many requests this record stands for, sent as `count`: `bytes`
+    /// and `timeout_secs` summarise this many requests, not one.
+    #[serde(rename = "count")]
+    pub requests: u64,
+}
+
+/// The records one run's egress log holds: one for each host and decision,
+/// as many as the coordinator keeps of one execution
+/// (`MAX_RECORDS_PER_EXECUTION`). A guest can make any number of requests,
+/// and each record is kept in the worker until the run ends and then sent to
+/// the coordinator: a request to a host and decision already recorded is
+/// counted in its record, and one past this many records is decided as always
+/// and only counted.
+pub const MAX_EGRESS_RECORDS: usize = 1_000;
+
+/// The longest host a request may name: a DNS name's limit. A longer one is
+/// refused before the allowlist is consulted, and is not a name anything
+/// resolves.
+pub const MAX_HOST_BYTES: usize = 253;
+
+/// What one run attempted: a record for each of the first
+/// [`MAX_EGRESS_RECORDS`] hosts and decisions it met, and how many requests
+/// came for any after them.
+#[derive(Debug, Default)]
+pub struct EgressLog {
+    records: Vec<EgressRecord>,
+    /// The index in `records` of each host and decision.
+    index: std::collections::HashMap<(String, bool), usize>,
+    dropped: u64,
+}
+
+impl EgressLog {
+    /// The records, in the order of each one's first request.
+    pub fn records(&self) -> &[EgressRecord] {
+        &self.records
+    }
+
+    /// The requests made past [`MAX_EGRESS_RECORDS`] records, counted and not
+    /// recorded.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Records one request: in the record of its host and decision, a new
+    /// one while the log has room, or in the count of the rest.
+    fn push(&mut self, request: EgressRecord) {
+        let key = (request.host.clone(), request.allowed);
+        if let Some(&at) = self.index.get(&key) {
+            let record = &mut self.records[at];
+            record.requests = record.requests.saturating_add(1);
+            record.bytes = match (record.bytes, request.bytes) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (a, b) => a.or(b),
+            };
+            record.timeout_secs = record.timeout_secs.max(request.timeout_secs);
+        } else if self.records.len() < MAX_EGRESS_RECORDS {
+            self.index.insert(key, self.records.len());
+            self.records.push(request);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+}
+
+/// `s` cut to at most `max` bytes, at a character.
+fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Custom section carrying the manifest inside the wasm itself.
@@ -740,59 +816,44 @@ pub fn manifest_from_wasm(wasm: &[u8]) -> Result<Option<ProjectManifest>, String
 
 /// Decide one outbound request and record it.
 ///
-/// Returns `None` to allow, `Some(reason)` to refuse. Every call appends
-/// exactly one record either way — the log is the audit, so a branch that
-/// forgets to write is a branch that erases evidence.
+/// Returns `None` to allow, `Some(reason)` to refuse. Every call records the
+/// request either way — the log is the audit, so a branch that forgets to
+/// write is a branch that erases evidence — in the record of its host and
+/// decision ([`EgressLog`]). A host over [`MAX_HOST_BYTES`] is refused whatever
+/// the policy, and recorded cut to that length.
 ///
 /// Kept separate from the wasmtime plumbing that calls it so the decision and
 /// its audit side-effect can be tested without standing up a runtime.
-/// The egress records the coordinator keeps for one execution; the worker
-/// holds one more, so the coordinator sees that the run went past them.
-pub const MAX_EGRESS_RECORDS: usize = 1_000;
-
-/// The longest host an egress record carries: a DNS name's limit.
-const MAX_EGRESS_HOST_CHARS: usize = 253;
-
 pub fn decide_egress(
     policy: &NetworkPolicy,
     host: Option<&str>,
     bytes: Option<u64>,
     timeout_secs: u64,
-    log: &std::sync::Mutex<Vec<EgressRecord>>,
+    log: &std::sync::Mutex<EgressLog>,
 ) -> Option<String> {
-    // Everything recorded or answered names the host cut to a DNS name's
-    // length: the guest chooses it, and a reason built from the whole of it
-    // would hold the guest's bytes in the worker. A longer host is no host.
-    let shown: Option<String> = host.map(|h| h.chars().take(MAX_EGRESS_HOST_CHARS).collect());
     let reason = match host {
         None | Some("") => Some("request has no host".to_string()),
-        Some(h) if h.len() > MAX_EGRESS_HOST_CHARS => Some(format!(
-            "host is {} bytes, longer than a DNS name",
+        Some(h) if h.len() > MAX_HOST_BYTES => Some(format!(
+            "host is {} bytes, over the {MAX_HOST_BYTES}-byte limit of a DNS name",
             h.len()
         )),
         Some(h) if !policy.allows(h) => Some(format!(
             "host {:?} is not in the project's manifest network allowlist",
-            shown.as_deref().unwrap_or_default()
+            h
         )),
         Some(_) => None,
     };
 
     // A poisoned log must not take the decision with it: refusing is still
     // refusing even if we cannot write the line, and allowing is still allowing.
-    // The log lives in the worker's memory while the guest runs, and a refused
-    // request costs the guest nothing: it holds what the coordinator keeps
-    // (`MAX_EGRESS_RECORDS`) and one more, which tells the coordinator the run
-    // went past it, with every host cut to the length of a DNS name.
     if let Ok(mut log) = log.lock() {
-        if log.len() > MAX_EGRESS_RECORDS {
-            return reason;
-        }
         log.push(EgressRecord {
-            host: shown.unwrap_or_default(),
+            host: cut(host.unwrap_or_default(), MAX_HOST_BYTES).to_string(),
             bytes,
             allowed: reason.is_none(),
             reason: reason.clone(),
             timeout_secs,
+            requests: 1,
         });
     }
 
@@ -1471,8 +1532,8 @@ mod tests {
 
     // ============ the runtime decision + its audit record ============
 
-    fn log() -> std::sync::Mutex<Vec<EgressRecord>> {
-        std::sync::Mutex::new(Vec::new())
+    fn log() -> std::sync::Mutex<EgressLog> {
+        std::sync::Mutex::new(EgressLog::default())
     }
 
     #[test]
@@ -1486,7 +1547,8 @@ mod tests {
         // Refused AND recorded. The audit line is the deliverable of §C3 —
         // "попытка выйти за аллоулист даёт отказ И запись в аудит" — so a
         // refusal that leaves no trace fails half the requirement.
-        let records = log.lock().unwrap();
+        let log = log.lock().unwrap();
+        let records = log.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].host, "evil.example.com");
         assert_eq!(records[0].bytes, Some(42));
@@ -1503,7 +1565,8 @@ mod tests {
 
         assert!(decide_egress(&policy, Some("api.near.email"), None, 30, &log).is_none());
 
-        let records = log.lock().unwrap();
+        let log = log.lock().unwrap();
+        let records = log.records();
         assert_eq!(records.len(), 1);
         assert!(records[0].allowed);
         assert!(records[0].reason.is_none());
@@ -1521,37 +1584,12 @@ mod tests {
             let log = log();
             assert!(decide_egress(&policy, None, None, 30, &log).is_some());
             assert!(decide_egress(&policy, Some(""), None, 30, &log).is_some());
-            let records = log.lock().unwrap();
-            assert_eq!(records.len(), 2);
-            assert!(records.iter().all(|r| !r.allowed));
+            // Both have the empty host: one refused record for the two.
+            let log = log.lock().unwrap();
+            let records = log.records();
+            assert_eq!(records.len(), 1);
+            assert_eq!((records[0].host.as_str(), records[0].allowed, records[0].requests), ("", false, 2));
         }
-    }
-
-    /// A guest that loops on refused requests holds the log at what the
-    /// coordinator keeps plus one, every host cut to a DNS name's length, and
-    /// every decision past that is still made.
-    #[test]
-    fn the_egress_log_of_a_run_is_bounded() {
-        let policy = NetworkPolicy::Allowlist(vec!["a.example".into()]);
-        let unrestricted = log();
-        let log = log();
-        let long_host = "h".repeat(70_000);
-        for _ in 0..(MAX_EGRESS_RECORDS + 500) {
-            assert!(decide_egress(&policy, Some(&long_host), None, 30, &log).is_some());
-        }
-        assert!(decide_egress(&policy, Some("a.example"), None, 30, &log).is_none());
-        let records = log.lock().unwrap();
-        assert_eq!(records.len(), MAX_EGRESS_RECORDS + 1);
-        assert!(records.iter().all(|r| r.host.len() == 253));
-        assert!(
-            records.iter().all(|r| r.reason.as_deref().is_some_and(|reason| reason.len() < 100)),
-            "a refusal's reason does not carry the guest's host"
-        );
-
-        assert!(
-            decide_egress(&NetworkPolicy::Unrestricted, Some(&long_host), None, 30, &unrestricted).is_some(),
-            "a host longer than a DNS name is refused under every policy"
-        );
     }
 
     #[test]
@@ -1567,7 +1605,7 @@ mod tests {
                 host
             );
         }
-        assert_eq!(log.lock().unwrap().len(), 3);
+        assert_eq!(log.lock().unwrap().records().len(), 3);
     }
 
     #[test]
@@ -1579,9 +1617,106 @@ mod tests {
         assert!(decide_egress(&policy, Some("anything.example"), Some(7), 30, &log).is_none());
         // ...and is still recorded, so the audit covers everything, not just
         // the projects that opted into an allowlist.
-        let records = log.lock().unwrap();
+        let log = log.lock().unwrap();
+        let records = log.records();
         assert_eq!(records.len(), 1);
         assert!(records[0].allowed);
+    }
+
+    /// A host longer than a DNS name is refused under every policy, the
+    /// unrestricted one included, and recorded cut to that length; one of
+    /// exactly the length is decided by the policy.
+    #[test]
+    fn a_host_over_a_dns_names_length_is_refused_and_recorded_cut() {
+        let long = format!("{}.example", "a".repeat(100_000));
+        let at_limit = format!("{}.example", "a".repeat(MAX_HOST_BYTES - ".example".len()));
+        for policy in [NetworkPolicy::Unrestricted, NetworkPolicy::Allowlist(vec![long.as_str().into()])] {
+            let log = log();
+            let reason = decide_egress(&policy, Some(&long), None, 30, &log).expect("refused");
+            assert!(reason.contains("over the 253-byte limit"), "{reason}");
+            assert!(reason.len() < 100, "the reason does not carry the host: {} bytes", reason.len());
+            let log = log.lock().unwrap();
+            assert_eq!(log.records()[0].host.len(), MAX_HOST_BYTES);
+            assert!(!log.records()[0].allowed);
+        }
+        let log = log();
+        assert!(decide_egress(&NetworkPolicy::Unrestricted, Some(&at_limit), None, 30, &log).is_none());
+    }
+
+    /// Requests to a host already recorded with the same decision are counted
+    /// in its record — their declared bytes summed, the longest timeout kept —
+    /// so ten thousand refused requests to a few invented hosts leave room for
+    /// the real destination that comes after them.
+    #[test]
+    fn repeated_requests_are_counted_in_their_hosts_record() {
+        let policy = NetworkPolicy::Allowlist(vec!["api.near.email".into()]);
+        let log = log();
+        for i in 0..10_000_u64 {
+            let host = format!("invented-{}.example", i % 3);
+            assert!(decide_egress(&policy, Some(&host), Some(1), 30 + i % 7, &log).is_some());
+        }
+        assert!(decide_egress(&policy, Some("api.near.email"), None, 30, &log).is_none());
+        assert!(decide_egress(&policy, Some("api.near.email"), Some(5), 10, &log).is_none());
+        let log = log.lock().unwrap();
+        let records = log.records();
+        assert_eq!(records.len(), 4);
+        assert_eq!(log.dropped(), 0);
+        assert_eq!(records[0].host, "invented-0.example");
+        assert_eq!(records[0].requests, 3_334);
+        assert_eq!(records[0].bytes, Some(3_334));
+        assert_eq!(records[0].timeout_secs, 36);
+        assert!(records[..3].iter().all(|r| !r.allowed && r.reason.is_some()));
+        assert_eq!(records.iter().map(|r| r.requests).sum::<u64>(), 10_002);
+        let real = &records[3];
+        assert_eq!((real.host.as_str(), real.allowed, real.requests), ("api.near.email", true, 2));
+        assert_eq!((real.bytes, real.timeout_secs), (Some(5), 30), "the one declared size, the longest timeout");
+    }
+
+    /// One host is two records when it is both allowed and refused.
+    #[test]
+    fn a_host_allowed_and_refused_is_two_records() {
+        let log = log();
+        let host = "x".repeat(MAX_HOST_BYTES);
+        let longer = format!("{host}y");
+        assert!(decide_egress(&NetworkPolicy::Unrestricted, Some(&host), None, 30, &log).is_none());
+        assert!(decide_egress(&NetworkPolicy::Unrestricted, Some(&longer), None, 30, &log).is_some());
+        let log = log.lock().unwrap();
+        let records = log.records();
+        assert_eq!(records.len(), 2);
+        assert_eq!((records[0].host.as_str(), records[0].allowed), (host.as_str(), true));
+        assert_eq!((records[1].host.as_str(), records[1].allowed), (host.as_str(), false), "recorded cut");
+    }
+
+    /// A run's log holds [`MAX_EGRESS_RECORDS`] records: a request to a host
+    /// and decision past them is decided as always and only counted, and one
+    /// to a host already recorded is still counted in its record.
+    #[test]
+    fn hosts_past_the_cap_are_counted_and_recorded_ones_still_count() {
+        let policy = NetworkPolicy::Allowlist(vec!["api.near.email".into()]);
+        let log = log();
+        assert!(decide_egress(&policy, Some("api.near.email"), None, 30, &log).is_none());
+        for i in 0..MAX_EGRESS_RECORDS + 500 {
+            assert!(decide_egress(&policy, Some(&format!("h{i}.example")), None, 30, &log).is_some());
+        }
+        assert!(decide_egress(&policy, Some("api.near.email"), None, 30, &log).is_none());
+        let log = log.lock().unwrap();
+        assert_eq!(log.records().len(), MAX_EGRESS_RECORDS);
+        assert_eq!(log.dropped(), 501);
+        assert_eq!(log.records()[0].requests, 2, "the recorded host keeps counting past the cap");
+    }
+
+    /// The count of requests a record stands for is sent as `count`, beside
+    /// the summed bytes and the longest timeout it summarises.
+    #[test]
+    fn the_request_count_is_sent_as_count() {
+        let log = log();
+        decide_egress(&NetworkPolicy::Unrestricted, Some("a.example"), Some(3), 30, &log);
+        decide_egress(&NetworkPolicy::Unrestricted, Some("a.example"), Some(4), 20, &log);
+        let wire = serde_json::to_value(log.lock().unwrap().records()).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!([{"host": "a.example", "bytes": 7, "allowed": true, "reason": null, "timeout_secs": 30, "count": 2}])
+        );
     }
 
     // ============ namespace membership ============

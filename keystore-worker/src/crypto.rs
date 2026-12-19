@@ -523,7 +523,7 @@ impl Keystore {
         // LOCK DISCIPLINE: the `masters` read guard is held from the lookup until AFTER the
         // cache insert below, and this is load-bearing. `evict_customer` removes the master
         // and THEN purges this cache, as two separate critical sections. If the guard were
-        // released here (as it was before), an eviction could land in between and the insert
+        // released before the insert, an eviction could land in between and the insert
         // would put a live `SigningKey` for that vault back into the cache — surviving the
         // very purge the eviction exists to perform, and leaving usable key material in TEE
         // memory for a vault that is no longer ours to serve. Holding the guard makes the two
@@ -536,17 +536,7 @@ impl Keystore {
         // over 32 bytes — so a writer waits microseconds.
         let masters = self.masters.read().unwrap();
         let master = Self::master_from_loaded(self.default_master, &masters, customer)?;
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&master)
-            .expect("HMAC can take key of any size");
-        mac.update(seed.as_bytes());
-        let derived_bytes = mac.finalize().into_bytes();
-
-        // Use first 32 bytes as Ed25519 secret key
-        let mut secret_bytes = [0u8; 32];
-        secret_bytes.copy_from_slice(&derived_bytes[..32]);
-
-        let signing_key = SigningKey::from_bytes(&secret_bytes);
-        let verifying_key = signing_key.verifying_key();
+        let (signing_key, verifying_key) = Self::ed25519_from_master(&master, seed);
 
         tracing::debug!(customer = ?customer, "Derived keypair for seed='{}'", seed);
 
@@ -578,6 +568,40 @@ impl Keystore {
             .expect("HMAC can take key of any size");
         mac.update(seed.as_bytes());
         Ok(zeroize::Zeroizing::new(mac.finalize().into_bytes().into()))
+    }
+
+    /// The keypair [`Self::derive_keypair`] returns for `(customer, seed)`, derived
+    /// without `keypair_cache`. For a seed an outside caller picks, such as the
+    /// vault TEE key of any `vault_id`: a request leaves no entry behind.
+    pub fn derive_keypair_uncached(
+        &self,
+        customer: Option<&Customer>,
+        seed: &str,
+    ) -> Result<(SigningKey, VerifyingKey)> {
+        Ok(Self::ed25519_from_master(&self.master_for(customer)?, seed))
+    }
+
+    /// How many keypairs `keypair_cache` holds.
+    #[cfg(test)]
+    pub(crate) fn cached_keypairs(&self) -> usize {
+        self.keypair_cache.read().unwrap().len()
+    }
+
+    /// The Ed25519 keypair of `seed` under `master`: `HMAC-SHA256(master, seed)`,
+    /// its first 32 bytes as the secret key. The one derivation both the cached
+    /// and the uncached path use, so they cannot answer differently.
+    fn ed25519_from_master(master: &[u8; 32], seed: &str) -> (SigningKey, VerifyingKey) {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(master)
+            .expect("HMAC can take key of any size");
+        mac.update(seed.as_bytes());
+        let derived_bytes = mac.finalize().into_bytes();
+
+        let mut secret_bytes = [0u8; 32];
+        secret_bytes.copy_from_slice(&derived_bytes[..32]);
+
+        let signing_key = SigningKey::from_bytes(&secret_bytes);
+        let verifying_key = signing_key.verifying_key();
+        (signing_key, verifying_key)
     }
 
     /// Get Ed25519 public key for `(customer, seed)`.
@@ -821,15 +845,19 @@ impl Keystore {
         Ok(plaintext)
     }
 
-    /// Decrypt legacy format (symmetric, Ed25519 pubkey as ChaCha20 key)
-    /// TODO: Remove after migration of all secrets to ECIES format
+    /// Decrypt legacy format (symmetric, Ed25519 pubkey as ChaCha20 key).
+    ///
+    /// The key is derived without `keypair_cache`: every blob that is not ECIES
+    /// lands here, including ones from unauthenticated callers whose seed they
+    /// chose, and a cache entry made before the AEAD check would keep each such
+    /// seed in memory for the life of the process.
     fn decrypt_legacy(
         &self,
         customer: Option<&Customer>,
         seed: &str,
         encrypted_data: &[u8],
     ) -> Result<Vec<u8>> {
-        let (_signing_key, verifying_key) = self.derive_keypair(customer, seed)?;
+        let (_signing_key, verifying_key) = self.derive_keypair_uncached(customer, seed)?;
 
         let key_bytes = verifying_key.to_bytes();
         let cipher = ChaCha20Poly1305::new((&key_bytes).into());
@@ -1278,6 +1306,30 @@ mod tests {
         // decrypt() should handle the legacy format via fallback
         let decrypted = keystore.decrypt(None, seed, &legacy_encrypted).unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn a_blob_that_does_not_open_leaves_nothing_in_the_keypair_cache() {
+        let keystore = Keystore::generate();
+        let cached = |ks: &Keystore| ks.keypair_cache.read().unwrap().len();
+        let before = cached(&keystore);
+        // Neither ECIES (first byte not 0x01) nor a legacy blob of this seed.
+        let junk = [0x02u8; 64];
+        for i in 0..100 {
+            let seed = format!("{}:{i}", "x".repeat(10_000));
+            assert!(keystore.decrypt(None, &seed, &junk).is_err());
+        }
+        // And one that starts like ECIES, fails its AEAD, and falls back to legacy.
+        let mut ecies_shaped = [0u8; 80];
+        ecies_shaped[0] = Keystore::ECIES_VERSION;
+        assert!(keystore.decrypt(None, "another-seed", &ecies_shaped).is_err());
+        assert_eq!(cached(&keystore), before);
+
+        // The legacy key is the same one the cached path derives.
+        let seed = "github.com/alice/project:alice.near";
+        let (_, cached_vk) = keystore.derive_keypair(None, seed).unwrap();
+        let (_, direct_vk) = Keystore::ed25519_from_master(&keystore.master_for(None).unwrap(), seed);
+        assert_eq!(cached_vk, direct_vk);
     }
 
     #[test]

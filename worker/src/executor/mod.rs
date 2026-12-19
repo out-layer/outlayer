@@ -51,7 +51,7 @@ pub struct NetworkConfig {
     /// Where the runtime records what the guest actually attempted. The caller
     /// owns the handle so it can read the log back after the guest exits and
     /// submit it to the audit — including for a run that trapped.
-    pub egress_log: Arc<Mutex<Vec<crate::connector_manifest::EgressRecord>>>,
+    pub egress_log: Arc<Mutex<crate::connector_manifest::EgressLog>>,
 }
 
 /// Wallet configuration for host functions
@@ -199,14 +199,21 @@ impl RunWithKeys<'_> {
 }
 
 /// The least memory a run is given, whatever it asked for: a guest that
-/// declared the contract's default of 128 MB and used more kept running while
-/// the limit was not enforced, and keeps running under it.
+/// declared the contract's default of 128 MB and uses more keeps running.
 pub const DEFAULT_MEMORY_FLOOR_MB: u32 = 1024;
-/// The most memory a run can be given by default: wasm32's own bound.
+/// The most memory a run is given, whatever it asked for, all its memories
+/// together (`wasi_p2::STORE_LIMITS`). A worker CVM has 2 GiB
+/// (`deploy/self-hosted-tdx/40-deploy-worker.sh`): the guest's memory and what
+/// the run holds in the worker beside it — its HTTP (`guest_http`: bodies
+/// under 139 MiB, fields under about 166 MiB), an RPC answer being parsed (its
+/// body up to 64 MiB, more as a JSON value), a task store answer (up to
+/// 32 MiB), its stdout (10 MiB) and its compiled code — the worker itself and
+/// the kernel have to fit it. A run given more could take the machine's
+/// memory, and the kernel would end the worker with every run in it.
 pub const DEFAULT_MEMORY_CEILING_MB: u32 = MAX_MEMORY_CEILING_MB;
-/// The highest memory ceiling there is: all of a 32-bit memory. The runtime is
-/// built with it, and a configured ceiling above it is refused at start.
-pub const MAX_MEMORY_CEILING_MB: u32 = 4096;
+/// The highest memory ceiling there is. The runtime is built with it, and a
+/// configured ceiling above it is refused at start.
+pub const MAX_MEMORY_CEILING_MB: u32 = 1024;
 
 /// Builds the WASI P2 runtime now, so a runtime that cannot be built stops the
 /// worker at start rather than inside its first job.
@@ -339,10 +346,9 @@ impl Executor {
         keys: RunKeys,
     ) -> Result<ExecutionResult> {
         // The memory the run is actually given: what it asked, held between
-        // the worker's floor and ceiling. The floor exists because the limit
-        // was not enforced before: a guest that declared the contract's
-        // default of 128 MB and used more kept running, and keeps running.
-        // The ceiling is wasm32's own bound.
+        // the worker's floor and ceiling (`DEFAULT_MEMORY_FLOOR_MB`,
+        // `DEFAULT_MEMORY_CEILING_MB`), for all its memory together (one
+        // memory a run, `wasi_p2::STORE_LIMITS`).
         let effective = ResourceLimits {
             max_memory_mb: limits.max_memory_mb.clamp(self.memory_floor_mb, self.memory_ceiling_mb),
             ..limits.clone()

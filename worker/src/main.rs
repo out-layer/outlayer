@@ -3220,12 +3220,19 @@ async fn handle_execute_job(
         }
     };
 
+    // The guest is told the memory it is given, held between the worker's
+    // floor and ceiling as `Executor::execute` holds it, not the figure asked.
+    let given_limits = api_client::ResourceLimits {
+        max_memory_mb: resource_limits.max_memory_mb.clamp(config.wasm_memory_floor_mb, config.wasm_memory_ceiling_mb),
+        ..resource_limits.clone()
+    };
+
     // Merge environment variables
     let mut env_vars = merge_env_vars(
         user_secrets,
         &secrets_rows,
         context,
-        resource_limits,
+        &given_limits,
         request_id,
         user_account_id,
         near_payment_yocto,
@@ -3369,7 +3376,7 @@ async fn handle_execute_job(
         }
         executor::NetworkConfig {
             policy,
-            egress_log: Arc::new(Mutex::new(Vec::new())),
+            egress_log: Arc::new(Mutex::new(connector_manifest::EgressLog::default())),
         }
     };
     let egress_log = network_config.egress_log.clone();
@@ -3449,10 +3456,18 @@ async fn handle_execute_job(
     // see. Failure to record is logged and never fails the execution: the audit
     // is a report, and losing it must not also lose the user's result.
     {
-        let records = egress_log
+        let (records, dropped) = egress_log
             .lock()
-            .map(|log| log.clone())
+            .map(|log| (log.records().to_vec(), log.dropped()))
             .unwrap_or_default();
+        if dropped > 0 {
+            warn!(
+                job_id = job.job_id,
+                dropped,
+                "egress audit: requests to hosts past the run's first {} records are counted, not recorded",
+                connector_manifest::MAX_EGRESS_RECORDS
+            );
+        }
         // Sent when there is anything to say: outbound attempts, or a
         // manifest whose declarations the coordinator has to know about in
         // order to enforce them.
@@ -3469,6 +3484,7 @@ async fn handle_execute_job(
                     Some(&executed_wasm_sha256),
                     declared_manifest.as_ref(),
                     &records,
+                    dropped,
                 )
                 .await
             {

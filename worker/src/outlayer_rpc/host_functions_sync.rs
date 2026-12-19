@@ -54,6 +54,34 @@ pub struct RpcProxy {
 /// How long one request to the node may take, unless the run ends sooner.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The largest response body read from the RPC. The body is held in the
+/// worker, outside the guest's memory, while it is parsed. NEAR RPC answers
+/// are smaller: the largest legitimate ones are `call_function` results,
+/// whose return value (at most 4 MiB, the protocol's limit on returned data)
+/// the RPC encodes as a JSON array of byte numbers, up to four characters a
+/// byte (`255,`): about 16 MiB. A contract's code is at most 4 MiB, a third
+/// more in base64.
+const MAX_RPC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A response's body, read to its end but never past `max` bytes: one that
+/// declares a longer `Content-Length` is refused before any of it is read, and
+/// one without is refused once its `max + 1`th byte arrives.
+fn read_capped(response: reqwest::blocking::Response, max: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    if let Some(declared) = response.content_length().filter(|&len| len > max as u64) {
+        anyhow::bail!("RPC response declares {declared} bytes, more than the {max} bytes it may be");
+    }
+    let mut body = Vec::new();
+    response
+        .take(max as u64 + 1)
+        .read_to_end(&mut body)
+        .context("Failed to read RPC response")?;
+    if body.len() > max {
+        anyhow::bail!("RPC response is larger than {max} bytes, the most it may be");
+    }
+    Ok(body)
+}
+
 impl RpcProxy {
     /// Create a new RPC proxy
     pub fn new(
@@ -146,14 +174,12 @@ impl RpcProxy {
             .context("Failed to send RPC request")?;
 
         let status = response.status();
+        let body = read_capped(response, MAX_RPC_RESPONSE_BYTES)?;
         if !status.is_success() {
-            let error_text = response.text().unwrap_or_default();
-            anyhow::bail!("RPC returned status {}: {}", status, error_text);
+            anyhow::bail!("RPC returned status {}: {}", status, String::from_utf8_lossy(&body));
         }
 
-        let body: Value = response
-            .json()
-            .context("Failed to parse RPC response")?;
+        let body: Value = serde_json::from_slice(&body).context("Failed to parse RPC response")?;
         Ok(body)
     }
 
@@ -848,4 +874,91 @@ mod tests {
         assert!(held_for >= Duration::from_millis(1900) && held_for < Duration::from_secs(4), "{held_for:?}");
     }
 
+}
+
+#[cfg(test)]
+mod response_cap_tests {
+    use super::{read_capped, RpcProxy, MAX_RPC_RESPONSE_BYTES};
+
+    /// A server on 127.0.0.1 that answers one request with `head` (the status
+    /// line and headers, without the blank line) and then `body`. Returns its
+    /// URL.
+    fn answering(head: String, body: Vec<u8>) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    return;
+                }
+                request.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let length = text
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut request_body = vec![0_u8; length];
+            let _ = stream.read_exact(&mut request_body);
+            let _ = write!(stream, "{head}\r\n\r\n");
+            let _ = stream.write_all(&body);
+            // Held open, so a client that waits for the declared body waits.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        });
+        format!("http://{addr}/")
+    }
+
+    /// A body of `len` bytes, chunked, with no `Content-Length`.
+    fn chunked(len: usize) -> (String, Vec<u8>) {
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked".to_string();
+        let mut body = format!("{len:x}\r\n").into_bytes();
+        body.resize(body.len() + len, b'a');
+        body.extend_from_slice(b"\r\n0\r\n\r\n");
+        (head, body)
+    }
+
+    /// A body with no `Content-Length` is read to the cap and refused one
+    /// byte past it.
+    #[test]
+    fn a_body_without_a_length_is_read_to_the_cap_and_refused_past_it() {
+        let cap = 64 * 1024;
+        let (head, body) = chunked(cap);
+        let read = read_capped(reqwest::blocking::get(answering(head, body)).unwrap(), cap).expect("a body of the cap");
+        assert_eq!(read.len(), cap);
+
+        let (head, body) = chunked(cap + 1);
+        let refused = read_capped(reqwest::blocking::get(answering(head, body)).unwrap(), cap).expect_err("one byte more");
+        assert!(refused.to_string().contains("larger than 65536 bytes"), "{refused:#}");
+    }
+
+    /// An RPC answer that declares more than [`MAX_RPC_RESPONSE_BYTES`] is
+    /// refused at once, before any of its body is read: the server here sends
+    /// none and holds the connection open.
+    #[test]
+    fn an_answer_declaring_more_than_the_cap_is_refused_before_its_body() {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}",
+            MAX_RPC_RESPONSE_BYTES + 1
+        );
+        let proxy = RpcProxy::new(&answering(head, Vec::new()), 10, false, None).unwrap();
+        let started = std::time::Instant::now();
+        let refused = proxy.call_method("status", serde_json::json!([])).expect_err("refused");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "refused without waiting for the body");
+        assert!(refused.to_string().contains(&format!("declares {} bytes", MAX_RPC_RESPONSE_BYTES + 1)), "{refused:#}");
+    }
+
+    /// An ordinary answer is read and parsed.
+    #[test]
+    fn an_answer_within_the_cap_is_parsed() {
+        let body = br#"{"result":"ok"}"#.to_vec();
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}", body.len());
+        let proxy = RpcProxy::new(&answering(head, body), 10, false, None).unwrap();
+        let answer = proxy.call_method("status", serde_json::json!([])).expect("parsed");
+        assert_eq!(answer["result"], "ok");
+    }
 }

@@ -177,6 +177,39 @@ pub const MAX_MEMORY_MB: u32 = 4096;
 // NEAR has 16KB limit per log message, so we use 10KB to leave room for other fields
 pub const INPUT_DATA_EVENT_THRESHOLD: usize = 10_000; // 10KB
 
+/// Bytes the protocol counts for every stored record on top of its key and
+/// value (`storage_num_extra_bytes_record`).
+pub(crate) const STORAGE_RECORD_OVERHEAD: u64 = 40;
+
+/// The longest account id NEAR admits, in bytes. A size quoted for an account
+/// the quote does not know is quoted at this length.
+pub(crate) const MAX_ACCOUNT_ID_BYTES: u64 = 64;
+
+/// Length of `value` as borsh writes it to storage.
+pub(crate) fn borsh_len<T: BorshSerialize + ?Sized>(value: &T) -> u64 {
+    near_sdk::borsh::to_vec(value)
+        .unwrap_or_else(|_| env::panic_str("borsh serialization failed"))
+        .len() as u64
+}
+
+/// Bytes one element occupies in a `near_sdk::collections::UnorderedSet` whose
+/// prefix is `set_prefix` bytes: two records, `prefix ++ 'i' ++ element → u64`
+/// (the element's index) and `prefix ++ 'e' ++ u64 → element` (the element).
+pub(crate) fn unordered_set_element_bytes(set_prefix: u64, element: u64) -> u64 {
+    (STORAGE_RECORD_OVERHEAD + (set_prefix + 1 + element) + 8)
+        + (STORAGE_RECORD_OVERHEAD + (set_prefix + 1 + 8) + element)
+}
+
+/// Bytes of the record that holds an `UnorderedSet` as the value of a
+/// `LookupMap` with a one-byte prefix: the map key (`map_key` bytes of borsh)
+/// and the set itself, which is its two prefixes and the element count.
+pub(crate) fn unordered_set_header_bytes(map_key: u64, set_prefix: u64) -> u64 {
+    STORAGE_RECORD_OVERHEAD
+        + (1 + map_key)
+        + (4 + set_prefix + 1) // element_index_prefix: Vec<u8>
+        + (8 + 4 + set_prefix + 1) // elements: Vector { len: u64, prefix: Vec<u8> }
+}
+
 #[derive(BorshSerialize, BorshStorageKey)]
 #[borsh(crate = "near_sdk::borsh")]
 enum StorageKey {

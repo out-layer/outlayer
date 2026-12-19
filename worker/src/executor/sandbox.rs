@@ -84,6 +84,60 @@ pub fn clear_under(root: &Path) -> usize {
         .count()
 }
 
+/// How a guest run's future ended under [`await_run`].
+pub enum Awaited<T> {
+    /// It finished: the guest's result, a trap included.
+    Done(T),
+    /// The wall-clock bound passed first and the future was dropped.
+    TimedOut,
+    /// A host call the guest made panicked. The panic's payload went to the
+    /// worker's log only; the caller is told [`HOST_PANIC_REASON`].
+    Panicked,
+}
+
+/// What the caller of a run ended by a panic in a host call is told: the
+/// panic's own text names the worker's internals and stays in its log.
+pub const HOST_PANIC_REASON: &str = "Execution failed: a host call made by the guest could not be completed";
+
+/// Awaits a guest run for at most `limit`, catching a panic out of it.
+///
+/// A panic in a host function (one in a crate's code that a guest's
+/// arguments can reach, such as `http::HeaderMap` refusing a map past its
+/// capacity) is caught by wasmtime at the host boundary, the guest's frames
+/// are unwound, and the panic is resumed on the stack that polls the run.
+/// The run is awaited inline in the worker's loop, so uncaught it would end
+/// the worker's process and every job it holds. Caught here, it ends the run
+/// as a failure of the guest's, not a penalty; the runtime drops the run's
+/// store with its fuel, so the caller charges the whole limit
+/// (`wasi_p2::execute`).
+///
+/// `AssertUnwindSafe`: after a panic the run's future, its store with it, is
+/// dropped; none of its state serves another run. A `std::sync::Mutex` guard
+/// held across the panic is released by the unwind, so nothing is left
+/// locked. A lock it poisons is not unwrapped afterwards: the run's payment
+/// state is not read after a panic, and the run's egress log has its poison
+/// cleared before the caller reads it (`wasi_p2::execute`).
+///
+/// Not covered: an allocation that fails aborts the process without
+/// unwinding, and only isolating runs in processes of their own would
+/// contain it.
+pub async fn await_run<F: std::future::Future>(run: F, limit: std::time::Duration) -> Awaited<F::Output> {
+    use futures_util::FutureExt as _;
+    match tokio::time::timeout(limit, std::panic::AssertUnwindSafe(run).catch_unwind()).await {
+        Ok(Ok(result)) => Awaited::Done(result),
+        Ok(Err(payload)) => {
+            let text = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("a panic without a message");
+            tracing::error!("a host call panicked in a guest run; the run ends as failed: {text}");
+            Awaited::Panicked
+        }
+        Err(_) => Awaited::TimedOut,
+    }
+}
+
 /// A run that executed and did not succeed, with what it consumed — typed,
 /// never read back from the message: the message begins with the guest's
 /// own stderr, and a number parsed out of it would be the guest's to choose.
@@ -131,5 +185,22 @@ mod tests {
         assert_eq!(clear_under(root.path()), 1);
         assert!(!left.exists());
         assert_eq!(clear_under(&root.path().join("absent")), 0);
+    }
+}
+
+#[cfg(test)]
+mod await_run_tests {
+    use super::{await_run, Awaited};
+    use std::time::Duration;
+
+    /// A run that panics ends as `Panicked` and the caller goes on; one that
+    /// finishes is `Done` with its result; one past its bound is `TimedOut`.
+    #[tokio::test]
+    async fn a_panic_in_a_run_is_caught_and_the_caller_goes_on() {
+        let panicked = await_run(async { panic!("a host call gave up") }, Duration::from_secs(5)).await;
+        assert!(matches!(panicked, Awaited::<()>::Panicked));
+        assert!(matches!(await_run(async { 7 }, Duration::from_secs(5)).await, Awaited::Done(7)));
+        let late = await_run(tokio::time::sleep(Duration::from_secs(60)), Duration::from_millis(20)).await;
+        assert!(matches!(late, Awaited::TimedOut));
     }
 }

@@ -8,6 +8,9 @@ pub mod secrets_tests;
 pub mod refund_tests;
 
 #[cfg(test)]
+pub mod storage_deposit_tests;
+
+#[cfg(test)]
 use crate::*;
 #[cfg(test)]
 use near_sdk::test_utils::{accounts, VMContextBuilder};
@@ -1999,14 +2002,16 @@ mod store_agent_secret_tests {
         );
     }
 
-    /// The storage deposit comes back, and to the account that sent the delete.
+    /// The storage deposit comes back, to the agent's account, and not to the
+    /// account that paid it in and sent the delete.
     ///
-    /// The same refund the ordinary delete makes. Asserted on the RECEIPT
-    /// rather than on a balance, because a unit test's balances do not move —
-    /// and a delete that quietly kept the deposit would pass every other test
-    /// here, since the secret would still be gone.
+    /// The row's deposit is its owner's, whoever submits. Asserted on the
+    /// RECEIPT rather than on a balance, because a unit test's balances do not
+    /// move — and a delete that quietly kept the deposit would pass every other
+    /// test here, since the secret would still be gone.
     #[test]
-    fn deleting_refunds_the_storage_deposit_to_the_submitter() {
+    fn deleting_returns_the_storage_deposit_to_the_agent() {
+        use near_sdk::mock::MockAction;
         use near_sdk::test_utils::get_created_receipts;
 
         let mut contract = setup_contract();
@@ -2015,7 +2020,7 @@ mod store_agent_secret_tests {
 
         // What the store actually locked up.
         let held = contract
-            .get_secrets(accessor.clone(), "prod".to_string(), agent)
+            .get_secrets(accessor.clone(), "prod".to_string(), agent.clone())
             .expect("stored")
             .storage_deposit
             .0;
@@ -2025,13 +2030,20 @@ mod store_agent_secret_tests {
         testing_env!(get_context(payer.clone(), NearToken::from_near(0)).build());
         contract.delete_agent_secret(agent_pubkey, accessor, "prod".to_string(), del);
 
-        let refunds: Vec<_> = get_created_receipts()
+        let transfers: Vec<(AccountId, u128)> = get_created_receipts()
             .into_iter()
-            .filter(|r| r.receiver_id == payer)
+            .flat_map(|r| {
+                let to = r.receiver_id.clone();
+                r.actions.into_iter().filter_map(move |a| match a {
+                    MockAction::Transfer { deposit, .. } => Some((to.clone(), deposit.as_yoctonear())),
+                    _ => None,
+                })
+            })
             .collect();
-        assert!(
-            !refunds.is_empty(),
-            "the deposit must go back to whoever sent the delete, not stay on the contract",
+        assert_eq!(
+            transfers,
+            vec![(agent, held)],
+            "the whole deposit goes to the agent's account; the submitter gets nothing",
         );
     }
 
@@ -2878,7 +2890,9 @@ mod store_wallet_policy_tests {
         let first = contract.estimate_wallet_policy_cost(pubkey.clone(), "Y2lwaGVy".to_string(), None).0;
         write(&mut contract, &signing, &pubkey, "Y2lwaGVy", &owner, 1, false);
         let held = contract.get_wallet_policy(pubkey.clone()).unwrap().storage_deposit.0;
-        let record = (40 + 4 + pubkey.len() as u128 + 8 + 1) * crate::STORAGE_PRICE_PER_BYTE;
+        // The version record: the record overhead, the map's one-byte prefix
+        // and the wallet key, a u64 and a bool.
+        let record = (40 + 1 + 4 + pubkey.len() as u128 + 8 + 1) * crate::STORAGE_PRICE_PER_BYTE;
         assert_eq!(first - held, record);
 
         testing_env!(get_context(owner.clone(), NearToken::from_near(0)).build());
@@ -3014,7 +3028,9 @@ mod store_wallet_policy_tests {
         let sig = sign_policy(&signing, &pubkey, "Y2lwaGVy", &owner, 1, false);
         testing_env!(get_context(owner.clone(), NearToken::from_yoctonear(cost)).build());
         exact.store_wallet_policy(pubkey.clone(), "Y2lwaGVy".to_string(), sig.clone(), 1, false, VALID_UNTIL, None, None);
-        let record = (40 + 4 + pubkey.len() as u128 + 8 + 1) * crate::STORAGE_PRICE_PER_BYTE;
+        // The version record: the record overhead, the map's one-byte prefix
+        // and the wallet key, a u64 and a bool.
+        let record = (40 + 1 + 4 + pubkey.len() as u128 + 8 + 1) * crate::STORAGE_PRICE_PER_BYTE;
         assert_eq!(exact.get_wallet_policy(pubkey.clone()).unwrap().storage_deposit.0, cost - record);
 
         let mut short = setup_contract();
@@ -3881,7 +3897,7 @@ mod storage_refund_to_tests {
 
     /// The version record's deposit: charged with the first write, never refunded.
     fn meta() -> u128 {
-        (40 + 4 + wallet().1.len() as u128 + 8 + 1) * PRICE
+        (40 + 1 + 4 + wallet().1.len() as u128 + 8 + 1) * PRICE
     }
 
     fn system_events() -> Vec<serde_json::Value> {
@@ -4045,7 +4061,9 @@ mod storage_refund_to_tests {
         let with = cost(&c, &big(), Some(sponsor()));
         let without = cost(&c, &big(), None);
         let key = wallet().1;
-        let expected_record = (40 + 1 + 4 + key.len() as u128 + 4 + 64) * PRICE;
+        // Record overhead, the map's prefix, the `StorageItem` tag and the key,
+        // and an account id at its longest.
+        let expected_record = (40 + 1 + 1 + 4 + key.len() as u128 + 4 + 64) * PRICE;
         assert_eq!(with - without, expected_record);
         store(&mut c, &big(), with, Some(sponsor()));
         assert_eq!(held(&c), with - meta());
@@ -4194,5 +4212,390 @@ mod project_storage_tests {
             "the deposits held ({}) cover every byte stored ({stored})",
             logged_refund()
         );
+    }
+}
+
+/// What a row is charged against what it writes, measured by the runtime's own
+/// `storage_usage` rather than estimated: every record a store brings into
+/// being is paid for, the estimate is the charge, and a delete frees every
+/// byte and returns what the row paid.
+#[cfg(test)]
+mod measured_storage_tests {
+    use super::*;
+    use crate::wallet::StorageItem;
+    use ed25519_dalek::{Signer, SigningKey};
+    use near_sdk::mock::MockAction;
+    use sha2::{Digest, Sha256};
+
+    const PRICE: u128 = STORAGE_PRICE_PER_BYTE;
+    const VALID_UNTIL: u64 = 4_102_444_800;
+
+    /// An account id at the longest NEAR admits.
+    fn longest_account(c: char) -> AccountId {
+        c.to_string().repeat(64).parse().unwrap()
+    }
+
+    fn wasm_hash_accessor() -> SecretAccessor {
+        SecretAccessor::WasmHash { hash: "ab".repeat(32) }
+    }
+
+    /// The longest repository and branch a secret may name.
+    fn longest_repo_accessor() -> SecretAccessor {
+        let prefix = "ssh://git@github.com/";
+        SecretAccessor::Repo {
+            repo: format!("{prefix}{}", "r".repeat(crate::secrets::MAX_SECRET_REPO_BYTES - prefix.len())),
+            branch: Some("b".repeat(255)),
+        }
+    }
+
+    fn whitelist(n: usize) -> types::AccessCondition {
+        types::AccessCondition::Whitelist {
+            accounts: (0..n).map(|i| format!("{i:0>64}").parse().unwrap()).collect(),
+        }
+    }
+
+    /// A context for `caller` with `deposit`, keeping the storage count the
+    /// calls before it reached.
+    fn call(caller: &AccountId, deposit: u128) {
+        testing_env!(get_context(caller.clone(), NearToken::from_yoctonear(deposit))
+            .storage_usage(env::storage_usage())
+            .build());
+    }
+
+    fn transfers() -> Vec<(AccountId, u128)> {
+        near_sdk::test_utils::get_created_receipts()
+            .into_iter()
+            .flat_map(|r| {
+                let to = r.receiver_id.clone();
+                r.actions.into_iter().filter_map(move |a| match a {
+                    MockAction::Transfer { deposit, .. } => Some((to.clone(), deposit.as_yoctonear())),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    /// Bytes of the owner's secrets index record (`user_secrets_index`).
+    fn secrets_index_header(owner: &AccountId) -> u64 {
+        let set_prefix = borsh_len(&StorageKey::UserSecretsList { account_id: owner.clone() });
+        unordered_set_header_bytes(borsh_len(owner), set_prefix)
+    }
+
+    struct Stored {
+        estimate: u128,
+        charged: u128,
+        written: u64,
+    }
+
+    /// `store_secrets` as `owner` with exactly the estimate attached; what the
+    /// estimate quoted, what the row holds, and what the call wrote.
+    fn store(
+        c: &mut Contract,
+        owner: &AccountId,
+        accessor: SecretAccessor,
+        profile: &str,
+        data: &str,
+        access: types::AccessCondition,
+        vault: Option<AccountId>,
+    ) -> Stored {
+        let estimate = c
+            .estimate_storage_cost(
+                accessor.clone(),
+                profile.to_string(),
+                owner.clone(),
+                data.to_string(),
+                access.clone(),
+                vault.clone(),
+            )
+            .0;
+        call(owner, estimate);
+        let before = env::storage_usage();
+        c.store_secrets(accessor.clone(), profile.to_string(), data.to_string(), access, vault);
+        let written = env::storage_usage() - before;
+        assert!(transfers().is_empty(), "the estimate is the charge: nothing comes back");
+        let charged = c
+            .get_secrets(accessor, profile.to_string(), owner.clone())
+            .unwrap()
+            .storage_deposit
+            .0;
+        println!(
+            "{profile}: written {written} B, charged {} B, estimate {} B",
+            charged / PRICE,
+            estimate / PRICE
+        );
+        Stored { estimate, charged, written }
+    }
+
+    /// A first secret is charged exactly the bytes it writes — the row, both
+    /// records of its index element, the index's own record — whatever the
+    /// shape: a short ordinary row, the longest key the contract takes, a
+    /// whitelist of a hundred accounts at their longest (priced by its borsh
+    /// size, which is what is stored).
+    #[test]
+    fn a_first_secret_is_charged_exactly_what_it_writes() {
+        let cases: Vec<(AccountId, SecretAccessor, String, String, types::AccessCondition)> = vec![
+            (accounts(1), wasm_hash_accessor(), "default".into(), "c".repeat(400), types::AccessCondition::AllowAll),
+            (
+                longest_account('o'),
+                longest_repo_accessor(),
+                "p".repeat(64),
+                "c".repeat(400),
+                types::AccessCondition::AllowAll,
+            ),
+            (accounts(2), wasm_hash_accessor(), "wl".into(), "c".repeat(400), whitelist(100)),
+            (longest_account('w'), longest_repo_accessor(), "w".repeat(64), "c".repeat(4000), whitelist(100)),
+        ];
+        for (owner, accessor, profile, data, access) in cases {
+            let mut c = setup_contract();
+            let s = store(&mut c, &owner, accessor, &profile, &data, access, None);
+            assert_eq!(s.charged, s.estimate, "{profile}: the row holds what the estimate quoted");
+            assert_eq!(s.charged, s.written as u128 * PRICE, "{profile}: charged exactly the bytes written");
+        }
+    }
+
+    /// The owner's second secret finds the index record already there and
+    /// writes everything else; it is charged that record once more, so the
+    /// row deleted last has always funded it. That record is the whole margin.
+    #[test]
+    fn a_later_secret_is_charged_what_it_writes_plus_the_index_record() {
+        let mut c = setup_contract();
+        let owner = longest_account('o');
+        store(&mut c, &owner, wasm_hash_accessor(), "first", "c", types::AccessCondition::AllowAll, None);
+        let s = store(&mut c, &owner, longest_repo_accessor(), "second", "c".repeat(400).as_str(), whitelist(10), None);
+        let header = secrets_index_header(&owner);
+        assert_eq!(s.charged, s.estimate);
+        assert_eq!(s.charged, (s.written + header) as u128 * PRICE);
+        println!("index record charged again: {header} B");
+    }
+
+    /// A vault binding is charged with its key at the row's and the vault at
+    /// the longest an account id can be: the margin is that account's slack.
+    #[test]
+    fn a_vault_binding_is_charged_what_it_writes_plus_the_account_slack() {
+        let mut c = setup_contract();
+        let owner = accounts(1);
+        let vault: AccountId = "vault.near".parse().unwrap();
+        let s = store(
+            &mut c,
+            &owner,
+            wasm_hash_accessor(),
+            "bound",
+            "c".repeat(400).as_str(),
+            types::AccessCondition::AllowAll,
+            Some(vault.clone()),
+        );
+        assert_eq!(s.charged, s.estimate);
+        let slack = MAX_ACCOUNT_ID_BYTES - vault.as_str().len() as u64;
+        assert_eq!(s.charged, (s.written + slack) as u128 * PRICE);
+    }
+
+    /// The payer of an agent's secret pays what the estimate for the agent
+    /// quotes, which is every byte the store writes under the agent's index.
+    #[test]
+    fn an_agent_secret_is_charged_exactly_what_it_writes() {
+        let mut c = setup_contract();
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let agent_pubkey = format!("ed25519:{}", hex::encode(signing.verifying_key().to_bytes()));
+        let agent = crate::wallet::implicit_account_of(&agent_pubkey);
+        let payer = accounts(2);
+        let accessor = wasm_hash_accessor();
+        let data = "c".repeat(400);
+        let access = types::AccessCondition::AllowAll;
+
+        let message =
+            crate::secrets::secret_store_message(&agent_pubkey, &accessor, "agent", &data, &payer, None, &access);
+        let hash: [u8; 32] = Sha256::digest(message.as_bytes()).into();
+        let signature = hex::encode(signing.sign(&hash).to_bytes());
+
+        let estimate = c
+            .estimate_storage_cost(accessor.clone(), "agent".into(), agent.clone(), data.clone(), access.clone(), None)
+            .0;
+        call(&payer, estimate);
+        let before = env::storage_usage();
+        c.store_agent_secret(agent_pubkey, accessor.clone(), "agent".into(), data, access, None, signature);
+        let written = env::storage_usage() - before;
+        let charged = c.get_secrets(accessor, "agent".into(), agent).unwrap().storage_deposit.0;
+        assert_eq!(charged, estimate);
+        assert_eq!(charged, written as u128 * PRICE);
+    }
+
+    /// `update_access` prices the new condition as a store would: a row whose
+    /// whitelist grows is charged exactly the growth, and the estimate for the
+    /// row with the new condition is what it then holds.
+    #[test]
+    fn an_access_update_is_charged_what_the_condition_grows_by() {
+        let mut c = setup_contract();
+        let owner = accounts(1);
+        let first = store(&mut c, &owner, wasm_hash_accessor(), "acl", "c", whitelist(1), None);
+
+        let estimate = c
+            .estimate_storage_cost(wasm_hash_accessor(), "acl".into(), owner.clone(), "c".into(), whitelist(50), None)
+            .0;
+        call(&owner, estimate - first.charged);
+        let before = env::storage_usage();
+        c.update_access(wasm_hash_accessor(), "acl".into(), whitelist(50));
+        let grown = env::storage_usage() - before;
+        let held = c.get_secrets(wasm_hash_accessor(), "acl".into(), owner).unwrap().storage_deposit.0;
+        assert_eq!(held, estimate);
+        assert_eq!(held - first.charged, grown as u128 * PRICE);
+        assert!(transfers().is_empty());
+    }
+
+    /// A delete frees every byte the row wrote and returns the deposit the row
+    /// HOLDS, whatever formula priced it: a row stored at an older, lower price
+    /// gets back exactly that price, and an update of it counts that deposit
+    /// towards the new one.
+    #[test]
+    fn a_row_refunds_and_counts_the_deposit_it_holds() {
+        let mut c = setup_contract();
+        let owner = accounts(1);
+        let before = env::storage_usage();
+        let s = store(&mut c, &owner, wasm_hash_accessor(), "old", "c", types::AccessCondition::AllowAll, None);
+
+        // The deposit an older formula charged this row.
+        let key = SecretKey { accessor: wasm_hash_accessor(), profile: "old".into(), owner: owner.clone() };
+        let mut row = c.secrets_storage.get(&key).unwrap();
+        let legacy = s.charged - 300 * PRICE;
+        row.storage_deposit = legacy;
+        c.secrets_storage.insert(&key, &row);
+
+        // An update counts the deposit held and asks only for the difference.
+        call(&owner, s.estimate - legacy);
+        c.update_access(wasm_hash_accessor(), "old".into(), types::AccessCondition::AllowAll);
+        assert!(transfers().is_empty());
+        assert_eq!(c.secrets_storage.get(&key).unwrap().storage_deposit, s.estimate);
+
+        // Back to the older deposit, then deleted: that deposit comes back.
+        let mut row = c.secrets_storage.get(&key).unwrap();
+        row.storage_deposit = legacy;
+        c.secrets_storage.insert(&key, &row);
+        call(&owner, 0);
+        c.delete_secrets(wasm_hash_accessor(), "old".into());
+        assert_eq!(transfers(), vec![(owner, legacy)]);
+        assert_eq!(env::storage_usage(), before, "every byte the row wrote is freed");
+    }
+
+    #[test]
+    fn a_repository_at_the_bound_is_stored() {
+        let mut c = setup_contract();
+        let s = store(&mut c, &accounts(1), longest_repo_accessor(), "edge", "c", types::AccessCondition::AllowAll, None);
+        assert_eq!(s.charged, s.written as u128 * PRICE);
+    }
+
+    fn over_long_repo() -> SecretAccessor {
+        SecretAccessor::Repo { repo: "r".repeat(crate::secrets::MAX_SECRET_REPO_BYTES + 1), branch: None }
+    }
+
+    #[test]
+    #[should_panic(expected = "Repository too long: 257 bytes, at most 256")]
+    fn a_repository_past_the_bound_is_refused() {
+        let mut c = setup_contract();
+        call(&accounts(1), PRICE * 100_000);
+        c.store_secrets(over_long_repo(), "x".into(), "c".into(), types::AccessCondition::AllowAll, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "Repository too long: 257 bytes, at most 256")]
+    fn a_repository_past_the_bound_is_not_quoted() {
+        let c = setup_contract();
+        c.estimate_storage_cost(over_long_repo(), "x".into(), accounts(1), "c".into(), types::AccessCondition::AllowAll, None);
+    }
+
+    /// A wallet of its own for each store: the mocked chain keeps its state
+    /// from one contract instance to the next.
+    fn policy_wallet(seed: u8) -> (SigningKey, String) {
+        let signing = SigningKey::from_bytes(&[seed; 32]);
+        (signing.clone(), format!("ed25519:{}", hex::encode(signing.verifying_key().to_bytes())))
+    }
+
+    /// Bytes of the wallet's version record, which the write charges apart
+    /// (`policy_meta_deposit`) and never refunds.
+    fn policy_meta_record(wallet_pubkey: &str) -> u64 {
+        40 + 1 + 4 + wallet_pubkey.len() as u64 + 8 + 1
+    }
+
+    /// `store_wallet_policy` as `owner` with exactly the estimate attached;
+    /// the deposit the policy holds and the bytes the policy wrote, its
+    /// version record left out. On a wallet's first write the estimate is the
+    /// policy's deposit plus the version record at its true size.
+    fn store_policy(
+        c: &mut Contract,
+        owner: &AccountId,
+        signing: &SigningKey,
+        pubkey: &str,
+        data: &str,
+        refund_to: Option<AccountId>,
+    ) -> (u128, u64) {
+        let version = c.get_wallet_policy_version(pubkey.to_string()) + 1;
+        let estimate = c.estimate_wallet_policy_cost(pubkey.to_string(), data.to_string(), refund_to.clone()).0;
+        let message = crate::wallet::policy_store_message(pubkey, version, false, false, VALID_UNTIL, data, owner);
+        let hash: [u8; 32] = Sha256::digest(message.as_bytes()).into();
+        let signature = hex::encode(signing.sign(&hash).to_bytes());
+        let first_write = version == 1;
+
+        call(owner, estimate);
+        let before = env::storage_usage();
+        c.store_wallet_policy(pubkey.to_string(), data.to_string(), signature, version, false, VALID_UNTIL, refund_to, None);
+        let written = env::storage_usage() - before;
+        assert!(transfers().is_empty(), "the estimate is the charge: nothing comes back");
+
+        let held = c.get_wallet_policy(pubkey.to_string()).unwrap().storage_deposit.0;
+        let meta = if first_write { policy_meta_record(pubkey) } else { 0 };
+        assert_eq!(estimate - held, meta as u128 * PRICE, "the version record is charged its bytes");
+        let policy_bytes = written - meta;
+        println!(
+            "policy by {} B owner: written {policy_bytes} B, charged {} B",
+            owner.as_str().len(),
+            held / PRICE
+        );
+        (held, policy_bytes)
+    }
+
+    /// A wallet policy is charged its entry, the beneficiary's record and its
+    /// element in the owner's index plus the index's own record, with the
+    /// owner quoted at the longest account id: for an owner of that length the
+    /// charge is exactly the bytes written, for a shorter one it is the bytes
+    /// written plus the owner's slack at each of its six places.
+    #[test]
+    fn a_wallet_policy_is_charged_what_it_writes() {
+        let data = "A".repeat(2000);
+
+        let mut c = setup_contract();
+        let (signing, pubkey) = policy_wallet(11);
+        let longest = longest_account('o');
+        let (held, written) = store_policy(&mut c, &longest, &signing, &pubkey, &data, None);
+        assert_eq!(held, written as u128 * PRICE);
+
+        let mut c = setup_contract();
+        let (signing, pubkey) = policy_wallet(12);
+        let short = accounts(1);
+        let (held, written) = store_policy(&mut c, &short, &signing, &pubkey, &data, None);
+        let slack = 6 * (MAX_ACCOUNT_ID_BYTES - short.as_str().len() as u64);
+        assert_eq!(held, (written + slack) as u128 * PRICE);
+
+        // A beneficiary's record adds its account's slack once more.
+        let mut c = setup_contract();
+        let (signing, pubkey) = policy_wallet(13);
+        let (owner, sponsor) = (accounts(3), accounts(2));
+        let (held, written) = store_policy(&mut c, &owner, &signing, &pubkey, &data, Some(sponsor.clone()));
+        let slack = 6 * (MAX_ACCOUNT_ID_BYTES - owner.as_str().len() as u64)
+            + (MAX_ACCOUNT_ID_BYTES - sponsor.as_str().len() as u64);
+        assert_eq!(held, (written + slack) as u128 * PRICE);
+        assert!(c.storage_refund_to.get(&StorageItem::WalletPolicy { wallet_pubkey: pubkey }).is_some());
+    }
+
+    /// A delete frees every byte the policy wrote — the version record stays,
+    /// as it is meant to — and returns the deposit it holds.
+    #[test]
+    fn a_wallet_policy_delete_frees_its_bytes_and_returns_its_deposit() {
+        let mut c = setup_contract();
+        let owner = longest_account('o');
+        let (signing, pubkey) = policy_wallet(14);
+        let before = env::storage_usage();
+        let (held, _) = store_policy(&mut c, &owner, &signing, &pubkey, "A", None);
+        call(&owner, 0);
+        c.delete_wallet_policy(pubkey.clone());
+        assert_eq!(transfers(), vec![(owner, held)]);
+        assert_eq!(env::storage_usage() - before, policy_meta_record(&pubkey));
     }
 }

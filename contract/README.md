@@ -146,7 +146,8 @@ the guest's JSON for `Json`, a string for `Text`, base64 for `Bytes`, and
 
 **Limits.** `get_max_limits` answers `[max_instructions, max_execution_seconds, max_compilation_seconds]`
 = `[500000000000, 180, 300]`; `max_memory_mb` is capped at 4096 (wasm32's
-bound). A request above a cap is refused at the door.
+bound), and the worker gives every run 1024 MB whatever it asks. A request
+above a cap is refused at the door.
 
 **What a run is charged.** A success pays
 `base_fee + instructions/1e6 × per_million_instructions_fee + time_ms × per_ms_fee`,
@@ -496,9 +497,15 @@ goes to it — the excess of the creating call, the difference when an update
 shrinks the policy, and the deposit held on `delete_wallet_policy` (the version
 record charged with the first write is not refunded). The owner
 keeps every power over the policy itself (update, freeze, delete); it cannot
-change where the deposit goes. That includes the excess of the owner's own
-attachment on an update: attach exactly `estimate_wallet_policy_cost`, or the
-rest goes to the beneficiary. Without the argument, refunds go to the caller.
+change where the deposit goes. That includes the owner's own attachment. On
+the create, whatever is attached beyond `estimate_wallet_policy_cost` goes to
+the beneficiary. On an update the new price is paid out of the deposit the
+policy held together with the attachment, and the rest goes to the
+beneficiary: an update that attaches at least the price sends it the deposit
+the policy held and the excess of the attachment over the price. An owner who
+means to pay only for growth attaches the estimate minus the
+`storage_deposit` that `get_wallet_policy` reports. Without the argument,
+refunds go to the caller.
 The argument is covered by the owner's transaction signature, so a NEP-366
 relayer cannot change it.
 
@@ -562,7 +569,7 @@ the approvers' quorum. Any other policy write keeps the freeze.
 - `get_wallet_policies_by_owner(owner)` → `[{wallet_pubkey, owner, frozen, updated_at, storage_refund_to, version, locked}]`.
 - `has_wallet_policy(wallet_pubkey)` → `bool`.
 - `get_wallet_policy_version(wallet_pubkey)` → `u64`: the version of the stored policy, or the one its delete moved to; 0 when none was ever stored. The next write signs this plus one.
-- `estimate_wallet_policy_cost(wallet_pubkey, encrypted_data, storage_refund_to?)` → yoctoNEAR as a string; with `storage_refund_to` it includes the beneficiary's record, and on a key with no version record yet the record's bytes, as the store will charge them.
+- `estimate_wallet_policy_cost(wallet_pubkey, encrypted_data, storage_refund_to?)` → yoctoNEAR as a string: the policy's record, its element in the owner's index and the index's own record, with every account in them counted at 64 bytes (the estimate does not know the sender); the beneficiary's record as the store counts it — on a create when `storage_refund_to` names one, on an update when the policy already has one; on a key with no version record yet the record's bytes. The store charges the same.
 
 ### Secrets Management Functions
 
@@ -584,7 +591,8 @@ Store encrypted secrets under `(accessor, profile, caller)`. The accessor is:
   [Payment keys](#payment-keys)).
 - `{"Repo": {"repo", "branch"}}` — accepted by the contract and read with a
   fallback from a branch to `branch: null`; the CLI refuses it for new values,
-  since OutLayer runs published `.wasm` builds.
+  since OutLayer runs published `.wasm` builds. `repo` is at most 256 bytes,
+  `branch` at most 255.
 
 `profile` names the row: 1–64 bytes of letters, digits, `-` or `_`; a profile of
 64 lowercase hex characters names an agent and is refused unless the owner is
@@ -597,7 +605,8 @@ vault binding of the row in place; `unbind_secret_vault(accessor, profile)`
 removes one.
 
 A store on an existing row replaces the ciphertext and the condition; the
-deposit already held counts towards the new size, and the excess comes back.
+deposit already held counts towards the new size, and the excess comes back
+(for an agent's secret, see the rule under `store_agent_secret`).
 
 ```bash
 # 1. Estimate storage cost for the exact slot, ciphertext and condition.
@@ -618,23 +627,29 @@ near call outlayer.testnet store_secrets '{
   "encrypted_secrets_base64": "<base64>",
   "access": "AllowAll",
   "vault_id": null
-}' --accountId alice.testnet --deposit 0.01
+}' --accountId alice.testnet --deposit 0.1
 ```
 
 #### `estimate_storage_cost`
 
 `estimate_storage_cost(accessor, profile, owner, encrypted_secrets_base64, access, vault_id)`
-→ yoctoNEAR. Refuses a condition the store would refuse. The size counted:
+→ yoctoNEAR. Refuses a condition or a repository the store would refuse. Every
+record the row brings into being is counted as it is stored, with 40 bytes of
+record overhead each; `K` is the Borsh-encoded key (accessor, profile, owner)
+and `O` the owner's length:
 
-- 40 bytes of record overhead;
-- the key: accessor, profile and owner, Borsh-encoded with length prefixes;
-- the value: the ciphertext (+4), the condition's JSON (+10), and 32 bytes of
-  timestamps and deposit;
-- 64 bytes for the owner's index entry;
-- with a vault binding (passed, or already on the row): 40 + the key + 68;
-- a new payment key adds the owner's nonce floor entry, once per owner.
+- the row: 40 + 1 + K, and the value: the ciphertext (+4), the condition's
+  Borsh encoding, and 32 bytes of timestamps and deposit;
+- its element in the owner's index, two records: 108 + 2 × O + 2 × K;
+- the owner's index record, 73 + 3 × O. It exists
+  while the owner holds any row, and every row priced this way pays for it,
+  so it stays funded while any of them is left;
+- with a vault binding (passed, or already on the row): 40 + 1 + K + 68;
+- a payment key adds its refund ledger entry, and a new one the owner's nonce
+  floor entry, once per owner.
 
 All at 0.00001 NEAR per byte. A large `Whitelist` costs more than `AllowAll`.
+A delete refunds the deposit the row holds to the row's owner.
 
 #### `update_access` (payable)
 
@@ -647,10 +662,11 @@ secret to an agent and takes it back — the agent names `{account_id: owner,
 profile}` in `secrets_ref`.
 
 Payable, because a condition is stored bytes: a `Whitelist` of two thousand
-accounts occupies some fifty kilobytes. The row is re-priced against the new
-condition and the deposit already held counts towards it, so narrowing refunds
-the difference, an edit that does not change the size needs nothing, and only
-growth asks for more. Call `estimate_storage_cost` with the row's existing
+accounts occupies some fifty kilobytes. The row is priced at its size with
+the new condition, times the byte cost, and the deposit it already holds
+counts towards that: a row holding less than its size times the byte cost
+pays the difference on this write, and a row holding more is refunded the
+difference. Call `estimate_storage_cost` with the row's existing
 `encrypted_secrets_base64` and the new condition to learn the figure;
 attaching it is always sufficient, and the excess comes back in the same
 transaction.
@@ -687,8 +703,8 @@ near call outlayer.testnet delete_secrets '{
 
 `store_agent_secret(agent_pubkey, accessor, profile, encrypted_secrets_base64, access, vault_id, wallet_signature)`
 stores a secret OWNED by an agent wallet — the implicit account of the ed25519
-`agent_pubkey` — paid for by the caller, who receives every refund. The
-accessor is `Project` or `WasmHash` only. `wallet_signature` is the wallet
+`agent_pubkey` — paid for by the caller. The accessor is `Project` or
+`WasmHash` only. `wallet_signature` is the wallet
 key's signature, made by the keystore, over the SHA-256 of
 `store_secrets_for:v1:{agent_pubkey}:{len(accessor)}:{accessor}:{profile}:{encrypted_secrets_base64}:{caller}:{vault_id or empty}:{access as JSON}`,
 where `{accessor}` is the project id, or `wasm:{hash}`.
@@ -696,7 +712,21 @@ where `{accessor}` is the project id, or `wasm:{hash}`.
 `delete_agent_secret(agent_pubkey, accessor, profile, wallet_signature)` removes
 one on the signature of the same key over
 `delete_agent_secret:v1:{agent_pubkey}:{len(accessor)}:{accessor}:{profile}:{caller}`;
-the deposit goes to the caller. Neither accepts a payment key.
+`{caller}` sends it and pays its gas. Neither accepts a payment key.
+
+The deposit a row holds is its owner's, the agent's account, whoever sends the
+transaction; the caller gets back only what it attached in that transaction
+above what the transaction needed:
+
+| Call | To the caller | To the agent's account |
+|---|---|---|
+| first store | attached − price | — |
+| store over a row holding less than its new price | attached − (price − held) | — |
+| store over a row holding its new price or more | attached | held − price |
+| delete | — | held |
+
+The row then holds exactly its price. When the caller is the agent's account
+the two amounts are one transfer.
 
 #### Reads
 

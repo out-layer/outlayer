@@ -859,7 +859,7 @@ impl Contract {
                 // storage deposit goes back to that same account. A refund claim
                 // answered first has already retired the secret: nothing to do.
                 if self.secrets_storage.get(&secret_key).is_some() {
-                    self.delete_secrets_internal(secret_key, &owner, &owner);
+                    self.delete_secrets_internal(secret_key);
                 } else {
                     log!("Payment key secret already gone: owner={}, nonce={}", owner, nonce);
                 }

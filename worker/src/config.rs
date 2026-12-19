@@ -51,10 +51,11 @@ pub struct Config {
     /// Hard cap on WASM execution time regardless of request (seconds)
     pub max_execution_seconds_cap: u64,
     /// The least linear memory a run is given, whatever `max_memory_mb` it
-    /// asked (MB). A guest that declared less and used more kept running
-    /// while the limit was not enforced, and keeps running under the floor.
+    /// asked (MB): a guest that declared less and uses more keeps running.
     pub wasm_memory_floor_mb: u32,
-    /// The most linear memory a run can be given (MB); wasm32's own bound.
+    /// The most linear memory a run can be given (MB), all its memories
+    /// together; with what its HTTP holds beside it, it has to fit the
+    /// worker's CVM (`executor::DEFAULT_MEMORY_CEILING_MB`).
     pub wasm_memory_ceiling_mb: u32,
     /// The stdout capacity (bytes); a write past it fails.
     pub max_output_bytes: usize,
@@ -375,7 +376,7 @@ impl Config {
             .context("WASM_MEMORY_CEILING_MB must be a valid number")?;
         anyhow::ensure!(
             wasm_memory_ceiling_mb <= crate::executor::MAX_MEMORY_CEILING_MB,
-            "WASM_MEMORY_CEILING_MB ({wasm_memory_ceiling_mb}) is above {}, all of a 32-bit memory",
+            "WASM_MEMORY_CEILING_MB ({wasm_memory_ceiling_mb}) is above {}, the most a run is given",
             crate::executor::MAX_MEMORY_CEILING_MB
         );
         anyhow::ensure!(

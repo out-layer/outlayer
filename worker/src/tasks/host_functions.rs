@@ -563,6 +563,14 @@ impl Ready {
             tracing::info!(task = %id, "a task is void: {why}");
             return Err(before(refused(wit::Reason::Void, format!("the task takes no answer: {why}"))));
         }
+        // What the answer supplies and the note are held to their bounds
+        // before anything is hashed or verified over them.
+        if supplied.as_ref().is_some_and(|sealed| sealed.len() > super::MAX_SUPPLIED_BYTES) {
+            return Err(before(refused(wit::Reason::AnswerInvalid, "what the answer supplies is over its bound")));
+        }
+        if note.as_ref().is_some_and(|sealed| sealed.len() > super::MAX_NOTE_BYTES) {
+            return Err(before(refused(wit::Reason::AnswerInvalid, "the note is over its bound")));
+        }
         // The owner's approval: over the sealed bytes as the page sent them,
         // verified before they are opened. A chain that gives no answer is a
         // refusal like any other here: the run did not act, the task fails,
@@ -593,9 +601,6 @@ impl Ready {
                 return Err(before(refused(wit::Reason::AnswerInvalid, "the task asks for something, and the answer supplies nothing")));
             }
             (envelope::Supplies::Text | envelope::Supplies::File, Some(sealed)) => {
-                if sealed.len() > super::MAX_SUPPLIED_BYTES {
-                    return Err(before(refused(wit::Reason::AnswerInvalid, "what the answer supplies is over its bound")));
-                }
                 let opened = self.keys(id).open_reply(Purpose::Answer, id, &sealed).map_err(|_| {
                     before(refused(wit::Reason::AnswerInvalid, "what the answer supplies does not open for this task"))
                 })?;
@@ -603,13 +608,10 @@ impl Ready {
             }
         };
         // The note the owner wrote beside their approval: text, within the
-        // bound and the characters of a long text, or the answer is refused.
+        // characters of a long text, or the answer is refused.
         let note = match note {
             None => None,
             Some(sealed) => {
-                if sealed.len() > super::MAX_NOTE_BYTES {
-                    return Err(before(refused(wit::Reason::AnswerInvalid, "the note is over its bound")));
-                }
                 let opened = self.keys(id).open_reply(Purpose::Note, id, &sealed).map_err(|_| {
                     before(refused(wit::Reason::AnswerInvalid, "the note does not open for this task"))
                 })?;

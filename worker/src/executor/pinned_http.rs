@@ -48,14 +48,15 @@ impl<T> Stream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'st
 
 /// Send `request` over a connection to the first of `addrs` that answers —
 /// all of them already checked, none resolved again — verifying TLS against
-/// `host`. `slot` is the run's permit for one open connection: it is held until
-/// the connection ends.
+/// `host`. `held` is what the connection keeps until it ends — the run's permit
+/// for one open connection and the share of the request's body — and is
+/// dropped with the request when no connection is made.
 pub(crate) async fn send_to(
     mut request: hyper::Request<WasiBody>,
     options: Option<RequestOptions>,
     host: &str,
     addrs: &[SocketAddr],
-    slot: tokio::sync::OwnedSemaphorePermit,
+    held: impl Send + 'static,
 ) -> Result<Sent, Error> {
     let use_tls = request.uri().scheme() == Some(&hyper::http::uri::Scheme::HTTPS);
     let connect_timeout = options.and_then(|o| o.connect_timeout).unwrap_or(DEFAULT_TIMEOUT);
@@ -104,8 +105,17 @@ pub(crate) async fn send_to(
         // Exact, not `max_buf_size`: a read fills the buffer's spare capacity,
         // which can exceed `max_buf_size` once the buffer has grown, so a
         // larger head would get through. An exact buffer never grows.
+        //
+        // Writes are queued (`writev`): hyper keeps each write of a body as it
+        // comes and writes them out in order, never copying one. Left to
+        // choose, hyper picks by what the IO reports; pinning the queued
+        // strategy keeps the worker's count of what a body holds
+        // (`guest_http::body_worst_bytes`) independent of that. The TLS
+        // layer's own outgoing buffer (rustls, about 64 KiB a connection) is
+        // apart from that count.
         hyper::client::conn::http1::Builder::new()
             .read_buf_exact_size(Some(MAX_RESPONSE_HEAD_BYTES))
+            .writev(true)
             .handshake(TokioIo::new(stream))
             .await
             .map_err(Error::from)
@@ -148,7 +158,7 @@ pub(crate) async fn send_to(
     .await?;
 
     let io = async move {
-        let _slot = slot;
+        let _held = held;
         let Some(conn) = conn.take() else { return Ok(()) };
         match conn.await {
             Ok(()) => Ok(()),

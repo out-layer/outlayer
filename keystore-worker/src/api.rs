@@ -4537,8 +4537,8 @@ fn access_binding(access: &crate::types::AccessCondition) -> Result<String, ApiE
 ///
 /// Rebuilding the seed here has a second effect worth keeping: it proves the
 /// secret was sealed to the seed the keystore will later rebuild when it
-/// decrypts. Sealing to the wrong one used to fail silently, at read time, long
-/// after the author had gone.
+/// decrypts, so a secret sealed to any other seed is refused here, while its
+/// author is still on the call.
 async fn wallet_sign_secret_store_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -4648,7 +4648,7 @@ async fn wallet_sign_secret_store_handler(
     tracing::info!(
         wallet_id = %req.wallet_id,
         target = %target.describe(),
-        payer = %req.payer,
+        payer = %req.payer.trim(),
         "Signed a secret store for an agent"
     );
 
@@ -4679,9 +4679,9 @@ async fn wallet_sign_secret_store_handler(
 ///      signature, and so is the payer. What comes back destroys one tuple when
 ///      sent by one account.
 ///
-/// The deposit returns to the submitter, which is the payer named here. That is
-/// the contract's rule, not this endpoint's, and it is why the author who
-/// staked the storage is the sensible account to name.
+/// The payer named here sends the transaction and pays its gas. The storage
+/// deposit the secret holds returns to the agent's account, whoever sends it:
+/// that is the contract's rule, not this endpoint's, so any payer may be named.
 async fn wallet_sign_secret_delete_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -4705,7 +4705,7 @@ async fn wallet_sign_secret_delete_handler(
     if req.payer.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "payer is required: the signature is bound to the account that will send the \
-             transaction, and the storage deposit comes back to it."
+             transaction. The storage deposit returns to the agent's account."
                 .to_string(),
         ));
     }
@@ -4738,7 +4738,7 @@ async fn wallet_sign_secret_delete_handler(
     tracing::info!(
         wallet_id = %req.wallet_id,
         target = %target.describe(),
-        payer = %req.payer,
+        payer = %req.payer.trim(),
         "Signed a secret delete for an agent"
     );
 

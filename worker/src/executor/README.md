@@ -17,7 +17,7 @@ executor/
 ├── pinned_http.rs   - guest HTTP connected to the address the SSRF filter checked
 ├── guest_clock.rs   - the monotonic clock: real time, sleeps that end with the run
 ├── run_stop.rs      - how a P2 run is stopped early (time limit, HTTP timeouts), and why
-└── sandbox.rs       - preopens and scratch directories, `RunFailed`
+└── sandbox.rs       - preopens and scratch directories, `RunFailed`, `await_run`
 ```
 
 ## The run
@@ -43,26 +43,55 @@ executor/
 - **Files**: no directory is preopened while `sandbox::GUEST_FILES_ALLOWED` is
   false; every file call answers an error
 - **Network**: no raw sockets (TCP, UDP and name lookup denied); outbound HTTP
-  only through `wasi:http`, the outbound allowlist and the egress audit. What a
-  guest makes the worker hold for its requests is bounded: all the request
-  bodies and response heads of one run together by its memory limit
-  (`guest_http::BudgetedBody`, `guest_http::take_head`), open connections by
-  16 a run, a response head by 64 KiB (`pinned_http::MAX_RESPONSE_HEAD_BYTES`),
-  a method by 32 bytes, an authority by 259, a header map by 32 KiB, the egress
-  log by 1,000 records; a host longer than a DNS name is refused. Every host
-  call (RPC, storage, wallet, VRF, tasks) waits no longer than the run has left
-- **Store** (`wasi_p2::STORE_LIMITS`): at most two linear memories, each held
-  to the run's memory limit; 16 tables of 20,000 elements; 16,384 host objects
-  alive at once; 128 core instances, and no core module with more than 10,000
-  globals or 200,000 functions (`check_core_modules`, before compiling); a
-  growth past a limit is refused (`memory.grow` returns -1), never trapped
+  only through `wasi:http`, the outbound allowlist and the egress audit; a
+  host whose addresses include one `net_guard::is_blocked_ip` blocks is
+  refused (internal IPv4 ranges, and in IPv6 loopback, ULA, link-local,
+  site-local, multicast, Teredo, NAT64 `64:ff9b::/32`, discard-only
+  `100::/64`, documentation `2001:db8::/32` and `3fff::/20`, and a 6to4,
+  IPv4-mapped, IPv4-compatible or IPv4-translated `::ffff:0:a.b.c.d` form of
+  a blocked IPv4 address)
+- **Connections**: at most 16 a run, its names' lookups among them: a
+  request takes its slot before its host is looked up, the lookup runs inside
+  the request's timeout and keeps the slot until the resolver answers, even
+  when the request is dropped, and the connection keeps it until it ends
+  (`guest_http::resolve_in_slot`)
+- **Response heads**: at most 64 KiB each (`pinned_http`: hyper's read buffer
+  is exactly that size, so a larger head is refused while it is parsed), and
+  the run's heads together held to its memory limit
+- **Fields** (a guest's own headers and trailers): at most 64 KiB each as the
+  crate counts them; a `from-list`, `set` or `append` past it traps the run.
+  A panic in a host call ends the run as a failure, not the worker
+  (`sandbox::await_run`)
+- **Request bodies**: each body takes a share of about 19.4 MiB of the run's
+  64 MiB budget for bodies and is granted 1 MiB a write while the shares of
+  the bodies alive fit it — three at once — and 4 KiB a write past it; a
+  share is held until the connection that sends the body ends (its response
+  read to the end or dropped). A body holds 17 writes before `handle`: 16
+  flushed writes go in without waiting. Past the budget, unsent bodies hold
+  at most 1,000 × 17 × 4 KiB (66.4 MiB) and connected ones 16 × 484 KiB
+  (7.6 MiB): the budget and under 75 MiB more, under 139 MiB whatever the
+  run's memory limit (`guest_http::OutgoingBodies`)
+- **Requests and hosts**: a method of at most 32 bytes, an authority of at
+  most 259; a host over 253 bytes is refused; the egress audit sends one
+  record per host and decision, up to 1,000, each with the number of
+  requests it stands for, and the count of requests past them. Every host
+  call (RPC, storage, wallet, VRF, tasks) waits no longer than the run has
+  left; an RPC answer is read up to 64 MiB
+- **Store** (`wasi_p2::STORE_LIMITS`): one linear memory, held to the run's
+  memory limit (a component composed of two with their own memories does not
+  instantiate; no shared memory compiles); 16 tables of 20,000 elements;
+  1,000 host objects alive at once; 128 core instances, and no core module
+  with more than 10,000 globals or 200,000 functions (`check_core_modules`,
+  before compiling); a growth past a limit is refused (`memory.grow` returns
+  -1), never trapped
 - **Instructions charged**: the count the run reports when it returns, panics
   (`unreachable`), exits or runs out of fuel. A run ended by any other wasm
-  trap (division by zero, out-of-bounds access, stack overflow), or that
-  fails during instantiation (after its `start` functions may have run), is
-  charged its whole instruction limit: compiled code writes its fuel back only at calls,
-  returns, `unreachable` and the out-of-fuel check, so the count it would
-  report is that of an earlier point
+  trap (division by zero, out-of-bounds access, stack overflow), by a panic
+  in a host call, or that fails during instantiation (after its `start`
+  functions may have run), is charged its whole instruction limit: compiled
+  code writes its fuel back only at calls, returns, `unreachable` and the
+  out-of-fuel check, and the runtime drops a failed run's store with its
+  fuel, so the count it would report is that of an earlier point or none
 - **Time limit**: at `max_execution_seconds` the run is cancelled
   (`run_stop`, a timer on its own OS thread): wasm traps at its next epoch
   check, a sleep or an HTTP wait ends. Two timed-out HTTP requests stop the
@@ -72,7 +101,9 @@ executor/
 JSON input on stdin, output from stdout (capacity `MAX_OUTPUT_BYTES`;
 a write past it fails), secrets as environment variables, fuel metering for
 instructions, and linear memory between `WASM_MEMORY_FLOOR_MB` and
-`WASM_MEMORY_CEILING_MB`.
+`WASM_MEMORY_CEILING_MB` (1024 MB both by default: every run is given 1024 MB,
+whatever it asked, so that the guest and what its HTTP holds beside it fit a
+2 GiB worker CVM).
 
 ## Dispatch
 
