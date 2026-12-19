@@ -499,17 +499,21 @@ Project developers earn stablecoins when users pay for execution.
 
 **NEAR pricing** (blockchain transactions):
 ```
-cost = base_fee + (instructions / 1M) × per_million_instructions_fee
+cost = base_fee + ⌊instructions / 1M⌋ × per_million_instructions_fee
      + time_ms × per_ms_fee + compile_time_ms × per_compile_ms_fee
 ```
 
 **USD pricing** (HTTPS API):
 ```
-cost = base_fee_usd + (instructions / 1M) × per_million_instructions_fee_usd
-     + execution_seconds × per_sec_fee_usd + compile_time_ms × per_compile_ms_fee_usd
+cost = base_fee_usd + ⌊instructions / 1M⌋ × per_million_instructions_fee_usd
+     + ⌊time_ms / 1000⌋ × per_sec_fee_usd
 ```
 
-`compile_time_ms` is reported only by a build; a run of a published wasm reports none.
+`compile_time_ms` is reported only by a build; a run of a published wasm reports none. The HTTPS
+path does not charge build time (`per_compile_ms_fee_usd` is stored, not applied), and a call
+refused before the guest ran costs nothing. `X-Compute-Limit` caps a call's instructions to
+`(limit − base_fee_usd − max_execution_seconds × per_sec_fee_usd) / per_million_instructions_fee_usd`
+million; under 10 million is refused as `compute_limit_too_low`.
 
 View current pricing: `get_pricing()` (NEAR tuple) or `get_pricing_full()` (PricingView with both).
 
