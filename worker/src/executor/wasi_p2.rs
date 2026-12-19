@@ -55,6 +55,9 @@ pub(crate) fn p2_engine_config() -> Config {
     config.async_support(true);        // Required for wasi-http
     config.consume_fuel(true);         // Instruction metering
     config.epoch_interruption(true);   // Allow interrupting host calls (wasi-http)
+    // No shared memories: a store's limiter is never asked about them
+    // (`sandbox::RunLimits`).
+    config.wasm_threads(false);
     config
 }
 use wasmtime_wasi::{DirPerms, FilePerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -153,7 +156,7 @@ struct HostState {
     egress_log: Arc<Mutex<EgressLog>>,
     /// The run's bounds (`sandbox::store_limits`), consulted by wasmtime on
     /// every growth of a memory or a table.
-    limits: wasmtime::StoreLimits,
+    limits: super::sandbox::RunLimits,
     /// When the run's time is up: an outbound request is never given more
     /// than what is left.
     run_deadline: std::time::Instant,
@@ -165,7 +168,7 @@ struct HostState {
     /// What is left of the bytes the run's response heads may hold in the
     /// worker: its memory limit, spent and never returned.
     http_head_bytes: Arc<std::sync::atomic::AtomicUsize>,
-    /// The run's outgoing bodies, held to its memory limit.
+    /// The run's outgoing bodies, held to [`OUTGOING_BODIES_BUDGET_BYTES`].
     http_bodies: Arc<OutgoingBodies>,
 }
 
@@ -177,9 +180,9 @@ struct HostState {
 /// writes in before `handle`, and the next one waits for it.
 const OUTGOING_BODY_BUFFER_CHUNKS: usize = 16;
 
-/// The largest write a body accepts while the run's bodies fit its memory
-/// limit: a client that writes as much as `check-write` permits sends a large
-/// upload in few writes.
+/// The largest write a body accepts while the run's bodies fit
+/// [`OUTGOING_BODIES_BUDGET_BYTES`]: a client that writes as much as
+/// `check-write` permits sends a large upload in few writes.
 const OUTGOING_BODY_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// The write a body made past the run's budget accepts. A client that writes
@@ -211,6 +214,13 @@ const fn body_worst_bytes(chunk: usize) -> usize {
 /// The share of the run's budget every body takes: the most a body granted
 /// the full write holds.
 const OUTGOING_BODY_WORST_BYTES: usize = body_worst_bytes(OUTGOING_BODY_CHUNK_BYTES);
+
+/// What a run's outgoing bodies granted the full write hold in the worker
+/// together: three such bodies at once. It is a fixed amount, not the run's
+/// memory limit: the bodies are held outside the guest's memory, beside it,
+/// and a worker machine is sized for the guest's memory and little more
+/// (`DEFAULT_MEMORY_CEILING_MB`).
+const OUTGOING_BODIES_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// The resources one run's table holds at once (wasmtime's default is
 /// 1,000,000): requests, bodies, streams, fields, pollables, descriptors.
@@ -270,11 +280,10 @@ fn run_http_ctx() -> WasiHttpCtx {
     ctx
 }
 
-/// A run's outgoing bodies against its budget: the run's memory limit as the
-/// run is given it, clamped to at least `WASM_MEMORY_FLOOR_MB`. A body's
-/// bytes are held in the worker, outside the guest's memory, from its first
-/// write until the connection that sends it ends: its response read to the end
-/// or dropped.
+/// A run's outgoing bodies against its budget,
+/// [`OUTGOING_BODIES_BUDGET_BYTES`]. A body's bytes are held in the worker,
+/// outside the guest's memory, from its first write until the connection that
+/// sends it ends: its response read to the end or dropped.
 ///
 /// Every body takes a share of [`OUTGOING_BODY_WORST_BYTES`] when the crate
 /// makes it: wasmtime-wasi-http 36.0.20 asks
@@ -306,12 +315,12 @@ fn run_http_ctx() -> WasiHttpCtx {
 /// `body_worst_bytes(OVER_BUDGET_CHUNK_BYTES)` (16 × 484 KiB, 7.6 MiB), plus
 /// [`MAX_LIVE_RESOURCES`] × ([`OUTGOING_BODY_BUFFER_CHUNKS`] + 1) ×
 /// [`OVER_BUDGET_CHUNK_BYTES`] (1,000 × 17 × 4 KiB, 66.4 MiB): the budget and
-/// under 75 MiB. Headers and trailers are held apart from the bodies (see
-/// [`MAX_FIELDS_BYTES`]).
+/// under 75 MiB, under 139 MiB in all. Headers and trailers are held apart
+/// from the bodies (see [`MAX_FIELDS_BYTES`]).
 struct OutgoingBodies {
     /// The shares of the bodies made and not given back.
     reserved: std::sync::atomic::AtomicUsize,
-    /// The run's memory limit.
+    /// [`OUTGOING_BODIES_BUDGET_BYTES`], or a test's own.
     budget: usize,
 }
 
@@ -1008,7 +1017,7 @@ pub async fn execute(
         run_deadline: std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs),
         http_connections: Arc::new(tokio::sync::Semaphore::new(MAX_OPEN_CONNECTIONS)),
         http_head_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(limits.max_memory_mb as usize * 1024 * 1024)),
-        http_bodies: OutgoingBodies::new(limits.max_memory_mb as usize * 1024 * 1024),
+        http_bodies: OutgoingBodies::new(OUTGOING_BODIES_BUDGET_BYTES),
     };
 
     // Create store with the run's bounds, the fuel limit and the epoch deadline
@@ -1470,9 +1479,20 @@ mod outgoing_body_budget_tests {
     use wasmtime_wasi_http::body::{HostOutgoingBody, StreamContext};
 
     use super::{
-        run_table, BodyReservation, OutgoingBodies, MAX_LIVE_RESOURCES, OUTGOING_BODY_BUFFER_CHUNKS,
-        OUTGOING_BODY_CHUNK_BYTES, OUTGOING_BODY_WORST_BYTES, OVER_BUDGET_CHUNK_BYTES,
+        run_table, BodyReservation, OutgoingBodies, MAX_LIVE_RESOURCES, OUTGOING_BODIES_BUDGET_BYTES,
+        OUTGOING_BODY_BUFFER_CHUNKS, OUTGOING_BODY_CHUNK_BYTES, OUTGOING_BODY_WORST_BYTES, OVER_BUDGET_CHUNK_BYTES,
     };
+
+    /// A run's budget grants three bodies the full write, whatever its memory
+    /// limit; a fourth alive at once is made past it.
+    #[test]
+    fn a_runs_budget_is_three_full_bodies() {
+        let bodies = OutgoingBodies::new(OUTGOING_BODIES_BUDGET_BYTES);
+        for i in 0..3 {
+            assert_eq!(bodies.open(), OUTGOING_BODY_CHUNK_BYTES, "body {i}");
+        }
+        assert_eq!(bodies.open(), OVER_BUDGET_CHUNK_BYTES, "the fourth body");
+    }
 
     /// A body as the crate makes it for `[method]outgoing-request.body`: the
     /// hooks asked, then `HostOutgoingBody::new` with what they answered.

@@ -167,11 +167,14 @@ Guests have no raw sockets: both WASI contexts deny TCP, UDP and name lookup
 (`src/executor/wasi_p1.rs`, `wasi_p2.rs`); the only network path is
 `wasi:http`, which runs through the outbound allowlist and the egress audit.
 What a run's response heads and outgoing bodies hold in the worker is counted
-against two budgets, one for the heads and one for the bodies, each equal to
-the run's memory limit (`max_memory_mb` clamped to `WASM_MEMORY_FLOOR_MB` and
-`WASM_MEMORY_CEILING_MB`). Beside the guest's own memory, up to that limit, a
-run's heads and bodies therefore hold up to twice the limit in the worker,
-plus under 75 MiB of body writes past the bodies' budget; the per-run limits
+against two budgets: the heads' is the run's memory limit (`max_memory_mb`
+clamped to `WASM_MEMORY_FLOOR_MB` and `WASM_MEMORY_CEILING_MB`); the bodies'
+is a fixed 64 MiB, plus under 75 MiB of body writes past it, so a
+run's bodies hold under 139 MiB in the worker whatever its memory limit. A
+worker machine needs the guest's memory limit plus that, the fields a run
+holds (under about 166 MiB) and the worker itself: the defaults (1024 MB a
+run) fit the 2 GiB CVM `40-deploy-worker.sh` deploys, and a larger ceiling
+needs a larger CVM; the per-run limits
 on connections, headers, bodies and resources are in
 [src/executor/README.md](src/executor/README.md).
 
@@ -310,7 +313,7 @@ DEFAULT_MAX_MEMORY_MB=128
 DEFAULT_MAX_EXECUTION_SECONDS=60
 MAX_EXECUTION_SECONDS_CAP=180         # the most a request may ask for
 WASM_MEMORY_FLOOR_MB=1024             # the least linear memory a run is given, whatever max_memory_mb it asked; a growth past the bound is refused (memory.grow answers -1)
-WASM_MEMORY_CEILING_MB=4096           # the most (wasm32's own bound)
+WASM_MEMORY_CEILING_MB=1024           # the most; the guest's memory and what its HTTP holds in the worker fit a 2 GiB CVM
 MAX_OUTPUT_BYTES=10485760             # 10 MiB — the stdout capacity; a write past it fails
 WASM_CACHE_MAX_SIZE_MB=100            # local wasm cache; 0 disables it
 ```

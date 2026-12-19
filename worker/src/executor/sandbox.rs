@@ -11,8 +11,8 @@
 //! reaches the next job, and no guest sees the worker's own files: the wasm
 //! cache and anything else under `/tmp` stay outside it.
 //!
-//! [`store_limits`] is what a run's store holds it to: its linear memory and
-//! its tables.
+//! [`store_limits`] is what a run's store holds it to: its linear memories and
+//! its tables, each kind in all.
 //!
 //! The epoch ticker advances the engine's epoch once a second for the run's
 //! deadline. The engine is shared by every run, so a ticker left behind
@@ -116,23 +116,59 @@ impl Drop for Ticker {
     }
 }
 
-/// The bounds a run's store holds it to: each linear memory at `memory_mb`,
-/// each table at a million elements (Rust guests declare their tables fixed
-/// and never grow them; a hand-built module could otherwise grow a table into
-/// host memory past the linear-memory bound). A growth past either is REFUSED the way
-/// the wasm spec has it — `memory.grow` answers -1 — and the guest's allocator
-/// fails in its own words; a module whose declared minimum is past the bound
-/// does not instantiate.
+/// The table elements a run's tables hold together: Rust guests declare their
+/// tables fixed and never grow them; a hand-built module could otherwise grow
+/// tables into host memory past the linear-memory bound.
+pub const RUN_TABLE_ELEMENTS: usize = 1_000_000;
+
+/// The bounds a run's store holds it to, over every memory and every table of
+/// the run together: its linear memories at `memory_mb` in all, its tables at
+/// [`RUN_TABLE_ELEMENTS`] in all. A module may declare several memories and
+/// tables, and a component instantiates several core modules; a bound on each
+/// one would multiply by their number. A memory is counted from its creation
+/// (its declared minimum) and every growth; nothing is given back before the
+/// store ends. A growth past the bound is REFUSED the way the wasm spec has it
+/// — `memory.grow` answers -1 — and the guest's allocator fails in its own
+/// words; a module whose declared minimums are past it does not instantiate.
+/// Shared memories never reach a limiter: the engines are built without the
+/// threads proposal (`wasi_p1`, `wasi_p2`), so a module that declares one
+/// does not compile.
 ///
 /// Refused, not trapped: wasmtime's `trap_on_grow_failure` raises the trap
 /// inside the `memory.grow` libcall, before the run's fuel is written back,
 /// and the run would report no instructions at all — a guest could end every
 /// costly run on one oversized growth and be charged nothing for the work.
-pub fn store_limits(memory_mb: u32) -> wasmtime::StoreLimits {
-    wasmtime::StoreLimitsBuilder::new()
-        .memory_size(memory_mb as usize * 1024 * 1024)
-        .table_elements(1_000_000)
-        .build()
+pub struct RunLimits {
+    memory_left: usize,
+    table_elements_left: usize,
+}
+
+pub fn store_limits(memory_mb: u32) -> RunLimits {
+    RunLimits { memory_left: memory_mb as usize * 1024 * 1024, table_elements_left: RUN_TABLE_ELEMENTS }
+}
+
+/// Takes `desired - current` from `left` when the growth is possible at all
+/// (within `maximum`) and fits it; nothing when it is refused.
+fn take(left: &mut usize, current: usize, desired: usize, maximum: Option<usize>) -> bool {
+    if maximum.is_some_and(|max| desired > max) {
+        return false;
+    }
+    let grow = desired.saturating_sub(current);
+    if grow > *left {
+        return false;
+    }
+    *left -= grow;
+    true
+}
+
+impl wasmtime::ResourceLimiter for RunLimits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> anyhow::Result<bool> {
+        Ok(take(&mut self.memory_left, current, desired, maximum))
+    }
+
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> anyhow::Result<bool> {
+        Ok(take(&mut self.table_elements_left, current, desired, maximum))
+    }
 }
 
 /// How a guest run's future ended under [`await_run`].

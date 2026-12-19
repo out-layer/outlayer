@@ -146,7 +146,8 @@ the guest's JSON for `Json`, a string for `Text`, base64 for `Bytes`, and
 
 **Limits.** `get_max_limits` answers `[max_instructions, max_execution_seconds, max_compilation_seconds]`
 = `[500000000000, 180, 300]`; `max_memory_mb` is capped at 4096 (wasm32's
-bound). A request above a cap is refused at the door.
+bound), and the worker gives every run 1024 MB whatever it asks. A request
+above a cap is refused at the door.
 
 **What a run is charged.** A success pays
 `base_fee + instructions/1e6 × per_million_instructions_fee + time_ms × per_ms_fee`,

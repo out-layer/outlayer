@@ -45,6 +45,9 @@ fn get_p1_engine() -> &'static Engine {
         config.async_support(true);        // Async execution
         config.consume_fuel(true);         // Instruction metering
         config.epoch_interruption(true);   // Allow interrupting host calls
+        // No shared memories: a store's limiter is never asked about them
+        // (`sandbox::RunLimits`).
+        config.wasm_threads(false);
         tracing::info!("⚡ Initialized global WASM engine for P1 (core modules)");
         Engine::new(&config).expect("Failed to create P1 WASM engine")
     })
@@ -272,7 +275,7 @@ pub async fn execute(
 /// What a P1 store carries: the WASI context and the run's bounds.
 struct P1Data {
     wasi: WasiP1Ctx,
-    limits: wasmtime::StoreLimits,
+    limits: super::sandbox::RunLimits,
 }
 
 /// The first 200 characters of the input, for an error that quotes it — cut

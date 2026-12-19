@@ -223,11 +223,18 @@ impl RunWithKeys<'_> {
 }
 
 /// The least memory a run is given, whatever it asked for: a guest that
-/// declared the contract's default of 128 MB and used more kept running while
-/// the limit was not enforced, and keeps running under it.
+/// declared the contract's default of 128 MB and uses more keeps running.
 pub const DEFAULT_MEMORY_FLOOR_MB: u32 = 1024;
-/// The most memory a run can be given: wasm32's own bound.
-pub const DEFAULT_MEMORY_CEILING_MB: u32 = 4096;
+/// The most memory a run is given, whatever it asked for, all its memories
+/// together (`sandbox::RunLimits`). A worker CVM has 2 GiB
+/// (`deploy/self-hosted-tdx/40-deploy-worker.sh`): the guest's memory and what
+/// the run holds in the worker beside it — its HTTP (`wasi_p2`: bodies under
+/// 139 MiB, fields under about 166 MiB), an RPC answer being parsed (its body
+/// up to 64 MiB, more as a JSON value), a task store answer (up to 32 MiB),
+/// its stdout (10 MiB) and its compiled code — the worker itself and the
+/// kernel have to fit it. A run given more could take the machine's memory,
+/// and the kernel would end the worker with every run in it.
+pub const DEFAULT_MEMORY_CEILING_MB: u32 = 1024;
 /// The stdout capacity: a write past it fails. Set at what the coordinator
 /// accepts of a worker's answer (10 MiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
@@ -354,10 +361,9 @@ impl Executor {
         keys: RunKeys,
     ) -> Result<ExecutionResult> {
         // The memory the run is actually given: what it asked, held between
-        // the worker's floor and ceiling. The floor exists because the limit
-        // was not enforced before: a guest that declared the contract's
-        // default of 128 MB and used more kept running, and keeps running.
-        // The ceiling is wasm32's own bound.
+        // the worker's floor and ceiling (`DEFAULT_MEMORY_FLOOR_MB`,
+        // `DEFAULT_MEMORY_CEILING_MB`), for all its memories together
+        // (`sandbox::RunLimits`).
         let effective = ResourceLimits {
             max_memory_mb: limits.max_memory_mb.clamp(self.memory_floor_mb, self.memory_ceiling_mb),
             ..limits.clone()
@@ -907,6 +913,50 @@ mod tests {
             other => panic!("expected one byte of output, got {other:?}"),
         }
         assert!(result.instructions > 8_000_000, "the burn is billed: {}", result.instructions);
+    }
+
+    /// Two memories share the run's one bound: the first grows to 10 MiB, the
+    /// second gets only the 6 MiB left of 16. A bound on each memory would
+    /// let it reach 16 MiB again.
+    #[tokio::test]
+    async fn the_memories_of_a_run_share_its_bound() {
+        let two = r#"(module
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory $a (export "memory") 1)
+            (memory $b 0)
+            (func (export "_start")
+                (drop (memory.grow $a (i32.const 159)))
+                (loop $again
+                    (br_if $again (i32.ne (memory.grow $b (i32.const 16)) (i32.const -1))))
+                ;; iovec at 0: buf = 8, len = 1; the byte at 8 is $b's size in MiB
+                (i32.store $a (i32.const 0) (i32.const 8))
+                (i32.store $a (i32.const 4) (i32.const 1))
+                (i32.store8 $a (i32.const 8) (i32.shr_u (memory.size $b) (i32.const 4)))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)))))"#;
+        let executor = Executor::new(1_000_000_000, false).with_run_limits(16, 64, 1024 * 1024);
+        let result = run_p1(two, &executor, 16).await;
+        assert!(result.success, "{:?}", result.error);
+        match result.output {
+            Some(ExecutionOutput::Bytes(bytes)) => assert_eq!(bytes, vec![6], "the second memory got what the first left"),
+            other => panic!("expected one byte of output, got {other:?}"),
+        }
+    }
+
+    /// A shared memory is outside every store limiter, so a module that
+    /// declares one is not run; its twin with the same memory unshared runs.
+    #[tokio::test]
+    async fn a_module_with_a_shared_memory_is_not_run() {
+        async fn runs(wat: &str) -> bool {
+            let executor = Executor::new(1_000_000_000, false).with_run_limits(16, 64, 1024 * 1024);
+            let bytes = wat::parse_str(wat).expect("the test module assembles");
+            let limits = ResourceLimits { max_instructions: 1_000_000, max_memory_mb: 16, max_execution_seconds: 5 };
+            executor
+                .execute(&bytes, None, b"", &limits, None, Some("wasm32-wasip1"), &ResponseFormat::Bytes, None, None, None, None)
+                .await
+                .is_ok_and(|result| result.success)
+        }
+        assert!(runs(r#"(module (memory (export "memory") 1 65536) (func (export "_start")))"#).await, "the unshared twin runs");
+        assert!(!runs(r#"(module (memory (export "memory") 1 65536 shared) (func (export "_start")))"#).await, "a shared memory ran");
     }
 
     /// Below the floor the request's figure is not what is enforced: a guest

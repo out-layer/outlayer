@@ -79,7 +79,7 @@ and the worker:
 |---|---|---|
 | `max_instructions` | 1 billion | 500 billion |
 | `max_execution_seconds` | 60 | 180 (the worker never times a run below 5 s) |
-| `max_memory_mb` | 128 | 4096 — by default the worker gives every run at least 1024 MB whatever it asks |
+| `max_memory_mb` | 128 | 4096 — the worker gives every run 1024 MB whatever it asks, for all its memories together; a growth past it is refused |
 | stdout | — | 10 MiB; a write past it fails |
 
 A run that hits its time limit fails, and so does a run in which two HTTP
@@ -543,11 +543,12 @@ at the limit made of headers of a few bytes takes about 170 KiB of the
 worker's heap.
 
 A request body takes up to 1 MiB a write while the run's bodies not yet sent
-or still sending, counted at about 19.4 MiB each, fit its memory limit; a
-body made past that takes 4 KiB a write. A body's count is held until its
+or still sending, counted at about 19.4 MiB each, fit the run's 64 MiB
+budget for bodies — three such bodies at once; a body made past that takes
+4 KiB a write. A body's count is held until its
 connection ends: its response read to the end or dropped. Before
 `outgoing-handler.handle` a body holds 17 writes — up to 17 MiB, or 68 KiB
-past the limit — and a write past them waits for `handle`. A
+past the budget — and a write past them waits for `handle`. A
 `blocking-write-and-flush` (or `blocking-flush`) returns only once a write
 fits again, so 16 flushed writes go in before `handle` and the 17th waits. A
 client whose write waits for room before it calls `handle` blocks until the

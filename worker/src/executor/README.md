@@ -51,16 +51,16 @@ executor/
   call runs, the crate copies the guest's whole argument and builds the map
   before counting, a transient peak several times the guest's list
 - **Request bodies**: each body takes a share of about 19.4 MiB of the run's
-  memory limit and is granted 1 MiB a write while the shares of the bodies
-  alive fit it, 4 KiB a write past it; a share is held until the connection
-  that sends the body ends (its response read to the end or dropped). A body
-  holds 17 writes before `handle`: 16 flushed writes go in without waiting.
+  64 MiB budget for bodies and is granted 1 MiB a write while the shares of
+  the bodies alive fit it — three at once — and 4 KiB a write past it; a
+  share is held until the connection that sends the body ends (its response
+  read to the end or dropped). A body holds 17 writes before `handle`: 16
+  flushed writes go in without waiting.
   Past the budget, unsent bodies hold at most 1,000 × 17 × 4 KiB (66.4 MiB)
-  and connected ones 16 × 484 KiB (7.6 MiB): the memory limit and under
-  75 MiB more. The heads' budget and the bodies' budget are each the run's
-  memory limit (`max_memory_mb` clamped), counted separately: beside the
-  guest's own memory, up to that limit, a run's heads and bodies hold up to
-  twice the limit in the worker, plus under 75 MiB
+  and connected ones 16 × 484 KiB (7.6 MiB): the budget and under 75 MiB
+  more, under 139 MiB whatever the run's memory limit. The heads' budget is
+  the run's memory limit (`max_memory_mb` clamped), counted apart from the
+  bodies'.
 - **Resources and hosts**: at most 1,000 live resources a run; a host over
   253 bytes is refused; the egress audit sends one record per host and
   decision, up to 1,000, each with the number of requests it stands for, and
@@ -75,7 +75,9 @@ executor/
 Both: JSON input on stdin, output from stdout (capacity `MAX_OUTPUT_BYTES`;
 a write past it fails), secrets as environment variables, fuel metering for
 instructions, the epoch ticker for the time limit, and linear memory between
-`WASM_MEMORY_FLOOR_MB` and `WASM_MEMORY_CEILING_MB`. The run is instantiation
+`WASM_MEMORY_FLOOR_MB` and `WASM_MEMORY_CEILING_MB` (1024 MB both by default:
+every run is given 1024 MB, whatever it asked, so that the guest and what its
+HTTP holds beside it fit a 2 GiB worker CVM). The run is instantiation
 and the entry point together: a start function is metered, timed and billed
 like `_start` or `run`, and a trap or timeout in it is charged the same. A
 panic in a host call is caught where the run is awaited

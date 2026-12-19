@@ -3230,12 +3230,19 @@ async fn handle_execute_job(
         }
     };
 
+    // The guest is told the memory it is given, held between the worker's
+    // floor and ceiling as `Executor::execute` holds it, not the figure asked.
+    let given_limits = api_client::ResourceLimits {
+        max_memory_mb: resource_limits.max_memory_mb.clamp(config.wasm_memory_floor_mb, config.wasm_memory_ceiling_mb),
+        ..resource_limits.clone()
+    };
+
     // Merge environment variables
     let mut env_vars = merge_env_vars(
         user_secrets,
         &secrets_rows,
         context,
-        resource_limits,
+        &given_limits,
         request_id,
         user_account_id,
         near_payment_yocto,
