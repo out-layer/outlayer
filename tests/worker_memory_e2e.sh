@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 #
-# A run's linear memory is bounded by its max_memory_mb, never below the
-# worker's floor (WASM_MEMORY_FLOOR_MB, 1024) and never above 4096; growth past
-# the bound is refused, not trapped, and the work is billed. A failed run pays
+# A run's linear memory is bounded by the worker: every run is given 1024 MB
+# whatever its max_memory_mb (WASM_MEMORY_FLOOR_MB = WASM_MEMORY_CEILING_MB =
+# 1024); growth past the bound is refused, not trapped, and the work is billed. A failed run pays
 # the success formula on what the worker reports. Against the DEPLOYED worker
 # and contract, through tests/mem-probe (wasm32-wasip2) from a FastFS URL.
 #
 #   W1  max_memory_mb 128, grows to 900 MiB   → succeeds, reached=900 (the floor)
 #   W2  max_memory_mb 128, grows to 2000 MiB  → succeeds, reached=1024 (refused at the floor)
-#   W3  max_memory_mb 2048, grows to 3000 MiB → succeeds, reached=2048 (refused at the request)
+#   W3  max_memory_mb 2048, grows to 3000 MiB → succeeds, reached=1024 (refused at the ceiling)
 #   W4  W1–W3 report their instructions and are charged the formula on them
 #   C1  max_memory_mb 4097 → refused at admission, naming the hard limit
-#   C2  max_memory_mb 4096 → admitted and runs
+#   C2  max_memory_mb 4096 → admitted by the contract and runs (given 1024)
 #   C3  W2 then exit 1    → fails; charged base + instructions + time, the rest
 #       refunded in the admission tx's receipts
 #
@@ -171,9 +171,9 @@ log "W2 max_memory_mb 128, grows to 2000 MiB — refused at the floor"
 run 128 2000
 [[ -n "$ADMIT_ERR" ]] && fail "W2 not admitted: $ADMIT_ERR" || { expect_reached W2 1024; check_billing W2; }
 
-log "W3 max_memory_mb 2048, grows to 3000 MiB — refused at the request"
+log "W3 max_memory_mb 2048, grows to 3000 MiB — refused at the ceiling"
 run 2048 3000
-[[ -n "$ADMIT_ERR" ]] && fail "W3 not admitted: $ADMIT_ERR" || { expect_reached W3 2048; check_billing W3; }
+[[ -n "$ADMIT_ERR" ]] && fail "W3 not admitted: $ADMIT_ERR" || { expect_reached W3 1024; check_billing W3; }
 
 # ── C: the contract ──────────────────────────────────────────────────────────
 
