@@ -76,7 +76,7 @@ anyhow::bail!("Feature X is not supported. Please use Y instead.");
 
 ## Project Overview
 
-**NEAR OutLayer** - verifiable compute and custody for AI agents, on NEAR. An agent gets a TEE-held multi-chain wallet under an owner-set policy, plus priced connectors (named operations) that execute in the same Intel TDX enclave. The compute layer is also callable directly from a NEAR contract (yield/resume) or over HTTPS.
+**NEAR OutLayer** - verifiable compute and custody for AI agents, on NEAR. An agent gets a TEE-held multi-chain wallet under an owner-set policy, plus priced connectors (named operations) that execute in the same Intel TDX enclave. That default wallet is TEE custody; OutLayer also has non-custodial schemes, where it cannot move the funds alone: on-chain custody (a wallet contract under two signatures, the enclave's key one of two), account binding (the funds stay on the user's own account) and the owner as approver, set side by side in [docs/NON_CUSTODIAL.md](docs/NON_CUSTODIAL.md#non-custodial-schemes). The compute layer is also callable directly from a NEAR contract (yield/resume) or over HTTPS.
 
 ## Components
 | Component | Port | Description |

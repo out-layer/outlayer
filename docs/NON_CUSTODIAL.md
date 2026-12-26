@@ -2,6 +2,23 @@
 
 Who holds the keys, and who can move the money.
 
+## Non-custodial schemes
+
+OutLayer has several non-custodial schemes, and an owner chooses one per
+wallet. In each of them OutLayer cannot move the funds alone; they differ in
+what that rests on and in what enforces it.
+
+| Scheme | Why OutLayer cannot move the funds alone | Enforced by |
+|---|---|---|
+| **On-chain custody** ([ON_CHAIN_CUSTODY.md](ON_CHAIN_CUSTODY.md)) | The main balance lies in a wallet contract that executes a request only under two signatures: the agent's own key, made from the owner's signature and kept on the agent's machine, and a key in the enclave. The enclave's key is one of two | the chain. It holds against a compromised enclave, a hostile build and the governance keys of [section 11](#governance-at-this-stage) |
+| **Bound personal account** ([section 6](#6-the-four-configurations)) | The funds stay on the user's own NEAR account, under the user's own keys. The agent holds a scoped extension, and one transaction of the user ends it | the chain, for the user's keys and for ending the extension; the enclave, for what the extension may do until then |
+| **The owner as approver** ([section 5](#5-making-the-owners-signature-mandatory)) | Every fund-moving operation waits for the owner's NEP-413 signature, made with a key OutLayer does not hold | the enclave, exactly; the governance keys of [section 11](#governance-at-this-stage) sit above it |
+
+The wallet an agent gets when it registers is TEE custody: its key exists
+only inside the enclave, which signs within the owner's policy, and a wallet
+with no policy is unrestricted. A wallet with a registered owner also has an
+exit: the owner leaves with the keys ([section 8](#8-leaving-outlayer)).
+
 ## The test
 
 Two questions decide whether a party is a custodian of someone else's funds:
