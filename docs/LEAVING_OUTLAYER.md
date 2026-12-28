@@ -100,7 +100,7 @@ information.
 
 ```bash
 # 0. Build the tool (once).
-cd scripts/customer-recovery && cargo build --release && cd -
+cd scripts/customer-recovery && cargo build --release --locked && cd -
 BIN=./scripts/customer-recovery/target/release/customer-recovery
 
 # 1. Start the on-chain exit (parent signs; `outlayer login mainnet` as the parent first).

@@ -29,13 +29,13 @@ use shared_tee_helpers::{
     custody_core::{
         admit::{admit, Admitted, Fault, Observed},
         agent_request::{NotSigned, SignedAgentRequest, OPERATION_METHOD, OPERATION_PATH},
-        halves::{sign_half, Half, Role},
+        halves::{sign_tee_half, Half},
         keys::{key_hash, public_key, tee_key_seed, Key, PUBLIC_KEY_LEN},
         refusal,
         standard::{KeyRoot, WalletStandard},
         statement::Statement,
         message::RequestMessage,
-        moves::{build, Context, Move},
+        moves::{build, Chain, Context, Move},
         TIMEOUT_SECS,
     },
     custody_op::move_for,
@@ -115,6 +115,16 @@ async fn owner_scope(
 /// message to sign passed in, or a request of another shape is what would let
 /// someone add an extension to the wallet contract and move its funds past
 /// both signatures.
+///
+/// What it returns is a full ML-DSA key, which can sign any bytes with its
+/// own methods. The library's `sign_tee_half` takes a `Built`, which `build`
+/// holds to one promise to another account, never the wallet contract
+/// itself, with account ids, method and gas within their rules and a
+/// transfer of an amount that is not zero. No type holds the `Built` to the
+/// operation the policy judged, or the key to `sign_tee_half`: both are what
+/// this file's code does, in `prepare_handler`. The test named above matches
+/// names in the source and catches an accidental second use of the key; an
+/// edit made to get past it is not stopped by it.
 async fn tee_key(state: &AppState, customer: &Customer, wallet_id: &str) -> Result<Key, ApiError> {
     let seed = state
         .keystore
@@ -131,13 +141,13 @@ async fn tee_key_hash(state: &AppState, customer: &Customer, wallet_id: &str) ->
     Ok(key_hash(&public_key(&tee_key(state, customer, wallet_id).await?)))
 }
 
-/// `mainnet` or `testnet`, by the contract this keystore serves.
-fn chain_id(state: &AppState) -> Result<&'static str, ApiError> {
+/// The chain, by the contract this keystore serves.
+fn chain(state: &AppState) -> Result<Chain, ApiError> {
     let contract = near_client(state)?.contract_id().as_str();
     if contract.ends_with(".near") {
-        Ok("mainnet")
+        Ok(Chain::Mainnet)
     } else if contract.ends_with(".testnet") {
-        Ok("testnet")
+        Ok(Chain::Testnet)
     } else {
         Err(ApiError::InternalError(format!(
             "the chain of `{contract}` is not known, so no request can be built for it"
@@ -625,14 +635,14 @@ async fn prepare_handler(
             "A wallet contract does not make this call: it is to the keystore DAO contract".to_string(),
         ));
     }
-    let chain_id = chain_id(&state)?;
-    if chain_id != "mainnet" && matches!(mv, Move::IntentsTransfer { .. } | Move::IntentsWithdraw { .. }) {
+    let chain = chain(&state)?;
+    if chain != Chain::Mainnet && matches!(mv, Move::IntentsTransfer { .. } | Move::IntentsWithdraw { .. }) {
         return Err(ApiError::BadRequest("NEAR Intents is on mainnet only".to_string()));
     }
-    let message = build(
+    let built = build(
         &mv,
         &Context {
-            chain_id: chain_id.to_string(),
+            chain,
             wallet_contract: wallet_contract.to_string(),
             intents_contract: INTENTS_CONTRACT.to_string(),
             nonce: req.nonce,
@@ -698,21 +708,35 @@ async fn prepare_handler(
         }
     }
 
-    // The policy passed. The one signature of the TEE's key: over `message`, which `build` made
-    // from the move above and which can only be one promise to another account
-    // with one function call or transfer (custody-core `message`). The
-    // request a caller would like signed is never taken in its place.
+    // The policy passed. The one signature of the TEE's key: over `built`.
+    // The library signs the TEE's half over a `Built` only, and only `build`
+    // makes one (custody-core `moves::build`), which guarantees this much:
+    // one promise to another account, never to the wallet contract itself;
+    // account ids, and a call's method and gas, within their rules; a
+    // transfer of an amount that is not zero. It does not check a call's
+    // deposit, the chain, the nonce or the time.
+    // That `built` is the operation the policy judged is this function's
+    // code, not the type: `mv` is `move_for` of the operation the agent
+    // signed and of `req.deposit_address`, `built` is `build` of `mv`, and
+    // the policy above was asked about that operation. For a transfer, a
+    // call, a withdrawal and a transfer inside NEAR Intents, `move_for`
+    // refuses a deposit address, and every field of the move is read from
+    // the agent's signed operation. For a swap and a cross-chain withdrawal the token and
+    // the amount are the agent's, and the receiver is `req.deposit_address`:
+    // the coordinator sends it, the agent's signature does not cover it, and
+    // the policy, which is asked about the operation, does not see it. No
+    // request message is taken from a caller in place of `built`.
     // The key signs here, after every check has passed, and is dropped with
     // this function.
     let tee = tee_key(&state, &customer, &req.wallet_id).await?;
     let mut rnd = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
-    let tee_half = sign_half(Role::Tee, &tee, &message, &rnd);
+    let tee_half = sign_tee_half(&tee, &built, &rnd);
 
     Ok(Json(PrepareResponse {
         request_hash,
         tee_half,
-        message,
+        message: built.into_message(),
     }))
 }
 
@@ -774,7 +798,7 @@ async fn relay_handler(
     let tee = tee_key_hash(&state, &customer, &req.wallet_id).await?;
     let (wallet_contract, admitted) = load_admitted(&state, &req.wallet_contract, &tee).await?;
 
-    if req.message.signer_id != wallet_contract.as_str() || req.message.chain_id != chain_id(&state)? {
+    if req.message.signer_id != wallet_contract.as_str() || req.message.chain_id != chain(&state)?.as_str() {
         return Err(ApiError::BadRequest(
             "the request is for another wallet contract or another chain".to_string(),
         ));

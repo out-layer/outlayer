@@ -14,9 +14,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 use zeroize::Zeroizing;
 use custody_core::{
-    halves::{proof, sign_half, KeyHashPair, Role, PROOF_LEN},
+    halves::{proof, sign_agent_half, sign_tee_half, KeyHashPair, PROOF_LEN},
     keys::{agent_key, agent_key_message, public_key, tee_key, Key, AGENT_KEY_NONCE, AGENT_KEY_RECIPIENT},
-    moves::{build, Context as MoveContext, Move},
+    moves::{build, Chain, Context as MoveContext, Move},
     standard::WalletStandard,
 };
 
@@ -204,9 +204,7 @@ struct Request {
 /// randomness of the two signatures, a half each.
 fn request(flags: &Flags, agent: &Key, tee: &Key, now_ns: u64, rnd: &[u8; 64]) -> Result<Request> {
     let network = flags.need("--network")?;
-    if !matches!(network, "mainnet" | "testnet") {
-        bail!("--network is mainnet or testnet");
-    }
+    let chain = Chain::parse(network).ok_or_else(|| anyhow!("--network is mainnet or testnet"))?;
     let contract = flags.need("--contract")?;
     // The pair the contract answers: a master or a signature that is not the
     // one it was set up with makes another pair, and a request under it moves
@@ -221,7 +219,7 @@ fn request(flags: &Flags, agent: &Key, tee: &Key, now_ns: u64, rnd: &[u8; 64]) -
         );
     }
     let the_move = the_move(flags)?;
-    if network == "testnet" && matches!(the_move, Move::IntentsTransfer { .. } | Move::IntentsWithdraw { .. }) {
+    if chain == Chain::Testnet && matches!(the_move, Move::IntentsTransfer { .. } | Move::IntentsWithdraw { .. }) {
         bail!("NEAR Intents is not on testnet: a wallet contract there holds no Intents balance to move");
     }
     let nonce = match flags.get("--nonce") {
@@ -229,10 +227,10 @@ fn request(flags: &Flags, agent: &Key, tee: &Key, now_ns: u64, rnd: &[u8; 64]) -
         // any number the contract has not seen within its timeout: the second it is made in
         None => (now_ns / 1_000_000_000) as u32,
     };
-    let message = build(
+    let built = build(
         &the_move,
         &MoveContext {
-            chain_id: network.to_string(),
+            chain,
             wallet_contract: contract.to_string(),
             intents_contract: "intents.near".to_string(),
             nonce,
@@ -241,13 +239,14 @@ fn request(flags: &Flags, agent: &Key, tee: &Key, now_ns: u64, rnd: &[u8; 64]) -
         },
     )
     .map_err(|refusal| anyhow!("{refusal}"))?;
+    let message = built.message();
 
     let (agent_rnd, tee_rnd) = rnd.split_at(32);
     let proof = proof(
-        &sign_half(Role::Agent, agent, &message, agent_rnd.try_into().expect("32 bytes")),
-        &sign_half(Role::Tee, tee, &message, tee_rnd.try_into().expect("32 bytes")),
+        &sign_agent_half(agent, message, agent_rnd.try_into().expect("32 bytes")),
+        &sign_tee_half(tee, &built, tee_rnd.try_into().expect("32 bytes")),
     );
-    if proof.len() != PROOF_LEN || !pair.verify(&message, &proof) {
+    if proof.len() != PROOF_LEN || !pair.verify(message, &proof) {
         bail!("the proof does not verify against its own keys");
     }
     Ok(Request {
@@ -400,7 +399,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use custody_core::halves::{parse_proof, verify_half};
+    use custody_core::halves::{parse_proof, verify_half, Role};
     use sha2::{Digest, Sha256};
 
     /// A copy of a custody-core vector file, held to the bytes it was copied from.
@@ -537,14 +536,15 @@ mod tests {
         let message = build(
             &Move::NearTransfer { to: "alice.near".to_string(), amount: 1000 },
             &MoveContext {
-                chain_id: "mainnet".to_string(),
+                chain: Chain::Mainnet,
                 wallet_contract: "trader.alice.near".to_string(),
                 intents_contract: "intents.near".to_string(),
                 nonce: 9,
                 created_at_ns: NOW_NS - DATED_BACK_SECS * 1_000_000_000,
             },
         )
-        .unwrap();
+        .unwrap()
+        .into_message();
         assert!(verify_half(Role::Agent, &made.pair.agent, &message, &agent_half));
         assert!(verify_half(Role::Tee, &made.pair.tee, &message, &tee_half));
         assert!(!verify_half(Role::Agent, &made.pair.tee, &message, &tee_half));
@@ -557,6 +557,31 @@ mod tests {
         assert!(unnamed.contains("sign-as 'YOUR_ACCOUNT' network-config"), "{unnamed}");
         assert!(!unnamed.contains('<') && !unnamed.contains('>'), "{unnamed}");
         assert!(command.len() < 400, "the command carries no arguments");
+    }
+
+    /// The reference bytes: the arguments of `w_execute_signed` for one fixed
+    /// request, with fixed keys, time and randomness, are these bytes. A change
+    /// of the message, of either signature or of the proof's text changes the
+    /// digest.
+    #[test]
+    fn the_arguments_of_a_fixed_request_are_the_reference_bytes() {
+        let (agent, tee) = keys();
+        let pair = pair_of(&agent, &tee).to_string();
+        let made = request(
+            &flags(&[
+                "--network", "mainnet", "--contract", "trader.alice.near", "--nonce", "9",
+                "--transfer-to", "alice.near", "--amount", "1000", "--expect-public-key", &pair,
+            ]),
+            &agent,
+            &tee,
+            NOW_NS,
+            &RND,
+        )
+        .unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&made.args)),
+            "6cf9b6279a74870e34d22334eac57c4d50df428ffd6a64268d95c358639f5454",
+        );
     }
 
     /// The arguments go to a new file, whole, and an existing file is left as it was.
