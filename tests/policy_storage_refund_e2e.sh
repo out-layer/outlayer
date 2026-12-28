@@ -135,7 +135,7 @@ prep "$SEED" 40 || { echo "✗ could not prepare a policy" >&2; exit 1; }
 BIG_ENC=$ENC; BIG_SIG=$SIG
 log "R10 the estimate with a beneficiary is the record more"
 WITH=$(estimate "$SPONSOR"); WITHOUT=$(estimate)
-RECORD=$(( (40 + 1 + 4 + ${#WPK} + 4 + 64) ))
+RECORD=$(( (40 + 1 + 1 + 4 + ${#WPK} + 4 + 64) ))
 [[ "$(sub "$WITH" "$WITHOUT")" == "$(python3 -c "print($RECORD * $PRICE)")" ]] \
   && pass "R10 estimate(with) − estimate(without) = $RECORD bytes" || fail "R10 with=$WITH without=$WITHOUT record=$RECORD"
 
@@ -146,7 +146,7 @@ if ok_tx R1; then
   expect_refunds R1 "$SPONSOR $(sub "$DEP_Y" "$WITH")"
   [[ "$(beneficiary)" == "$SPONSOR" ]] && pass "R1 the view names $SPONSOR" || fail "R1 view beneficiary $(beneficiary)"
   # The version record (map entry, key, u64, bool) is charged with the first write and not held as refundable.
-  META=$(python3 -c "print((40 + 4 + ${#WPK} + 8 + 1) * $PRICE)")
+  META=$(python3 -c "print((40 + 1 + 4 + ${#WPK} + 8 + 1) * $PRICE)")
   [[ "$(held)" == "$(sub "$WITH" "$META")" ]] && pass "R1 the view holds the charge less the version record" \
     || fail "R1 held $(held), charged $WITH, version record $META"
 fi

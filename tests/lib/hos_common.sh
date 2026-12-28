@@ -374,7 +374,7 @@ fund_account() {
     grep -qiE 'expired|connection refused|dns error|could not resolve|failed to connect' <<<"$out" || break
     [[ $i -eq 1 ]] && sleep 4
   done
-  warn "could not send $2 NEAR to $1: $(grep -oE 'panic_msg: [^,}]*|[Ee]rror: .*' <<<"$out" | head -1 | head -c 160)"
+  warn "could not send $2 NEAR to $1: $(near_why "$out")"
   return 1
 }
 
@@ -604,7 +604,7 @@ buy_payment_key() {
     json-args "$(jq -nc --arg a "$addr" '{account_id:$a, registration_only:true}')" \
     prepaid-gas '30.0 Tgas' attached-deposit '0.00125 NEAR' \
     sign-as "$PARENT" network-config "$NETWORK" sign-with-keychain send 2>&1) \
-    || warn "storage_deposit for $addr did not land: $(grep -oE 'panic_msg: [^,}]*|[Ee]rror: .*' <<<"$SD_OUT" | head -1 | head -c 160)"
+    || warn "storage_deposit for $addr did not land: $(near_why "$SD_OUT")"
   # The registration has to be FINAL before the tokens are sent: NEP-141 refuses
   # a transfer to an account it has not registered, and the two calls go out on
   # one access key back to back.
@@ -630,7 +630,7 @@ buy_payment_key() {
     json-args "$(jq -nc --arg a "$addr" --arg m "$minimal" '{receiver_id:$a, amount:$m}')" \
     prepaid-gas '30.0 Tgas' attached-deposit '1 yoctoNEAR' \
     sign-as "$PARENT" network-config "$NETWORK" sign-with-keychain send 2>&1) \
-    || warn "ft_transfer to $addr did not land: $(grep -oE 'panic_msg: [^,}]*|[Ee]rror: .*' <<<"$FT_OUT" | head -1 | head -c 160)"
+    || warn "ft_transfer to $addr did not land: $(near_why "$FT_OUT")"
   # NEAR as well as tokens: the key is created by transactions the KEYSTORE
   # signs as this wallet, and they pay their own gas and storage deposits.
   # A failed `fund_account` is not proof the account is absent: the send may
