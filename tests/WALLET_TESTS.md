@@ -108,7 +108,15 @@ the keystore keccak256s and signs it; no assembly, nonce, gas or broadcast).
 Signatures are 65-byte `0x` `r‖s‖v`, `v ∈ {27, 28}`, low-s.
 
 The suite asserts address stability (`ethereum` == `polygon` == `base`) and
-the signature shape of all three endpoints. Capability gating is SKIPped
+the signature shape of all three endpoints. Section 6 (E1–E12) holds the
+keystore's EIP-712 bounds: a repeated field name, more than 64 struct types,
+more than 1024 fields, a name or field type over 256 bytes and a 20 000-type
+chain are refused 400 `Invalid EIP-712 typed data`, each shape on its bound
+signs, and Permit2 / Seaport / Safe / EIP-2612 payloads
+(`lib/eip712_payloads.py`) sign as the wallet. E13 sits on every bound at
+once with a ~1.9 MB message of ~150 000 struct values whose type's encodeType
+is ~540 KB: it signs in the time a same-size body of 10 elements takes, so each
+typeHash is computed once per digest (`ONLY=E13` runs it alone). Capability gating is SKIPped
 (needs a funded wallet for an on-chain policy) and unit-tested by
 `evm_sign_capability_defaults_and_raw_tx_subflag` (shared-tee-helpers):
 default-deny under a policy, `allowed: true` permits, no policy = unrestricted.
