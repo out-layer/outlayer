@@ -52,9 +52,9 @@
 #       append that would pass 65 536 counted bytes; 60 such appends (63 877
 #       counted) succeed; then a normal run succeeds
 #   W15 a component whose START function burns ~250 M instructions then
-#       executes `unreachable` → a failure billed what it consumed: no
-#       "(penalty)", instructions ≈ 250 M (not max_instructions, as W11's
-#       penalty), the charge the formula on them; then a normal run succeeds
+#       executes `unreachable` → a failure without "(penalty)", billed its
+#       whole limit (a run that fails while it is instantiated leaves no
+#       count), the charge the formula on it; then a normal run succeeds
 #   W16 one 16 MiB upload, handed to `handle` first, then written in the
 #       grants `check-write` gives → every grant is 1 MiB (a body within the
 #       run's budget), all 16 777 216 bytes go out, and ptsv3.com, which reads
@@ -135,7 +135,7 @@ if [[ "$APPLY" != true ]]; then
   W12 200 unsent bodies written to check-write's grant → run finishes, accepted ≤ ${BUDGET_MB} MiB + 200×17×4 KiB
   W13 1100 live fields → run traps on the 1000-resource bound
   W14 a fields past 64 KiB → traps; one of 60 × 1 KiB values succeeds
-  W15 start function burns ~250M instructions then traps → billed what it consumed, no penalty
+  W15 start function burns ~250M instructions then traps → billed its whole limit, no penalty
   W16 one 16 MiB upload → 1 MiB grants, all 16777216 bytes sent, ptsv3.com answers 200
   W17 960 MiB touched + 200 unsent bodies → run finishes, worker alive (only with WORST_CASE=1)
   W18 a component with three memories → refused before its code runs, worker alive
@@ -659,18 +659,20 @@ if wanted W15; then
   PROBE_RID="$RID"
   if admitted W15; then
     ERR=$(ev .error_message); T=$(ev .resources_used.time_ms); INSTR=$(ev .resources_used.instructions)
-    # The message is the trap's outermost context: the wasm backtrace, whose
-    # frame names the start function (`$burn` in start-burn.wat).
-    if [[ "$(ev .success)" == "false" && "$ERR" == "WASM execution failed:"*"!burn"* && "$ERR" != *penalty* ]]; then
+    # The message carries the wasm backtrace, whose frame names the start
+    # function (`$burn` in start-burn.wat).
+    if [[ "$(ev .success)" == "false" && "$ERR" == *"Failed to instantiate component:"*"!burn"* && "$ERR" != *penalty* ]]; then
       pass "W15 failed in its start function, no penalty: $(tr '\n' ' ' <<<"$ERR" | head -c 140)"
     else
       fail "W15 success=$(ev .success) err='$(head -c 200 <<<"$ERR")', expected a trap in 'burn' without '(penalty)'"
     fi
-    # wasmtime meters the loop at five operators an iteration: 50M × 5.
-    if [[ "$INSTR" =~ ^[0-9]+$ ]] && (( INSTR >= 249990000 && INSTR <= 250010000 )); then
-      pass "W15 billed by what it consumed: $INSTR instructions (≈ 250 000 000), not max_instructions $(jq -r .max_instructions <<<"$LIMITS") as W11's penalty; $T ms"
+    # The runtime drops the store of a run that fails while it is instantiated,
+    # and its count with it: the whole limit is charged.
+    MAX=$(jq -r .max_instructions <<<"$LIMITS")
+    if [[ "$INSTR" == "$MAX" ]]; then
+      pass "W15 billed its whole limit: $INSTR instructions; $T ms"
     else
-      fail "W15 instructions '${INSTR:-none}', expected ≈ 250000000 (the start function's own), time $T ms"
+      fail "W15 instructions '${INSTR:-none}', expected max_instructions $MAX (a failure during instantiation has no count), time $T ms"
     fi
     check_charge W15
     alive W15
