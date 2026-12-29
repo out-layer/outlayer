@@ -83,6 +83,8 @@ tests/hos-status-stub/target/
 !register-contract/Cargo.lock
 !keystore-dao-contract/Cargo.lock
 !vault-contract/Cargo.lock
+# The exit tool builds against a pinned library: its lockfile names the commit of `shared-tee-helpers` it was tested with.
+!scripts/customer-recovery/Cargo.lock
 
 # A separate git repository checked out here; not part of this tree.
 wasi-examples/private-token-ark/

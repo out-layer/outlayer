@@ -124,7 +124,15 @@ that cannot be prepared),
 `contract_probe_e2e.sh`, `contract_hotfix_e2e.sh`, `caller_gate_e2e.sh`,
 `input_storage_e2e.sh`, `project_transfer_e2e.sh`,
 `cleanup_verification_e2e.sh`, `system_event_effects_e2e.sh`,
-`worker_memory_e2e.sh` (fixture `mem-probe/`), `worker_soft_stop_e2e.sh` —
+`worker_memory_e2e.sh` (fixture `mem-probe/`), `worker_soft_stop_e2e.sh`,
+`worker_limits_e2e.sh` (fixture `limits-probe/`: guest HTTP bounds, refused
+hosts, private destinations, a start function that outlives its time, unsent
+bodies held to the bodies' fixed 64 MiB budget, the 1 000-resource table, a `fields`
+past 64 KiB, a component with several memories, a start function that traps billed what it consumed),
+`storage_pricing_e2e.sh` (a secret row priced at its estimate, where an agent
+secret's deposit goes), `coordinator_limits_e2e.sh` (storage-deposit under a
+daily cap, the `/public/workers` copy and limit, USD amounts on
+create-payment-key, the storage health check, the egress audit's counts) —
 testnet.
 
 `dao/` — governance of the three contracts by the keystore DAO, on a separate set

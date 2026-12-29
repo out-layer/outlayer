@@ -14,10 +14,12 @@ The only non-obvious input is `derivation_path` — `hex(HMAC-SHA256(default_mas
 
 ```bash
 cd scripts/customer-recovery
-cargo build --release
+cargo build --release --locked
 ```
 
 Binary: `target/release/customer-recovery`.
+
+`--locked` builds against `Cargo.lock` in this directory, which pins `shared-tee-helpers` to the commit this tool was tested with. Without that file the build stops with an error. A plain `cargo build --release` then resolves `shared-tee-helpers` at the head of its `main`, which this checkout may not compile against.
 
 ## Run
 

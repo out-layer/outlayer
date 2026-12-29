@@ -162,7 +162,7 @@ MASTER_FILE="$KEY_DIR/$VAULT_ID.master"
 # ─── Step 0: build the customer-recovery binary ─────────────────────
 
 echo "▶ Step 0: building customer-recovery binary (~30s on first run)"
-(cd "$SCRIPT_DIR" && cargo build --release --quiet)
+(cd "$SCRIPT_DIR" && cargo build --release --locked --quiet)
 
 if [[ ! -x "$RECOVERY_BIN" ]]; then
   echo "Build succeeded but $RECOVERY_BIN is missing — Cargo output may have changed." >&2

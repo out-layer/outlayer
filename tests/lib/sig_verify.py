@@ -3,7 +3,7 @@
 is the wallet's, not just a value of the right shape.
 
   sig_verify.py eip191  <address> <signature-hex> <message>
-  sig_verify.py eip712  <address> <signature-hex> <typed-data-json>
+  sig_verify.py eip712  <address> <signature-hex> <typed-data-json | @file>
   sig_verify.py evmtx   <address> <signature-hex> <unsigned-typed-tx-hex>
   sig_verify.py solana  <address-base58> <signature> <message-hex>
   sig_verify.py selftest
@@ -46,8 +46,15 @@ def _encode_type(primary, types):
     return "".join(f"{d}({','.join(f['type'] + ' ' + f['name'] for f in types[d])})" for d in deps)
 
 
+_TYPE_HASHES = {}
+
+
 def _type_hash(primary, types):
-    return k256(_encode_type(primary, types).encode())
+    # Once per type per digest (eip712_digest clears it): a message of many struct values of
+    # one type would otherwise rebuild its encodeType for each.
+    if primary not in _TYPE_HASHES:
+        _TYPE_HASHES[primary] = k256(_encode_type(primary, types).encode())
+    return _TYPE_HASHES[primary]
 
 
 def _int(v):
@@ -89,6 +96,7 @@ def _encode_data(primary, data, types):
 
 def eip712_digest(typed: dict) -> bytes:
     types = dict(typed["types"])
+    _TYPE_HASHES.clear()
     domain = k256(_encode_data("EIP712Domain", typed["domain"], types))
     msg = k256(_encode_data(typed["primaryType"], typed["message"], types))
     return k256(b"\x19\x01" + domain + msg)
@@ -209,6 +217,9 @@ def main(argv) -> int:
         if kind == "eip191":
             digest = eip191_digest(payload)
         elif kind == "eip712":
+            if payload.startswith("@"):
+                with open(payload[1:], encoding="utf-8") as fh:
+                    payload = fh.read()
             digest = eip712_digest(json.loads(payload))
         elif kind == "evmtx":
             raw = bytes.fromhex(payload[2:] if payload.startswith("0x") else payload)

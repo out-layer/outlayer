@@ -32,6 +32,10 @@
 #                                   an allowance scoped to the connectors, which
 #                                   pays the author nothing. SKIP-notes when
 #                                   no trial is on offer (`trial_unavailable`)
+#   C20 a caller cannot shrink the run — `resource_limits` naming 1 000
+#                                   instructions and 1 s still runs `burn` to
+#                                   completion with the defaults, and the
+#                                   operation's fee is charged
 #
 # C7 mints a wallet of its own and claims its trial, so it spends nothing of the
 # fixtures' and may run in any order.
@@ -133,6 +137,8 @@ source "$SCRIPT_DIR/lib/rpc.sh"
 # carry a key.
 RUN_TMP=$(mktemp -d)
 trap 'rm -rf "$RUN_TMP"' EXIT
+# When this run started: C8 judges the egress entries this run made, not the week's.
+RUN_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 # The one thing that must OUTLIVE a run: C9's `queued` phase hands its call id to
 # a later `settled` run. A call id is not a secret.
 C9_STATE="${C9_STATE:-${TMPDIR:-/tmp}/outlayer_c9_call_id}"
@@ -684,6 +690,29 @@ if want C8; then
     [[ "${ALLOWED:-0}" -gt 0 ]] \
       && pass "C8 the allowed destination is logged too ($ALLOWED reached)" \
       || fail "C8 the declared host has no allowed attempt recorded: $(echo "$EG" | head -c 200)"
+
+    # Each entry is the requests of one execution to one host with one decision:
+    # it says how many it stands for (`count` >= 1) and how many of the
+    # execution's requests have no entry (`dropped_records`, a number on every
+    # entry stored by this release). Judged on the entries made since this run
+    # started, so a row stored before the release does not decide it.
+    EG_RUN=$(curl -s "$COORDINATOR_URL/admin/egress-audit?project_id=$PROJECT&from=$RUN_START&limit=500" \
+               -H @<(printf '%s\n' "Authorization: Bearer $ADMIN_TOKEN"))
+    N_RUN=$(jq -r '.attempts | length' <<<"$EG_RUN" 2>/dev/null || echo 0)
+    if [[ "${N_RUN:-0}" -eq 0 ]]; then
+      skip "C8 count/dropped_records: no egress entry for $PROJECT since $RUN_START — C3 did not run its fetches in this run"
+    else
+      BAD=$(jq -r '[.attempts[] | select((.count | type) != "number" or .count < 1
+                                         or (.dropped_records | type) != "number" or .dropped_records < 0)] | length' <<<"$EG_RUN")
+      [[ "$BAD" == 0 ]] \
+        && pass "C8 all $N_RUN entries of this run carry count >= 1 and a dropped_records number ($(jq -r '[.attempts[].count] | add' <<<"$EG_RUN") requests in all)" \
+        || fail "C8 $BAD of $N_RUN entries of this run lack count or dropped_records: $(jq -c 'first(.attempts[] | {host, count, dropped_records})' <<<"$EG_RUN" | head -c 200)"
+      # One entry per execution, host and decision: no two entries of this run share all three.
+      DUP=$(jq -r '[.attempts[] | [.job_id, .host, .allowed]] | (length - (unique | length))' <<<"$EG_RUN")
+      [[ "$DUP" == 0 ]] \
+        && pass "C8 one entry per execution, host and decision — repeats are counted, not listed" \
+        || fail "C8 $DUP entries of this run repeat an (execution, host, decision) another entry already holds"
+    fi
 
     CALLS=$(curl -s "$COORDINATOR_URL/admin/connector-calls?limit=20" -H @<(printf '%s\n' "Authorization: Bearer $ADMIN_TOKEN"))
     ROW=$(echo "$CALLS" | jq -c --arg p "$PROJECT" 'first(.calls[] | select(.project_id==$p))')
@@ -2005,6 +2034,69 @@ if want C19 && agent_secret_mode C19; then
           [[ -z "$C19_LEFT" ]] \
             && pass "C19 the secret is gone from the chain — an owner can take a credential back" \
             || fail "C19 the delete reported success and the chain still holds the ciphertext"
+        fi
+      fi
+    fi
+  fi
+fi
+
+# ── C20: a caller cannot shrink a connector's run ────────────────────────────
+# Needs the release v0.2.26-1 or later on the network under test.
+# A run that does not succeed is not charged the operation's fee. So a caller
+# who could hand a connector a run too small to finish — a few instructions, a
+# second of wall clock — would stop it after its side effect and keep the fee.
+# The coordinator raises a connector call's instructions and seconds to what a
+# call naming no limits gets, and its compute limit to what those cost
+# (`connector_run` in handlers/call.rs). `burn` with 5 rounds hashes 5 000
+# times: millions of instructions, far past the 1 000 asked for here.
+#
+# Proven three ways: the run COMPLETES with `ok`, it executed more instructions
+# than the caller's limit allowed, and the fee stood — the balance fell by at
+# least burn's price, and (with ADMIN_TOKEN) the call log carries exactly that
+# fee and a charge equal to what the balance lost. Needs PAYMENT_KEY paying with
+# money (no subscription), same as C5.
+if want C20; then
+  if [[ -z "$PAYMENT_KEY" ]]; then
+    note "C20 SKIPPED: needs PAYMENT_KEY, same as C5"
+  elif [[ "$APPLY" != true ]]; then
+    printf '\033[90m  (dry-run) burn with resource_limits of 1000 instructions / 1 s → completes under the defaults, fee charged\033[0m\n' >&2
+  else
+    log "C20 a connector call naming a tiny run is given the default run, and pays the fee"
+    C20_STATUS() { curl -s "$COORDINATOR_URL/subscription/status" -H @<(printf '%s\n' "X-Payment-Key: $PAYMENT_KEY"); }
+    S0=$(C20_STATUS)
+    if [[ "$(jq -r '.has_subscription' <<<"$S0")" == true ]]; then
+      skip "C20 this key has a subscription, so its calls cost it nothing — use a money-only key"
+    else
+      BAL0=$(jq -r '.balance' <<<"$S0")
+      TINY_MAX_INSTR=1000
+      R=$(curl -s -X POST "$COORDINATOR_URL/call/$PROJECT" -H @<(printf '%s\n' "X-Payment-Key: $PAYMENT_KEY") \
+            -H 'Content-Type: application/json' \
+            -d "{\"input\":{\"operation\":\"burn\",\"rounds\":5},\"resource_limits\":{\"max_instructions\":$TINY_MAX_INSTR,\"max_execution_seconds\":1}}")
+      sleep 6
+      BAL1=$(C20_STATUS | jq -r '.balance')
+      PAID=$(( BAL0 - BAL1 ))
+      ST=$(jq -r '.status // empty' <<<"$R"); OK=$(jq -r '.output.ok // empty' <<<"$R")
+      INSTR=$(jq -r '.instructions // 0' <<<"$R"); CID=$(jq -r '.call_id // empty' <<<"$R")
+      [[ "$ST" == completed && "$OK" == true ]] \
+        && pass "C20 the run completed with ok — the caller's 1 000 instructions / 1 s were not what it ran under" \
+        || fail "C20 the run did not complete (status '$ST', ok '$OK'): $(jq -r '.error // .output.detail // .' <<<"$R" | head -c 200)"
+      [[ "$INSTR" =~ ^[0-9]+$ ]] && (( INSTR > TINY_MAX_INSTR )) \
+        && pass "C20 it executed $INSTR instructions, past the $TINY_MAX_INSTR the request named" \
+        || fail "C20 instructions reported '$INSTR' — not past the request's $TINY_MAX_INSTR, so the floor is not shown"
+      BURN_PRICE=$(for row in "${PRICES[@]}"; do IFS='|' read -r op price _ <<< "$row"; [[ "$op" == burn ]] && echo "$price"; done)
+      (( PAID >= BURN_PRICE )) \
+        && pass "C20 the balance fell by $PAID — at least burn's fee of $BURN_PRICE: the fee stood" \
+        || fail "C20 the balance fell by $PAID, less than burn's fee of $BURN_PRICE: the shrunken run kept the fee"
+      if [[ -n "$ADMIN_TOKEN" && -n "$CID" ]]; then
+        ROW=$(curl -s "$COORDINATOR_URL/admin/connector-calls?limit=50&from=$RUN_START" -H @<(printf '%s\n' "Authorization: Bearer $ADMIN_TOKEN") \
+                | jq -c --arg c "$CID" 'first(.calls[] | select(.call_id == $c))')
+        if [[ -z "$ROW" || "$ROW" == null ]]; then
+          skip "C20 the call-log cross-check: $CID is not in the log yet"
+        else
+          FEE=$(jq -r '.operation_fee_usd' <<<"$ROW"); CHG=$(jq -r '.charged_usd' <<<"$ROW"); RST=$(jq -r '.status' <<<"$ROW")
+          [[ "$FEE" == "$BURN_PRICE" && "$CHG" == "$PAID" ]] \
+            && pass "C20 the call log: status $RST, fee $FEE, charged $CHG — the balance's loss exactly" \
+            || fail "C20 the call log says status $RST, fee $FEE, charged $CHG; expected fee $BURN_PRICE and a charge of $PAID"
         fi
       fi
     fi

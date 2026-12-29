@@ -10,6 +10,13 @@ enclave. The enclave signs only an operation the wallet contract's own
 policy (`wallet_contract`) allows, and the chain checks both signatures. The
 agent's working account is judged by the agent's policy (`agent`).
 
+On-chain custody is a non-custodial scheme: OutLayer holds one key of the two
+the chain requires and moves nothing out of the wallet contract alone,
+whatever happens to its enclave, its builds or its contracts
+([section 11](#11-what-a-compromise-reaches)). It is one of several;
+[NON_CUSTODIAL.md](NON_CUSTODIAL.md#non-custodial-schemes) sets them side by
+side.
+
 The two-key standard is kept on the `onchain-custody` branch of
 [`out-layer/intents`](https://github.com/out-layer/intents/tree/onchain-custody);
 it is not part of `near/intents`. The links here name one commit of that

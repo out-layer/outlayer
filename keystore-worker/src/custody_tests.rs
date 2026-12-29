@@ -256,14 +256,64 @@ fn body_of<'a>(source: &'a str, signature: &str) -> &'a str {
     &body[..body.find("\n}\n").expect("the function's end")]
 }
 
-/// The TEE's private key is derived in one function, which `prepare` alone
-/// calls, and the one thing made with it is a half over the message built
-/// there.
+/// Every `.rs` file under `src/` that is not a test file (`*_tests.rs`), by
+/// its file name, as it is on disk when the test runs.
+fn served_sources() -> Vec<(String, String)> {
+    fn read(dir: &std::path::Path, into: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("the directory of sources") {
+            let path = entry.expect("an entry of it").path();
+            let name = path.file_name().expect("a file name").to_string_lossy().into_owned();
+            if path.is_dir() {
+                read(&path, into);
+            } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+                into.push((name, std::fs::read_to_string(&path).expect("a source file")));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut files);
+    files
+}
+
+/// How many times `text` has `name` as a whole identifier, not as a part of a longer one.
+fn named(text: &str, name: &str) -> usize {
+    let part_of_a_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name)
+        .filter(|(at, _)| {
+            !text[..*at].chars().next_back().is_some_and(part_of_a_name)
+                && !text[at + name.len()..].chars().next().is_some_and(part_of_a_name)
+        })
+        .count()
+}
+
+/// Whether `text` has `name` as a whole identifier, not as a part of a longer one.
+fn names(text: &str, name: &str) -> bool {
+    named(text, name) > 0
+}
+
+/// A guard against an accidental second use of the TEE's private key. It
+/// matches names and call texts in the source, so it catches a use written
+/// in the words it knows; an edit made to get past it (a renamed binding, a
+/// method reached under another name) is not stopped by it.
+///
+/// What it checks. In `custody.rs`: `.derive_seed(` appears once, in
+/// `tee_key`; the call texts `tee_key(state, customer, wallet_id)` and
+/// ` tee_key(&state` appear once each, the first in `tee_key_hash`, which
+/// hashes the public half and has no `sign` in its body, the second in
+/// `prepare_handler`, which has the file's one `sign_tee_half(`;
+/// `sign_agent_half(` and `.derive_keypair(` do not appear; every `::sign(`
+/// is `ed25519_dalek::Signer::sign(`, and `.sign(` does not appear; every
+/// `to_bytes` is of a `verifying_key()` or of a `signature`. In every file
+/// of `src/` that is not a test file: no `.derive_seed(` outside
+/// `custody.rs`, none of the listed names of the ML-DSA key's signing
+/// methods and secret readers as a whole identifier, and no
+/// `NEAR_WALLET_TWO_KEY_ML_DSA_65`, the text both signing prefixes start with.
 #[test]
 fn the_tee_key_signs_in_prepare_only() {
     let source = source();
     assert_eq!(source.matches(" tee_key(&state").count(), 1);
-    assert_eq!(source.matches("sign_half(").count(), 1);
+    assert_eq!(source.matches("sign_tee_half(").count(), 1);
+    assert_eq!(source.matches("sign_agent_half(").count(), 0);
     assert_eq!(source.matches(".derive_seed(").count(), 1);
     assert_eq!(source.matches(".derive_keypair(").count(), 0);
     // the one other caller of `tee_key` hashes its public half and signs nothing
@@ -272,13 +322,60 @@ fn the_tee_key_signs_in_prepare_only() {
     assert!(hash.contains("key_hash(&public_key(&tee_key(state, customer, wallet_id).await?))") && !hash.contains("sign"));
 
     let prepare = body_of(source, "async fn prepare_handler(");
-    assert!(prepare.contains("tee_key(&state") && prepare.contains("sign_half(Role::Tee, &tee, &message, &rnd)"));
-    // the random bytes are drawn, and nothing else in `prepare` signs
+    assert!(prepare.contains("tee_key(&state") && prepare.contains("sign_tee_half(&tee, &built, &rnd)"));
+    // the random bytes are drawn
     assert!(prepare.contains("rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);"));
-    assert!(!prepare.contains(".sign("));
+    // every `sign` call in `custody.rs` is the Ed25519 registration key's, by its full path
+    assert_eq!(source.matches("::sign(").count(), source.matches("ed25519_dalek::Signer::sign(").count());
+    assert!(!source.contains(".sign("));
+    // `to_bytes` of the ML-DSA key returns its seed. Other key types in the
+    // keystore have a `to_bytes` of their own, so it is checked in
+    // `custody.rs` only, where each one is of a `verifying_key()` or of a
+    // `signature`.
+    assert_eq!(
+        named(source, "to_bytes"),
+        source.matches("verifying_key().to_bytes()").count() + source.matches("signature.to_bytes()").count()
+    );
+    // every file of `src/` that is not a test file, whole
+    let files = served_sources();
+    for known in ["custody.rs", "api.rs", "api_support.rs", "main.rs", "crypto.rs"] {
+        assert!(files.iter().any(|(name, _)| name == known), "{known} was not read");
+    }
     // no other file derives the seed
-    for other in [include_str!("api.rs"), include_str!("main.rs"), include_str!("api_support.rs")] {
-        assert!(!other.contains(".derive_seed("));
+    for (name, text) in &files {
+        assert_eq!(text.matches(".derive_seed(").count(), usize::from(name == "custody.rs"), "{name}");
+    }
+    // the ML-DSA key's signing methods, the readers of its secret and the
+    // TEE's prefix, each as a whole name: `registry_signer`,
+    // `entry_signature`, `crypto_seed` and `as_seed_str` are other things
+    for banned in [
+        "expanded_key",
+        "sign_internal",
+        "sign_deterministic",
+        "sign_randomized",
+        "to_seed",
+        "as_seed",
+        "TEE_PREFIX",
+        "sign_mu_deterministic",
+        "sign_mu_randomized",
+        "to_expanded",
+        "try_sign",
+        "multipart_sign",
+        "sign_with_rng",
+        "sign_digest",
+        "try_sign_digest",
+        "try_multipart_sign",
+    ] {
+        for (name, text) in &files {
+            assert!(!names(text, banned), "{banned} in {name}");
+        }
+    }
+    assert!(names("key.as_seed()", "as_seed") && !names("kind.as_seed_str()", "as_seed"));
+    assert!(names("key.try_sign(msg)", "try_sign") && !names("registry_signer", "try_sign"));
+    assert!(names("key.try_sign(msg)", "try_sign") && !names("key.try_sign_digest(d)", "try_sign"));
+    // the text both signing prefixes start with
+    for (name, text) in &files {
+        assert!(!text.contains("NEAR_WALLET_TWO_KEY_ML_DSA_65"), "the signing prefix in {name}");
     }
     assert!(body_of(source, "async fn tee_key(").contains(".derive_seed(Some(customer), &tee_key_seed(wallet_id))"));
 }
@@ -290,10 +387,10 @@ fn the_chain_is_read_from_the_contract_served() {
         state.near_client = Some(std::sync::Arc::new(
             crate::near::NearClient::new("http://127.0.0.1:1", contract).unwrap(),
         ));
-        chain_id(&state).ok()
+        chain(&state).ok()
     };
-    assert_eq!(with("outlayer.near"), Some("mainnet"));
-    assert_eq!(with("outlayer.testnet"), Some("testnet"));
+    assert_eq!(with("outlayer.near"), Some(Chain::Mainnet));
+    assert_eq!(with("outlayer.testnet"), Some(Chain::Testnet));
     assert_eq!(with("outlayer.test"), None);
 }
 
@@ -315,10 +412,11 @@ mod at_the_door {
     use serde_json::json;
     use shared_tee_helpers::custody_core::{
         agent_request::{AgentRequest, SignedAgentRequest},
-        halves::{proof, sign_half, verify_half, KeyHashPair, Role, DETERMINISTIC},
+        halves::{proof, sign_agent_half, verify_half, KeyHashPair, Role, DETERMINISTIC},
         keys::key as key_of_seed,
         refusal,
         message::{Action, Promise},
+        moves::{Built, Chain as ChainOfRequest},
     };
 
     use super::*;
@@ -595,6 +693,28 @@ mod at_the_door {
         prepare_handler(State(stand.state.clone()), scope(Some(SCOPE)), Json(req)).await.map(|Json(r)| r)
     }
 
+    /// `msg`, a transfer of NEAR, as `build` makes it: the TEE's half is
+    /// signed over a `Built` only. The move and the context are read from the
+    /// message.
+    fn rebuilt(msg: &RequestMessage) -> Built {
+        let Action::Transfer { amount } = msg.promise.action else {
+            panic!("not a transfer of NEAR: {msg:?}");
+        };
+        let built = build(
+            &Move::NearTransfer { to: msg.promise.receiver_id.clone(), amount },
+            &Context {
+                chain: ChainOfRequest::parse(&msg.chain_id).expect("a chain"),
+                wallet_contract: msg.signer_id.clone(),
+                intents_contract: INTENTS_CONTRACT.to_string(),
+                nonce: msg.nonce,
+                created_at_ns: msg.created_at_ns,
+            },
+        )
+        .expect("the request builds");
+        assert_eq!(built.message(), msg);
+        built
+    }
+
     fn refusal(result: Result<PrepareResponse, ApiError>) -> String {
         match result {
             Err(ApiError::Forbidden(reason)) | Err(ApiError::BadRequest(reason)) => reason,
@@ -622,14 +742,14 @@ mod at_the_door {
         assert!(verify_half(Role::Tee, &stand.tee, msg, tee_half));
         // with the agent's half the wallet contract accepts it
         assert!(pair_of(&stand)
-            .verify(msg, &proof(&sign_half(Role::Agent, &stand.agent, msg, &DETERMINISTIC), tee_half)));
+            .verify(msg, &proof(&sign_agent_half(&stand.agent, msg, &DETERMINISTIC), tee_half)));
         // the half is hedged: it is not the signature the same key makes
         // with no random bytes
         let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
         let tee = key_of_seed(
             &stand.state.keystore.read().await.derive_seed(Some(&customer), &tee_key_seed(WALLET)).unwrap(),
         );
-        assert_ne!(tee_half.signature, sign_half(Role::Tee, &tee, msg, &DETERMINISTIC).signature);
+        assert_ne!(tee_half.signature, sign_tee_half(&tee, &rebuilt(msg), &DETERMINISTIC).signature);
         // and a hedged request of the agent's is the agent's
         let mut hedged = prepare_request(&stand.agent, TRANSFER, now());
         hedged.agent_request.signature = base64(
@@ -1417,7 +1537,7 @@ mod at_the_door {
         let stand = stand().await;
         let prepared = prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.unwrap();
         let proof = proof(
-            &sign_half(Role::Agent, &stand.agent, &prepared.message, &DETERMINISTIC),
+            &sign_agent_half(&stand.agent, &prepared.message, &DETERMINISTIC),
             &prepared.tee_half,
         );
 
@@ -1986,7 +2106,7 @@ mod at_the_door {
         let stand = stand().await;
         let prepared = prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.unwrap();
         let whole = proof(
-            &sign_half(Role::Agent, &stand.agent, &prepared.message, &DETERMINISTIC),
+            &sign_agent_half(&stand.agent, &prepared.message, &DETERMINISTIC),
             &prepared.tee_half,
         );
         let Json(signed) = relay_handler(
@@ -2026,7 +2146,7 @@ mod at_the_door {
         let prepared = prepare(&stand, prepare_request(&stand.agent, TRANSFER, now())).await.unwrap();
         let msg = prepared.message;
         let tee_half = prepared.tee_half;
-        let agent_half = sign_half(Role::Agent, &stand.agent, &msg, &DETERMINISTIC);
+        let agent_half = sign_agent_half(&stand.agent, &msg, &DETERMINISTIC);
         let relay = |message: RequestMessage, proof: String| {
             relay_handler(
                 State(stand.state.clone()),
@@ -2042,8 +2162,8 @@ mod at_the_door {
 
         // a stranger's valid half in the TEE's place, and in the agent's: each
         // verifies under the key it carries
-        let strangers_tee = sign_half(Role::Tee, &key_of_seed(&[0xb2; 32]), &msg, &DETERMINISTIC);
-        let strangers = sign_half(Role::Agent, &key_of_seed(&[0xb2; 32]), &msg, &DETERMINISTIC);
+        let strangers_tee = sign_tee_half(&key_of_seed(&[0xb2; 32]), &rebuilt(&msg), &DETERMINISTIC);
+        let strangers = sign_agent_half(&key_of_seed(&[0xb2; 32]), &msg, &DETERMINISTIC);
         for unproven in [
             tee_half.to_json(),
             agent_half.to_json(),
@@ -2070,12 +2190,12 @@ mod at_the_door {
         // past its time, a whole proof relays nothing
         let mut old = msg.clone();
         old.created_at_ns -= u64::from(TIMEOUT_SECS) * 1_000_000_000;
-        let old_proof = proof(&sign_half(Role::Agent, &stand.agent, &old, &DETERMINISTIC), &{
+        let old_proof = proof(&sign_agent_half(&stand.agent, &old, &DETERMINISTIC), &{
             let customer = Customer::Owner { account: OWNER.parse().unwrap(), generation: 1 };
             let tee = key_of_seed(
                 &stand.state.keystore.read().await.derive_seed(Some(&customer), &tee_key_seed(WALLET)).unwrap(),
             );
-            sign_half(Role::Tee, &tee, &old, &DETERMINISTIC)
+            sign_tee_half(&tee, &rebuilt(&old), &DETERMINISTIC)
         });
         assert!(matches!(relay(old, old_proof).await, Err(ApiError::BadRequest(reason)) if reason.contains("past the time")));
 

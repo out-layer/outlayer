@@ -1,0 +1,16 @@
+[package]
+name = "limits-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The raw wasi:http bindings: the probe drives `fields.from-list`, a body's
+# `blocking-write-and-flush` before `handle`, and requests one by one, which a
+# client library would hide.
+wasi = "=0.14.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/out-layer/outlayer-cli/main/install
 cargo install outlayer-cli
 
 # From GitHub source
-cargo install --git https://github.com/out-layer/outlayer-cli
+cargo install --git https://github.com/out-layer/outlayer-cli --locked
 
 # Update an installed binary to the latest GitHub release
 outlayer update
