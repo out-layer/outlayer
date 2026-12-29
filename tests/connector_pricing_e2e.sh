@@ -1613,6 +1613,11 @@ if want C16; then
         && pass "C16 a money key runs alongside a subscription call ($RC_D)" \
         || fail "C16 the money key was refused ($RC_D) while a subscription call ran: $(head -c 160 "$RUN_TMP"/c16_d)"
     fi
+    # The section leaves nothing in flight: a call still running on SUB_KEY settles
+    # later and hands its unused reservation back, which moves the spent figure a
+    # later section reads on the same key (C17's RENEW_KEY may be this one).
+    wait_settled "$RUN_TMP"/c16_c "$SUB_KEY" \
+      || note "C16 the subscription call of part 2 has not settled in 30 s; what a later section reads on SUB_KEY may still move"
     fi
   fi
 fi

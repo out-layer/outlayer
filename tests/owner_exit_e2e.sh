@@ -884,7 +884,7 @@ log "C1 a claim MPC refuses; C2 a claim with too little gas"
 if OUT=$(exit_tool initiate); then
   wait_for_window
   # The DAO takes the key as text; MPC refuses a string that is no G1 point.
-  OUT=$(near contract call-function as-transaction "$DAO" claim_escrow_key '{"app_public_key":"bls12381g1:notapoint"}' \
+  OUT=$(near contract call-function as-transaction "$DAO" claim_escrow_key json-args '{"app_public_key":"bls12381g1:notapoint"}' \
     prepaid-gas '300 Tgas' attached-deposit '1 yoctoNEAR' sign-as "$OWNER" network-config "$NETWORK" sign-with-keychain send 2>&1)
   C1_RC=$?
   if [[ "$(rec '[.generation, .claim_in_flight, (.pending != null)] | @json')" == "[2,false,true]" ]]; then
@@ -895,7 +895,7 @@ if OUT=$(exit_tool initiate); then
   signs "$KEY2"
   [[ "$HTTP" == 200 ]] && pass "C1 the owner's wallet still signs after the refused claim" || fail "C1 auth-sign after a refused claim: $HTTP"
   # 100 TGas cannot hold the 130 TGas the claim reserves for MPC and its callback.
-  OUT=$(near contract call-function as-transaction "$DAO" claim_escrow_key '{"app_public_key":"bls12381g1:notapoint"}' \
+  OUT=$(near contract call-function as-transaction "$DAO" claim_escrow_key json-args '{"app_public_key":"bls12381g1:notapoint"}' \
     prepaid-gas '100 Tgas' attached-deposit '1 yoctoNEAR' sign-as "$OWNER" network-config "$NETWORK" sign-with-keychain send 2>&1)
   if [[ $? -ne 0 && "$(rec '[.generation, .claim_in_flight] | @json')" == "[2,false]" ]]; then
     pass "C2 a claim with too little gas fails whole: no claim in flight, generation 2"
