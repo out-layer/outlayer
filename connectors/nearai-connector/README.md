@@ -103,6 +103,10 @@ key.
 3. **Open the answer.** `sealed` in the output is the receipt, ECIES-sealed to
    `reply_pubkey`; `receipt_digest` is the sha256 of its plaintext bytes.
 
+Over HTTPS send `ask` with `"async": true` and poll `poll_url`: a synchronous
+call is given 90 s, and one that runs longer is settled as a timeout, with
+the answer lost and the run charged.
+
 Ask for 180 s of run time (`resource_limits.max_execution_seconds`): NEAR AI
 is given up to 120 s for the attestation report and 120 s for the completion,
 and the signature, Intel's collateral and NVIDIA's verdict follow. A run that
