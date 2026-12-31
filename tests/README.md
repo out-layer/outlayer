@@ -117,7 +117,9 @@ that cannot be prepared),
 `connector_pricing_e2e.sh`, `connector_budget_parallel_e2e.sh`,
 `connector_probe_ops_e2e.sh`, `guess_game_e2e.sh`, `mercury_rules_e2e.sh`,
 `tasks_e2e.sh`, `call_credentials_e2e.sh` (claims the account's one trial),
-`sponsor_e2e.sh`, `gift_subscription_e2e.sh`, `gift_followup_e2e.sh` — testnet.
+`sponsor_e2e.sh`, `gift_subscription_e2e.sh`, `gift_followup_e2e.sh`,
+`nearai_connector_e2e.sh` (the NEAR AI connector's key, envelopes, refusals,
+caller gate and manifest; no `ask` in it reaches NEAR AI) — testnet.
 
 ### Contract and platform
 

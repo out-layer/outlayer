@@ -122,7 +122,7 @@ applies.
   "format": "outlayer-nearai-receipt/1",
   "issued_at": 1798675200,
   "salt": "<32 random bytes, hex>",
-  "call_id": "<the OutLayer call>",
+  "call_id": "<the OutLayer call over HTTPS; null on chain>",
   "caller": "<the account the run ran for>",
   "outcome": "answered",
   "text": "<the model's answer>",
@@ -220,6 +220,7 @@ host of every request is fixed in the code; the input names none.
 ```bash
 cargo test          # envelopes, the request's rules, the evidence checks
 ./build.sh          # wasm32-wasip2, artefact checks, sha256
+cargo run --quiet --example envelope -- keygen   # the caller's side from a shell: also `seal <pubkey>`, `open <secret | @file>`
 
 OUTLAYER_NETWORK=testnet outlayer upload target/wasm32-wasip2/release/nearai-connector.wasm \
   --receiver outlayer.testnet
@@ -233,6 +234,10 @@ near contract call-function as-transaction outlayer.testnet create_project \
 
 Every version of the project opens what was sealed to an earlier one, so a
 new version needs nothing from its callers.
+
+`examples/envelope.rs` makes a reply key, seals a request and opens a receipt
+with the same `ecies` crate; it is not part of the wasm. The testnet suite,
+`tests/nearai_connector_e2e.sh`, uses it, and asks no model.
 
 ## Layout
 
