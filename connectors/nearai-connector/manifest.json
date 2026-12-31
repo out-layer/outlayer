@@ -1,0 +1,53 @@
+{
+  "connector_id": "nearai",
+  "display": {
+    "name": "NEAR AI",
+    "author": "outlayer.near"
+  },
+  "operations": [
+    "enclave_key",
+    "ask"
+  ],
+  "capabilities": {
+    "network": [
+      {
+        "host": "cloud-api.near.ai",
+        "timeout_secs": 120
+      },
+      "api.trustedservices.intel.com",
+      "certificates.trustedservices.intel.com",
+      "nras.attestation.nvidia.com"
+    ]
+  },
+  "callers": {
+    "contract": "deny",
+    "meta_tx": "allow"
+  },
+  "encryption_keys": [
+    {
+      "path": "inbox"
+    }
+  ],
+  "describe": {
+    "summary": "Ask a model in a NEAR AI TEE on your own NEAR AI key (the NEARAI_API_KEY of the secret row the call names): the request is sealed to the connector's key, the answer comes back sealed to yours, with the model's attestation checked inside the enclave.",
+    "operations": {
+      "enclave_key": {
+        "class": "read",
+        "doc": "The public key requests are sealed to: this connector's, for this caller.",
+        "params": []
+      },
+      "ask": {
+        "class": "write",
+        "doc": "Open the sealed request, check the model's TEE attestation, send the messages to NEAR AI on the caller's key, and seal the receipt to the caller's reply key.",
+        "params": [
+          {
+            "name": "sealed",
+            "type": "base64 string",
+            "required": true,
+            "doc": "The request JSON {model, messages, max_tokens?, reply_pubkey}, ECIES-sealed (secp256k1, `eciesjs`) to `enclave_key`'s `enclave_pubkey`."
+          }
+        ]
+      }
+    }
+  }
+}
